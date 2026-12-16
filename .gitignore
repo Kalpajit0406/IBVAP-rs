@@ -1,0 +1,6 @@
+/target
+/models/*.onnx
+/models/*.pt
+/models/*.engine
+/data/
+*.log

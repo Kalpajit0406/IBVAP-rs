@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/ibvap-core","crates/ibvap-tracking","crates/ibvap-logic","crates/ibvap-inference","crates/ibvap-capture","crates/ibvap-server","crates/ibvap-client","crates/ibvap-bench"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg","png"] }

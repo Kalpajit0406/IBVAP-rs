@@ -1,0 +1,13 @@
+[package]
+name = "ibvap-inference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[features]
+cuda = ["ort/cuda"]
+[dependencies]
+ibvap-core = { path = "../ibvap-core" }
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["std","ndarray","download-binaries","tls-rustls"] }
+ndarray = "0.17"
+image.workspace = true
+thiserror.workspace = true

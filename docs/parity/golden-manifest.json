@@ -1,0 +1,22 @@
+[
+  {
+    "file": "cam00_720p24.mp4",
+    "bytes": 10763914,
+    "sha256": "ad191d113718c45dc2799e6d3b28c50869128050962fb84c0810db021c894b7a"
+  },
+  {
+    "file": "cam01_720p24.mp4",
+    "bytes": 9362647,
+    "sha256": "47c7f289f0a7f4272e99d34ec27ca9a21c1023502d183f4dffacfdef833a4fff"
+  },
+  {
+    "file": "cam02_720p24.mp4",
+    "bytes": 4537230,
+    "sha256": "dd17e046370db972c5273f7f95319234c52242b59a58c7f78fa390709ed554ca"
+  },
+  {
+    "file": "cam03_720p24.mp4",
+    "bytes": 6840991,
+    "sha256": "6b8afa71f7462ce4fef3e328362af1e8e51a1020e8a076907478ab4a4a789934"
+  }
+]

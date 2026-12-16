@@ -1,0 +1,10 @@
+[package]
+name = "ibvap-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+eframe = "0.32"
+egui = "0.32"
+serde_json.workspace = true
+ureq = { version = "3", features = ["json"] }
