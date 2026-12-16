@@ -7,7 +7,8 @@ license.workspace = true
 cuda = ["ort/cuda"]
 [dependencies]
 ibvap-core = { path = "../ibvap-core" }
-ort = { version = "2.0.0-rc.10", default-features = false, features = ["std","ndarray","download-binaries","tls-rustls"] }
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["std","ndarray","download-binaries","half","tls-rustls"] }
 ndarray = "0.17"
 image.workspace = true
 thiserror.workspace = true
+half = "2"

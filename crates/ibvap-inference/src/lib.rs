@@ -18,7 +18,7 @@ pub fn preprocess(img: &image::RgbImage, size: u32) -> (Array4<f32>, Letterbox) 
     let lb = Letterbox::new(w, h, size);
     let nw = (w as f32 * lb.scale).round() as u32;
     let nh = (h as f32 * lb.scale).round() as u32;
-    let resized = image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle);
+    let resized = resize_bilinear_cv2(img, nw, nh);
     let mut t = Array4::<f32>::from_elem((1, 3, size as usize, size as usize), 114.0 / 255.0);
     let (ox, oy) = (lb.pad_x.round() as u32, lb.pad_y.round() as u32);
     for y in 0..nh { for x in 0..nw {
@@ -28,6 +28,81 @@ pub fn preprocess(img: &image::RgbImage, size: u32) -> (Array4<f32>, Letterbox) 
         }
     }}
     (t, lb)
+}
+
+/// OpenCV INTER_LINEAR resize, matching ultralytics preprocessing.
+/// Unlike `image::imageops::resize` (Triangle), the kernel is NOT widened
+/// on downscale: each destination pixel bilinearly samples the source at
+/// (x+0.5)*scale-0.5. The widened kernel changed confidences by up to
+/// 0.19 vs the Python pipeline (parity investigation 2026-12-16).
+pub fn resize_bilinear_cv2(img: &image::RgbImage, nw: u32, nh: u32) -> image::RgbImage {
+    let (w, h) = img.dimensions();
+    let mut out = image::RgbImage::new(nw, nh);
+    let sx = w as f32 / nw as f32;
+    let sy = h as f32 / nh as f32;
+    for y in 0..nh {
+        let fy = ((y as f32 + 0.5) * sy - 0.5).max(0.0);
+        let y0 = fy.floor() as u32;
+        let y1 = (y0 + 1).min(h - 1);
+        let wy = fy - y0 as f32;
+        for x in 0..nw {
+            let fx = ((x as f32 + 0.5) * sx - 0.5).max(0.0);
+            let x0 = fx.floor() as u32;
+            let x1 = (x0 + 1).min(w - 1);
+            let wx = fx - x0 as f32;
+            let mut px = [0u8; 3];
+            for (c, v) in px.iter_mut().enumerate() {
+                let top = img.get_pixel(x0, y0)[c] as f32 * (1.0 - wx)
+                    + img.get_pixel(x1, y0)[c] as f32 * wx;
+                let bot = img.get_pixel(x0, y1)[c] as f32 * (1.0 - wx)
+                    + img.get_pixel(x1, y1)[c] as f32 * wx;
+                *v = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
+            out.put_pixel(x, y, image::Rgb(px));
+        }
+    }
+    out
+}
+
+/// Letterbox-resize `img` directly into one NCHW f32 plane set
+/// (3*size*size, pad 114/255), OpenCV INTER_LINEAR sampling.
+pub fn preprocess_into(img: &image::RgbImage, size: u32, out: &mut [f32]) -> Letterbox {
+    let (w, h) = img.dimensions();
+    let lb = Letterbox::new(w, h, size);
+    let nw = (w as f32 * lb.scale).round() as u32;
+    let nh = (h as f32 * lb.scale).round() as u32;
+    let (ox, oy) = (lb.pad_x.round() as u32, lb.pad_y.round() as u32);
+    let sz = size as usize;
+    for v in out.iter_mut() { *v = 114.0 / 255.0; }
+    let sx = w as f32 / nw as f32;
+    let sy = h as f32 / nh as f32;
+    for y in 0..nh {
+        let fy = ((y as f32 + 0.5) * sy - 0.5).max(0.0);
+        let y0 = fy.floor() as u32;
+        let y1 = (y0 + 1).min(h - 1);
+        let wy = fy - y0 as f32;
+        for x in 0..nw {
+            let fx = ((x as f32 + 0.5) * sx - 0.5).max(0.0);
+            let x0 = fx.floor() as u32;
+            let x1 = (x0 + 1).min(w - 1);
+            let wx = fx - x0 as f32;
+            let raw = img.as_raw();
+            let stride = w as usize * 3;
+            let (i00, i10) = (y0 as usize * stride + x0 as usize * 3,
+                              y0 as usize * stride + x1 as usize * 3);
+            let (i01, i11) = (y1 as usize * stride + x0 as usize * 3,
+                              y1 as usize * stride + x1 as usize * 3);
+            for c in 0..3 {
+                let top = raw[i00 + c] as f32 * (1.0 - wx)
+                    + raw[i10 + c] as f32 * wx;
+                let bot = raw[i01 + c] as f32 * (1.0 - wx)
+                    + raw[i11 + c] as f32 * wx;
+                let v = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0);
+                out[c * sz * sz + (y + oy) as usize * sz + (x + ox) as usize] = v / 255.0;
+            }
+        }
+    }
+    lb
 }
 
 /// Decode YOLO26 output. Handles NMS-free head [1, N, 6]
@@ -78,7 +153,7 @@ pub fn decode(data: &[f32], shape: &[usize], lb: &Letterbox, src_w: u32, src_h: 
     Ok(out)
 }
 
-pub struct Detector { _env: ort::environment::Environment, session: ort::session::Session, pub size: u32, pub batch: usize }
+pub struct Detector { _env: ort::environment::Environment, session: ort::session::Session, pub size: u32, pub batch: usize, pub input_fp16: bool }
 impl Detector {
     pub fn load(path: &std::path::Path) -> Result<Self, InferError> {
         Self::load_batch(path, 8)
@@ -87,11 +162,27 @@ impl Detector {
     /// batches are padded (detector.py / config model.max_batch=8).
     pub fn load_batch(path: &std::path::Path, batch: usize) -> Result<Self, InferError> {
         let env = ort::init().build().map_err(|e| InferError::Ort(e.to_string()))?;
-        let session = ort::session::Session::builder(&env)
-            .map_err(|e| InferError::Ort(e.to_string()))?
+        #[allow(unused_mut)]
+        let mut builder = ort::session::Session::builder(&env)
+            .map_err(|e| InferError::Ort(e.to_string()))?;
+        #[cfg(feature = "cuda")]
+        let mut builder = builder
+            .with_execution_providers([
+                ort::ep::CUDA::default()
+                    .build()
+                    .error_on_failure(),
+            ])
+            .map_err(|e| InferError::Ort(e.to_string()))?;
+        let session = builder
             .commit_from_file(path)
             .map_err(|e| InferError::Ort(e.to_string()))?;
-        Ok(Self { _env: env, session, size: 640, batch })
+        // FP16-exported models (ultralytics quantize=16) take f16 input;
+        // feeding f32 is a hard ORT type error, so detect and convert.
+        let input_fp16 = matches!(
+            session.inputs().first().map(|i| i.dtype()),
+            Some(ort::value::ValueType::Tensor {
+                ty: ort::value::TensorElementType::Float16, .. }));
+        Ok(Self { _env: env, session, size: 640, batch, input_fp16 })
     }
     pub fn detect(&mut self, img: &image::RgbImage, cfg: Option<&Config>)
         -> Result<Vec<Detection>, InferError> {
@@ -101,18 +192,36 @@ impl Detector {
         -> Result<Vec<Vec<Detection>>, InferError> {
         let size = self.size as usize;
         let mut tensor = Array4::<f32>::from_elem((self.batch, 3, size, size), 114.0 / 255.0);
-        let mut lbs = vec![];
-        for (i, img) in imgs.iter().take(self.batch).enumerate() {
-            let (t, lb) = preprocess(img, self.size);
-            lbs.push(lb);
-            for c in 0..3 { for y in 0..size { for x in 0..size {
-                tensor[[i, c, y, x]] = t[[0, c, y, x]];
-            }}}
-        }
-        let input = ort::value::Tensor::from_array(tensor)
-            .map_err(|e| InferError::Ort(e.to_string()))?;
-        let outputs = self.session.run(ort::inputs![input])
-            .map_err(|e| InferError::Ort(e.to_string()))?;
+        // Preprocess streams in parallel, writing directly into the
+        // NCHW tensor (no intermediate image/tensor copies): resize is
+        // the CPU bottleneck in front of the GPU at 10 streams.
+        let size_u = self.size;
+        let n = imgs.len().min(self.batch);
+        let lbs: Vec<Letterbox> = std::thread::scope(|scope| {
+            let mut rest = tensor.as_slice_mut().expect("contiguous tensor");
+            let plane = 3 * size * size;
+            let mut handles = vec![];
+            for img in imgs.iter().take(n) {
+                let (chunk, tail) = rest.split_at_mut(plane);
+                rest = tail;
+                handles.push(scope.spawn(move || {
+                    preprocess_into(img, size_u, chunk)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("preprocess thread")).collect()
+        });
+        let outputs = if self.input_fp16 {
+            let t16 = tensor.mapv(half::f16::from_f32);
+            let input = ort::value::Tensor::from_array(t16)
+                .map_err(|e| InferError::Ort(e.to_string()))?;
+            self.session.run(ort::inputs![input])
+                .map_err(|e| InferError::Ort(e.to_string()))?
+        } else {
+            let input = ort::value::Tensor::from_array(tensor)
+                .map_err(|e| InferError::Ort(e.to_string()))?;
+            self.session.run(ort::inputs![input])
+                .map_err(|e| InferError::Ort(e.to_string()))?
+        };
         let (shape, data) = outputs[0].try_extract_tensor::<f32>()
             .map_err(|e| InferError::Ort(e.to_string()))?;
         let shape: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
@@ -173,6 +282,19 @@ mod tests {
         assert!((t[[0,0,0,0]] - 114.0/255.0).abs() < 1e-6); // pad row
         assert!((t[[0,0,320,320]] - 1.0).abs() < 0.05);     // red centre
         assert!((lb.scale - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resize_bilinear_cv2_no_kernel_widening() {
+        // 4x1 ramp downscaled to 2x1: cv2 samples at src 0.5 and 2.5,
+        // giving midpoints 50 and 150; a widened (area) kernel would
+        // average pairs and give the same here, so use a spike instead:
+        // spike at x=1 must survive at dst x=0 with weight 0.5.
+        let mut img = image::RgbImage::new(4, 1);
+        img.put_pixel(1, 0, image::Rgb([255, 0, 0]));
+        let out = resize_bilinear_cv2(&img, 2, 1);
+        assert_eq!(out.get_pixel(0, 0)[0], 128); // round(255*0.5)
+        assert_eq!(out.get_pixel(1, 0)[0], 0);
     }
     #[test]
     fn bad_shape_named() {

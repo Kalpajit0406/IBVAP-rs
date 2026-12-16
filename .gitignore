@@ -4,3 +4,5 @@
 /models/*.engine
 /data/
 *.log
+
+/docs/parity/frames/

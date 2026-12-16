@@ -1,8 +1,13 @@
-
 //! Phase 0 parity harness: freeze golden set (hash manifest of test
 //! videos) and diff Rust vs recorded Python detections against the bands
-//! stated in PROMPT_IBVAP_RS.md §7 (set before measuring, never widened).
-use ibvap_core::{iou, Detection};
+//! stated in PROMPT_IBVAP_RS.md (set before measuring, never widened).
+//!
+//! Commands:
+//!   ibvap-bench freeze <dir>
+//!   ibvap-bench bands
+//!   ibvap-bench parity <golden.json> <frames_dir> <model.onnx> [config.yaml]
+//!   ibvap-bench time <model.onnx> <image.png> <runs> <batch>
+use ibvap_core::{iou, Config, Detection};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
@@ -39,15 +44,17 @@ pub fn freeze(dir: &std::path::Path) -> std::io::Result<Vec<GoldenEntry>> {
     Ok(out)
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, Clone)]
 pub struct DiffReport {
     pub python_dets: usize, pub rust_dets: usize, pub matched: usize,
-    pub class_match_rate: f64, pub max_conf_delta: f32, pub pass: bool,
+    pub class_match_rate: f64, pub max_conf_delta: f32,
+    pub mean_conf_delta: f32, pub min_matched_iou: f32, pub pass: bool,
 }
 
 pub fn diff_detections(python: &[Detection], rust: &[Detection]) -> DiffReport {
     let mut used = vec![false; rust.len()];
-    let (mut matched, mut max_delta) = (0usize, 0f32);
+    let (mut matched, mut max_delta, mut sum_delta, mut min_iou) =
+        (0usize, 0f32, 0f32, 1f32);
     for p in python {
         let mut best: Option<(usize, f32)> = None;
         for (i, r) in rust.iter().enumerate() {
@@ -55,32 +62,184 @@ pub fn diff_detections(python: &[Detection], rust: &[Detection]) -> DiffReport {
             let v = iou(p.bbox, r.bbox);
             if v >= BAND_IOU && best.map(|(_, bv)| v > bv).unwrap_or(true) { best = Some((i, v)); }
         }
-        if let Some((i, _)) = best {
+        if let Some((i, v)) = best {
             used[i] = true; matched += 1;
-            max_delta = max_delta.max((p.conf - rust[i].conf).abs());
+            let d = (p.conf - rust[i].conf).abs();
+            max_delta = max_delta.max(d); sum_delta += d; min_iou = min_iou.min(v);
         }
     }
     let rate = if python.is_empty() { 1.0 } else { matched as f64 / python.len() as f64 };
     DiffReport { python_dets: python.len(), rust_dets: rust.len(), matched,
         class_match_rate: rate, max_conf_delta: max_delta,
+        mean_conf_delta: if matched == 0 { 0.0 } else { sum_delta / matched as f32 },
+        min_matched_iou: if matched == 0 { 0.0 } else { min_iou },
         pass: rate >= BAND_CLASS_MATCH && max_delta <= BAND_CONF_DELTA }
+}
+
+#[derive(serde::Deserialize)]
+struct Golden { frames: Vec<GoldenFrame> }
+#[derive(serde::Deserialize)]
+struct GoldenFrame {
+    video: String, frame_index: u64, image: String,
+    detections: Vec<Detection>,
+}
+
+fn parity(golden_path: &str, frames_dir: &str, model: &str,
+          config: Option<&str>) -> i32 {
+    let golden: Golden = serde_json::from_str(
+        &std::fs::read_to_string(golden_path).expect("read golden")).expect("parse golden");
+    let cfg = config.map(|p| Config::load(std::path::Path::new(p)).expect("load config"));
+    let t0 = std::time::Instant::now();
+    let mut det = ibvap_inference::Detector::load(std::path::Path::new(model))
+        .expect("model load");
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut per_frame = vec![];
+    let (mut py_all, mut rust_all) = (vec![], vec![]);
+    // Aggregate matching is per-frame (boxes only match within a frame);
+    // totals are summed from per-frame diffs.
+    let (mut tot_py, mut tot_rust, mut tot_matched, mut tot_max_delta) =
+        (0usize, 0usize, 0usize, 0f32);
+    let mut times = vec![];
+    for chunk in golden.frames.chunks(8) {
+        let imgs: Vec<image::RgbImage> = chunk.iter().map(|f| {
+            image::open(std::path::Path::new(frames_dir).join(&f.image))
+                .expect("open frame").to_rgb8()
+        }).collect();
+        let refs: Vec<&image::RgbImage> = imgs.iter().collect();
+        let t = std::time::Instant::now();
+        let results = det.detect_batch(&refs, cfg.as_ref()).expect("detect_batch");
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        for (f, rust) in chunk.iter().zip(results.iter()) {
+            let d = diff_detections(&f.detections, rust);
+            tot_py += d.python_dets; tot_rust += d.rust_dets;
+            tot_matched += d.matched; tot_max_delta = tot_max_delta.max(d.max_conf_delta);
+            per_frame.push(serde_json::json!({
+                "video": f.video, "frame_index": f.frame_index, "image": f.image,
+                "diff": d, "rust_detections": rust,
+            }));
+            py_all.extend(f.detections.iter().cloned());
+            rust_all.extend(rust.iter().cloned());
+        }
+    }
+    let rate = if tot_py == 0 { 1.0 } else { tot_matched as f64 / tot_py as f64 };
+    let pass = rate >= BAND_CLASS_MATCH && tot_max_delta <= BAND_CONF_DELTA;
+    let report = serde_json::json!({
+        "model": model, "model_load_ms": load_ms,
+        "batch8_detect_ms": times,
+        "aggregate": {
+            "python_dets": tot_py, "rust_dets": tot_rust, "matched": tot_matched,
+            "class_match_rate": rate, "max_conf_delta": tot_max_delta,
+            "bands": {"class_match": BAND_CLASS_MATCH, "iou": BAND_IOU,
+                      "conf_delta": BAND_CONF_DELTA},
+            "pass": pass,
+        },
+        "frames": per_frame,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    if pass { 0 } else { 3 }
+}
+
+fn time_cmd(model: &str, image_path: &str, runs: usize, batch: usize) -> i32 {
+    let img = image::open(image_path).expect("open image").to_rgb8();
+    let t0 = std::time::Instant::now();
+    let mut det = ibvap_inference::Detector::load_batch(
+        std::path::Path::new(model), batch).expect("model load");
+    println!("model_load_ms={:.1}", t0.elapsed().as_secs_f64() * 1000.0);
+    let refs: Vec<&image::RgbImage> = vec![&img; batch];
+    // warm-up
+    let _ = det.detect_batch(&refs, None).expect("warmup");
+    let mut times = vec![];
+    let mut dets = 0usize;
+    for _ in 0..runs {
+        let t = std::time::Instant::now();
+        let r = det.detect_batch(&refs, None).expect("detect_batch");
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        dets = r.iter().map(|v| v.len()).sum();
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = times[times.len() / 2];
+    println!("batch={batch} runs={runs} median_ms={median:.2} min_ms={:.2} \
+              max_ms={:.2} per_frame_ms={:.2} detections={dets}",
+             times[0], times[times.len() - 1], median / batch as f64);
+    0
+}
+
+fn streams_cmd(model: &str, frames_dir: &str, streams: usize, ticks: usize,
+               config: Option<&str>) -> i32 {
+    let mut files: Vec<_> = std::fs::read_dir(frames_dir).expect("frames dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().map(|e| e == "png").unwrap_or(false)).collect();
+    files.sort();
+    let frames: Vec<image::RgbImage> = files.iter()
+        .map(|p| image::open(p).expect("frame").to_rgb8()).collect();
+    println!("loaded {} frames, simulating {streams} streams x {ticks} ticks",
+             frames.len());
+    let cfg = config.map(|p| Config::load(std::path::Path::new(p)).expect("config"));
+    let det = ibvap_inference::Detector::load_batch(
+        std::path::Path::new(model), streams)
+        .expect("model load");
+    let mut mux = ibvap_pipeline::StreamMuxer::new(det, cfg);
+    mux.max_batch = streams; // one batched call per detect tick
+    // warm-up tick (CUDA context / kernel autotune)
+    for s in 0..streams { mux.push_frame(s as i64, 0, frames[s % frames.len()].clone()); }
+    let _ = mux.process_tick();
+    let t0 = std::time::Instant::now();
+    let mut total_dets = 0usize;
+    for tick in 0..ticks {
+        for s in 0..streams {
+            // offset per stream + advance per tick = moving scenes
+            let f = &frames[(tick + s * 7) % frames.len()];
+            mux.push_frame(s as i64, tick as u64, f.clone());
+        }
+        total_dets += mux.process_tick().iter().map(|r| r.detections.len()).sum::<usize>();
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    let report = serde_json::json!({
+        "streams": streams, "ticks": ticks, "wall_s": wall,
+        "ticks_per_s": ticks as f64 / wall,
+        "stream_fps_each": ticks as f64 / wall,
+        "aggregate_stream_fps": streams as f64 * ticks as f64 / wall,
+        "detect_every": mux.skip.detect_every,
+        "skip_adjustments": mux.skip.adjustments,
+        "infer_ema_ms": mux.skip.ema_ms(),
+        "stats": mux.stats, "skip_pct": mux.stats.skip_pct(),
+        "total_detections": total_dets,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    0
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
+    let code = match args.get(1).map(String::as_str) {
         Some("freeze") => {
             let dir = args.get(2).map(String::as_str).unwrap_or("test_videos");
             match freeze(std::path::Path::new(dir)) {
-                Ok(entries) => println!("{}", serde_json::to_string_pretty(&entries).unwrap()),
-                Err(e) => { eprintln!("freeze failed: {e}"); std::process::exit(1); }
+                Ok(entries) => { println!("{}", serde_json::to_string_pretty(&entries).unwrap()); 0 }
+                Err(e) => { eprintln!("freeze failed: {e}"); 1 }
             }
         }
-        Some("bands") => println!("class_match>={BAND_CLASS_MATCH} iou>={BAND_IOU} \
+        Some("bands") => { println!("class_match>={BAND_CLASS_MATCH} iou>={BAND_IOU} \
             conf_delta<={BAND_CONF_DELTA} plate_exact>={BAND_PLATE_EXACT} \
-            face_cosine>={BAND_FACE_COSINE} track_switch_pct<={BAND_TRACK_SWITCH_PCT}"),
-        _ => { eprintln!("usage: ibvap-bench freeze <dir> | bands"); std::process::exit(2); }
-    }
+            face_cosine>={BAND_FACE_COSINE} track_switch_pct<={BAND_TRACK_SWITCH_PCT}"); 0 }
+        Some("parity") => parity(
+            args.get(2).expect("golden.json"), args.get(3).expect("frames_dir"),
+            args.get(4).expect("model.onnx"), args.get(5).map(String::as_str)),
+        Some("time") => time_cmd(
+            args.get(2).expect("model.onnx"), args.get(3).expect("image.png"),
+            args.get(4).and_then(|s| s.parse().ok()).unwrap_or(20),
+            args.get(5).and_then(|s| s.parse().ok()).unwrap_or(8)),
+        Some("streams") => streams_cmd(
+            args.get(2).expect("model.onnx"), args.get(3).expect("frames_dir"),
+            args.get(4).and_then(|s| s.parse().ok()).unwrap_or(10),
+            args.get(5).and_then(|s| s.parse().ok()).unwrap_or(240),
+            args.get(6).map(String::as_str)),
+        _ => { eprintln!("usage: ibvap-bench freeze <dir> | bands | \
+            parity <golden.json> <frames_dir> <model.onnx> [config.yaml] | \
+            time <model.onnx> <image.png> <runs> <batch> | \
+            streams <model.onnx> <frames_dir> <streams> <ticks> [config.yaml]"); 2 }
+    };
+    std::process::exit(code);
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ibvap-core","crates/ibvap-tracking","crates/ibvap-logic","crates/ibvap-inference","crates/ibvap-capture","crates/ibvap-server","crates/ibvap-client","crates/ibvap-bench"]
+members = ["crates/ibvap-core","crates/ibvap-tracking","crates/ibvap-logic","crates/ibvap-inference","crates/ibvap-capture","crates/ibvap-server","crates/ibvap-client","crates/ibvap-bench","crates/ibvap-pipeline"]
 
 [workspace.package]
 edition = "2021"

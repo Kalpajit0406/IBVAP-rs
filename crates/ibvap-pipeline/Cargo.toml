@@ -1,0 +1,13 @@
+[package]
+name = "ibvap-pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[features]
+cuda = ["ibvap-inference/cuda"]
+[dependencies]
+ibvap-core = { path = "../ibvap-core" }
+ibvap-inference = { path = "../ibvap-inference" }
+ibvap-tracking = { path = "../ibvap-tracking" }
+image.workspace = true
+serde.workspace = true
