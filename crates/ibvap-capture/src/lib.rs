@@ -1,5 +1,5 @@
 
-//! Frame sources. RTSP via ffmpeg-next is Phase 4; this crate ships the
+//! Frame sources. RTSP (retina + openh264) is in `rtsp`; this crate ships the
 //! trait, a synthetic source (server MJPEG + tests), a JPEG-directory
 //! source, MJPEG multipart encoding, and RTSP credential redaction
 //! (rtsp_capture.redact parity).
@@ -103,3 +103,6 @@ mod tests {
         assert_eq!(redact_url("rtsp://192.168.1.9/stream"), "rtsp://192.168.1.9/stream");
     }
 }
+
+pub mod rtsp;
+pub use rtsp::{spawn_rtsp_source, RtspHandle, RtspStats};

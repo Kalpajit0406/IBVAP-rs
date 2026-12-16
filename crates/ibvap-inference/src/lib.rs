@@ -153,7 +153,32 @@ pub fn decode(data: &[f32], shape: &[usize], lb: &Letterbox, src_w: u32, src_h: 
     Ok(out)
 }
 
-pub struct Detector { _env: ort::environment::Environment, session: ort::session::Session, pub size: u32, pub batch: usize, pub input_fp16: bool }
+/// Execution provider selection. `IBVAP_EP=cpu|cuda|tensorrt` overrides;
+/// default is tensorrt > cuda > cpu by compiled feature. GPU providers
+/// use error_on_failure: no silent CPU fallback (parity/latency claims
+/// must name the provider that actually ran).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider { Cpu, Cuda, TensorRt }
+impl Provider {
+    pub fn from_env() -> Self {
+        match std::env::var("IBVAP_EP").ok().as_deref() {
+            Some("cpu") => Provider::Cpu,
+            Some("cuda") => Provider::Cuda,
+            Some("tensorrt") | Some("trt") => Provider::TensorRt,
+            _ => {
+                #[cfg(feature = "tensorrt")] { Provider::TensorRt }
+                #[cfg(all(not(feature = "tensorrt"), feature = "cuda"))] { Provider::Cuda }
+                #[cfg(all(not(feature = "tensorrt"), not(feature = "cuda")))] { Provider::Cpu }
+            }
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self { Provider::Cpu => "cpu", Provider::Cuda => "cuda",
+                     Provider::TensorRt => "tensorrt" }
+    }
+}
+
+pub struct Detector { _env: ort::environment::Environment, session: ort::session::Session, pub size: u32, pub batch: usize, pub input_fp16: bool, pub provider: Provider, pub last_preprocess_ms: f64, pub last_infer_ms: f64 }
 impl Detector {
     pub fn load(path: &std::path::Path) -> Result<Self, InferError> {
         Self::load_batch(path, 8)
@@ -161,18 +186,58 @@ impl Detector {
     /// Exported model has fixed input (max_batch,3,640,640); short
     /// batches are padded (detector.py / config model.max_batch=8).
     pub fn load_batch(path: &std::path::Path, batch: usize) -> Result<Self, InferError> {
+        Self::load_batch_provider(path, batch, Provider::from_env())
+    }
+    pub fn load_batch_provider(path: &std::path::Path, batch: usize,
+                               provider: Provider) -> Result<Self, InferError> {
         let env = ort::init().build().map_err(|e| InferError::Ort(e.to_string()))?;
         #[allow(unused_mut)]
         let mut builder = ort::session::Session::builder(&env)
             .map_err(|e| InferError::Ort(e.to_string()))?;
-        #[cfg(feature = "cuda")]
-        let mut builder = builder
-            .with_execution_providers([
-                ort::ep::CUDA::default()
-                    .build()
-                    .error_on_failure(),
-            ])
-            .map_err(|e| InferError::Ort(e.to_string()))?;
+        match provider {
+            Provider::Cpu => {}
+            Provider::Cuda => {
+                #[cfg(feature = "cuda")]
+                { builder = builder.with_execution_providers([
+                    ort::ep::CUDA::default().build().error_on_failure(),
+                ]).map_err(|e| InferError::Ort(e.to_string()))?; }
+                #[cfg(not(feature = "cuda"))]
+                return Err(InferError::Ort(
+                    "IBVAP_EP=cuda but built without --features cuda".into()));
+            }
+            Provider::TensorRt => {
+                #[cfg(feature = "tensorrt")]
+                {
+                    // Engine + timing cache: first load builds the TRT
+                    // engine (slow), later loads reuse it. Cache dir is
+                    // per-machine (engine is GPU/TRT-version specific).
+                    let cache = std::env::var("IBVAP_TRT_CACHE")
+                        .unwrap_or_else(|_| "trt-cache".to_string());
+                    let _ = std::fs::create_dir_all(&cache);
+                    builder = builder.with_execution_providers([
+                        ort::ep::TensorRT::default()
+                            .with_fp16(true)
+                            .with_engine_cache(true)
+                            .with_engine_cache_path(cache.clone())
+                            .with_timing_cache(true)
+                            .with_timing_cache_path(cache)
+                            .with_builder_optimization_level(std::env::var("IBVAP_TRT_OPT_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
+                            .with_detailed_build_log(std::env::var("IBVAP_TRT_BUILD_LOG").is_ok())
+                            .with_profile_min_shapes("images:1x3x640x640")
+                            .with_profile_opt_shapes(format!("images:{batch}x3x640x640"))
+                            .with_profile_max_shapes(format!("images:{batch}x3x640x640"))
+                            .build().error_on_failure(),
+                        // TRT EP leaves unsupported nodes to CUDA EP;
+                        // register CUDA second when compiled in.
+                        #[cfg(feature = "cuda")]
+                        ort::ep::CUDA::default().build().error_on_failure(),
+                    ]).map_err(|e| InferError::Ort(e.to_string()))?;
+                }
+                #[cfg(not(feature = "tensorrt"))]
+                return Err(InferError::Ort(
+                    "IBVAP_EP=tensorrt but built without --features tensorrt".into()));
+            }
+        }
         let session = builder
             .commit_from_file(path)
             .map_err(|e| InferError::Ort(e.to_string()))?;
@@ -182,7 +247,7 @@ impl Detector {
             session.inputs().first().map(|i| i.dtype()),
             Some(ort::value::ValueType::Tensor {
                 ty: ort::value::TensorElementType::Float16, .. }));
-        Ok(Self { _env: env, session, size: 640, batch, input_fp16 })
+        Ok(Self { _env: env, session, size: 640, batch, input_fp16, provider, last_preprocess_ms: 0.0, last_infer_ms: 0.0 })
     }
     pub fn detect(&mut self, img: &image::RgbImage, cfg: Option<&Config>)
         -> Result<Vec<Detection>, InferError> {
@@ -190,6 +255,7 @@ impl Detector {
     }
     pub fn detect_batch(&mut self, imgs: &[&image::RgbImage], cfg: Option<&Config>)
         -> Result<Vec<Vec<Detection>>, InferError> {
+        let t_pre = std::time::Instant::now();
         let size = self.size as usize;
         let mut tensor = Array4::<f32>::from_elem((self.batch, 3, size, size), 114.0 / 255.0);
         // Preprocess streams in parallel, writing directly into the
@@ -210,6 +276,8 @@ impl Detector {
             }
             handles.into_iter().map(|h| h.join().expect("preprocess thread")).collect()
         });
+        self.last_preprocess_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        let t_inf = std::time::Instant::now();
         let outputs = if self.input_fp16 {
             let t16 = tensor.mapv(half::f16::from_f32);
             let input = ort::value::Tensor::from_array(t16)
@@ -222,6 +290,7 @@ impl Detector {
             self.session.run(ort::inputs![input])
                 .map_err(|e| InferError::Ort(e.to_string()))?
         };
+        self.last_infer_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
         let (shape, data) = outputs[0].try_extract_tensor::<f32>()
             .map_err(|e| InferError::Ort(e.to_string()))?;
         let shape: Vec<usize> = shape.iter().map(|d| *d as usize).collect();

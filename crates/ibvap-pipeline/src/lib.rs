@@ -209,6 +209,7 @@ impl StreamMuxer {
     pub fn push_frame(&mut self, cam_id: i64, seq: u64, img: image::RgbImage) {
         self.cam(cam_id).slot = Some((seq, img));
     }
+    pub fn provider_name(&self) -> &'static str { self.detector.provider.name() }
     pub fn gate_stats(&self, cam_id: i64) -> Option<GateStats> {
         self.cams.get(&cam_id).map(|c| c.gate.stats.clone())
     }

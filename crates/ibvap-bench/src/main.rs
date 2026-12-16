@@ -144,7 +144,7 @@ fn time_cmd(model: &str, image_path: &str, runs: usize, batch: usize) -> i32 {
     let t0 = std::time::Instant::now();
     let mut det = ibvap_inference::Detector::load_batch(
         std::path::Path::new(model), batch).expect("model load");
-    println!("model_load_ms={:.1}", t0.elapsed().as_secs_f64() * 1000.0);
+    println!("provider={} model_load_ms={:.1}", det.provider.name(), t0.elapsed().as_secs_f64() * 1000.0);
     let refs: Vec<&image::RgbImage> = vec![&img; batch];
     // warm-up
     let _ = det.detect_batch(&refs, None).expect("warmup");
@@ -158,9 +158,9 @@ fn time_cmd(model: &str, image_path: &str, runs: usize, batch: usize) -> i32 {
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let median = times[times.len() / 2];
-    println!("batch={batch} runs={runs} median_ms={median:.2} min_ms={:.2} \
+    println!("batch={batch} runs={runs} median_ms={median:.2} preprocess_ms={:.2} infer_ms={:.2} min_ms={:.2} \
               max_ms={:.2} per_frame_ms={:.2} detections={dets}",
-             times[0], times[times.len() - 1], median / batch as f64);
+             det.last_preprocess_ms, det.last_infer_ms, times[0], times[times.len() - 1], median / batch as f64);
     0
 }
 
@@ -195,7 +195,7 @@ fn streams_cmd(model: &str, frames_dir: &str, streams: usize, ticks: usize,
     }
     let wall = t0.elapsed().as_secs_f64();
     let report = serde_json::json!({
-        "streams": streams, "ticks": ticks, "wall_s": wall,
+        "provider": mux.provider_name(), "streams": streams, "ticks": ticks, "wall_s": wall,
         "ticks_per_s": ticks as f64 / wall,
         "stream_fps_each": ticks as f64 / wall,
         "aggregate_stream_fps": streams as f64 * ticks as f64 / wall,
@@ -206,6 +206,102 @@ fn streams_cmd(model: &str, frames_dir: &str, streams: usize, ticks: usize,
         "total_detections": total_dets,
     });
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    0
+}
+
+
+/// ibvap-bench rtsp <url> <seconds>: single real RTSP stream, decoded
+/// frames counted, fps + stats printed. Reconnect behaviour is visible
+/// in stats (kill/restart the server mid-run to exercise it).
+fn rtsp_cmd(url: &str, seconds: u64) -> i32 {
+    let handle = ibvap_capture::spawn_rtsp_source(url, 0);
+    let t0 = std::time::Instant::now();
+    let mut frames = 0u64;
+    let mut first_at: Option<f64> = None;
+    while t0.elapsed().as_secs() < seconds {
+        match handle.rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(_f) => {
+                frames += 1;
+                if first_at.is_none() {
+                    first_at = Some(t0.elapsed().as_secs_f64());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break,
+        }
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    let st = handle.stats.lock().unwrap().clone();
+    println!("{}", serde_json::json!({
+        "url": st.url_redacted, "codec": st.codec, "seconds": wall,
+        "frames_received": frames,
+        "fps": frames as f64 / wall,
+        "first_frame_s": first_at,
+        "connects": st.connects, "reconnects": st.reconnects,
+        "frames_decoded": st.frames_decoded,
+        "frames_dropped_channel": st.frames_dropped_channel,
+        "decode_errors": st.decode_errors, "last_error": st.last_error,
+        "width": st.width, "height": st.height,
+    }));
+    handle.stop();
+    if frames > 0 { 0 } else { 4 }
+}
+
+/// ibvap-bench rtsp-streams <model> <url> <streams> <seconds> [config]
+/// N real RTSP sources (same URL, distinct cam ids) -> muxer + motion
+/// gate + adaptive skip, paced at stream_fps ticks. Reports achieved
+/// stream fps, detect fps/stream vs 8 target, muxer stats.
+fn rtsp_streams_cmd(model: &str, url: &str, streams: usize, seconds: u64,
+                    config: Option<&str>) -> i32 {
+    let cfg = config.map(|p| Config::load(std::path::Path::new(p)).expect("config"));
+    let det = ibvap_inference::Detector::load_batch(
+        std::path::Path::new(model), streams).expect("model load");
+    let provider = det.provider.name();
+    let mut mux = ibvap_pipeline::StreamMuxer::new(det, cfg);
+    mux.max_batch = streams;
+    let handles: Vec<_> = (0..streams)
+        .map(|i| ibvap_capture::spawn_rtsp_source(url, i as i64)).collect();
+    let tick_dur = std::time::Duration::from_secs_f64(1.0 / mux.skip.stream_fps);
+    let t0 = std::time::Instant::now();
+    let mut ticks = 0u64;
+    let mut total_dets = 0usize;
+    let mut inferred_results = 0u64;
+    while t0.elapsed().as_secs() < seconds {
+        let tick_start = std::time::Instant::now();
+        for (i, h) in handles.iter().enumerate() {
+            // newest frame wins: drain channel, keep last
+            let mut latest = None;
+            while let Ok(f) = h.rx.try_recv() { latest = Some(f); }
+            if let Some(f) = latest { mux.push_frame(i as i64, f.seq, f.image); }
+        }
+        let results = mux.process_tick();
+        ticks += 1;
+        inferred_results += results.iter().filter(|r| r.inferred).count() as u64;
+        total_dets += results.iter().map(|r| r.detections.len()).sum::<usize>();
+        let spent = tick_start.elapsed();
+        if spent < tick_dur { std::thread::sleep(tick_dur - spent); }
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    let rtsp_stats: Vec<_> = handles.iter().map(|h| {
+        let st = h.stats.lock().unwrap();
+        serde_json::json!({"codec": st.codec, "connects": st.connects,
+            "reconnects": st.reconnects, "frames_decoded": st.frames_decoded,
+            "dropped_channel": st.frames_dropped_channel,
+            "decode_errors": st.decode_errors, "last_error": st.last_error})
+    }).collect();
+    let report = serde_json::json!({
+        "provider": provider, "streams": streams, "seconds": wall,
+        "ticks": ticks, "stream_fps_each": ticks as f64 / wall,
+        "detect_fps_each": inferred_results as f64 / streams as f64 / wall,
+        "detect_target_fps": 8.0,
+        "detect_every": mux.skip.detect_every,
+        "infer_ema_ms": mux.skip.ema_ms(),
+        "stats": mux.stats, "skip_pct": mux.stats.skip_pct(),
+        "total_detections": total_dets,
+        "rtsp": rtsp_stats,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    for h in handles { h.stop(); }
     0
 }
 
@@ -233,6 +329,14 @@ fn main() {
             args.get(2).expect("model.onnx"), args.get(3).expect("frames_dir"),
             args.get(4).and_then(|s| s.parse().ok()).unwrap_or(10),
             args.get(5).and_then(|s| s.parse().ok()).unwrap_or(240),
+            args.get(6).map(String::as_str)),
+        Some("rtsp") => rtsp_cmd(
+            args.get(2).expect("rtsp url"),
+            args.get(3).and_then(|s| s.parse().ok()).unwrap_or(10)),
+        Some("rtsp-streams") => rtsp_streams_cmd(
+            args.get(2).expect("model.onnx"), args.get(3).expect("rtsp url"),
+            args.get(4).and_then(|s| s.parse().ok()).unwrap_or(10),
+            args.get(5).and_then(|s| s.parse().ok()).unwrap_or(30),
             args.get(6).map(String::as_str)),
         _ => { eprintln!("usage: ibvap-bench freeze <dir> | bands | \
             parity <golden.json> <frames_dir> <model.onnx> [config.yaml] | \

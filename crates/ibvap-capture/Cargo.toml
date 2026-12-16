@@ -4,5 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
+futures = "0.3.34"
 image.workspace = true
+openh264 = "0.9.10"
+retina = "0.4.22"
 thiserror.workspace = true
+tokio = { version = "1.54.2", features = ["rt", "time", "net", "sync"] }
+url = "2.5.9"

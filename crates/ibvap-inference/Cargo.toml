@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 [features]
 cuda = ["ort/cuda"]
+tensorrt = ["ort/tensorrt"]
 [dependencies]
 ibvap-core = { path = "../ibvap-core" }
 ort = { version = "2.0.0-rc.10", default-features = false, features = ["std","ndarray","download-binaries","half","tls-rustls"] }
