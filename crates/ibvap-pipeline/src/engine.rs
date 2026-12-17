@@ -29,7 +29,7 @@ use ibvap_logic::watchlist::WatchlistStore;
 use ibvap_logic::EvidenceChain;
 use image::RgbImage;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -136,6 +136,19 @@ pub struct FrameOutput {
     pub jpeg: Vec<u8>,
 }
 
+/// Enabled/loaded flags for secondary models, published to `/status`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SubsystemState {
+    pub anpr_enabled: bool,
+    pub anpr_loaded: bool,
+    pub vehicle_type_enabled: bool,
+    pub vehicle_type_loaded: bool,
+    pub weapon_enabled: bool,
+    pub weapon_loaded: bool,
+    pub face_enabled: bool,
+    pub face_loaded: bool,
+}
+
 pub struct FullPipeline {
     pub mux: StreamMuxer,
     pub models: SecondaryModels,
@@ -165,6 +178,8 @@ pub struct FullPipeline {
     last_risk_level: HashMap<i64, String>,
     model_name: String,
     pass_no: u64,
+    recent_anpr: VecDeque<serde_json::Value>,
+    pub anpr_confirmed_total: u64,
 }
 
 impl FullPipeline {
@@ -220,6 +235,8 @@ impl FullPipeline {
             last_risk_level: HashMap::new(),
             model_name: "yolo26n".into(),
             pass_no: 0,
+            recent_anpr: VecDeque::new(),
+            anpr_confirmed_total: 0,
         };
         out.set_fences(fences);
         out
@@ -236,6 +253,29 @@ impl FullPipeline {
 
     pub fn set_model_name(&mut self, name: impl Into<String>) {
         self.model_name = name.into();
+    }
+
+    pub fn subsystem_state(&self) -> SubsystemState {
+        let enabled = |sec: &str, def: bool| -> bool {
+            self.cfg
+                .as_ref()
+                .map(|c| c.bool_path(&[sec, "enabled"], def))
+                .unwrap_or(def)
+        };
+        SubsystemState {
+            anpr_enabled: enabled("anpr", true),
+            anpr_loaded: self.models.anpr.is_some(),
+            vehicle_type_enabled: enabled("vehicle_type", true),
+            vehicle_type_loaded: self.models.vehicle_cls.is_some(),
+            weapon_enabled: enabled("weapon", true),
+            weapon_loaded: self.models.weapon.is_some(),
+            face_enabled: enabled("face", true),
+            face_loaded: self.models.face.is_some(),
+        }
+    }
+
+    pub fn recent_anpr(&self) -> Vec<serde_json::Value> {
+        self.recent_anpr.iter().cloned().collect()
     }
 
     pub fn push_frame(&mut self, cam_id: i64, seq: u64, img: RgbImage) {
@@ -616,6 +656,26 @@ impl FullPipeline {
                     if let Some(rec) = self.anpr_writer.finalize(cam_id, p.track_id, Some(p)) {
                         self.anpr_writer.record(&rec);
                     }
+                    self.anpr_confirmed_total += 1;
+                    let vt = self
+                        .vehicle_type_cache
+                        .get(&(cam_id, p.track_id))
+                        .map(|v| v.label.clone());
+                    let mut item = json!({
+                        "cam": cam_id,
+                        "cam_id": cam_id,
+                        "plate": p.text,
+                        "conf": p.conf,
+                        "valid": true,
+                        "ts": now_s
+                    });
+                    if let Some(vt) = vt {
+                        item["vehicle_type"] = json!(vt);
+                    }
+                    self.recent_anpr.push_back(item);
+                    while self.recent_anpr.len() > 50 {
+                        self.recent_anpr.pop_front();
+                    }
                     if let Some(m) = self.watchlists.match_plate(&p.text) {
                         let cat = if m.entry.kind == WatchlistKind::PlateBolo { "plate_bolo" } else { "plate_whitelist" };
                         if let Some(eid) = self.emit_event(
@@ -735,6 +795,15 @@ impl FullPipeline {
         // Sweep ANPR timeouts cleanly
         for rec in self.anpr_writer.sweep_timeouts(now_s) {
             self.anpr_writer.record(&rec);
+        }
+        while self
+            .recent_anpr
+            .front()
+            .and_then(|v| v["ts"].as_f64())
+            .map(|ts| now_s - ts > 60.0)
+            .unwrap_or(false)
+        {
+            self.recent_anpr.pop_front();
         }
         outputs
     }
