@@ -32,6 +32,42 @@ pub struct Harvester {
 }
 
 impl Harvester {
+    /// Count reviewed/pending candidates from the pool manifest and verdict log.
+    /// Returns `(kept, pending)`; unreviewed manifest ids are pending.
+    pub fn pool_counts(&self) -> (u64, u64) {
+        let mut ids: HashSet<String> = HashSet::new();
+        if let Ok(text) = std::fs::read_to_string(self.root.join("manifest.jsonl")) {
+            for line in text.lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                        ids.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        let mut verdicts: HashMap<String, String> = HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(self.root.join("verdicts.jsonl")) {
+            for line in text.lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    if let (Some(id), Some(verdict)) = (
+                        v.get("id").and_then(|x| x.as_str()),
+                        v.get("verdict").and_then(|x| x.as_str()),
+                    ) {
+                        if matches!(verdict, "keep" | "drop" | "background") {
+                            verdicts.insert(id.to_string(), verdict.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let kept = verdicts.values().filter(|v| v.as_str() == "keep").count() as u64;
+        let pending = ids
+            .iter()
+            .filter(|id| !verdicts.contains_key(id.as_str()))
+            .count() as u64;
+        (kept, pending)
+    }
+
     pub fn from_config(cfg: Option<&Config>, default_pool: &Path) -> Self {
         let root = cfg
             .map(|c| PathBuf::from(c.str_path(&["learning", "paths", "pool"], &default_pool.to_string_lossy())))
