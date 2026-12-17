@@ -55,20 +55,143 @@ impl Letterbox {
 
 /// Virtual fence. CRITICAL: POST /api/fences replaces the WHOLE set, so
 /// unknown keys must round-trip or every save erases them (Dart trap).
+/// Field set mirrors `lib/models/fence.dart` (`Fence`) 1:1; `extra` holds
+/// every key this struct does not manage (server-owned `created_at`, future
+/// backend fields) and is written back untouched.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Fence {
-    pub id: String,
+    #[serde(default)] pub id: String,
     #[serde(default)] pub cam_id: i64,
     #[serde(default = "default_kind")] pub kind: String,
     #[serde(default)] pub points: Vec<[f64; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub direction: Option<String>,
-    #[serde(default)] pub targets: Vec<String>,
+    #[serde(default = "default_direction")] pub direction: String,
+    #[serde(default = "default_targets")] pub targets: Vec<String>,
     #[serde(default)] pub label: String,
     #[serde(default = "default_true")] pub enabled: bool,
+    #[serde(default = "default_severity")] pub severity: String,
+    #[serde(default)] pub loiter_after_s: f64,
+    #[serde(default)] pub armed_from: String,
+    #[serde(default)] pub armed_to: String,
+    #[serde(default)] pub inbound: String,
+    #[serde(default)] pub follow_window_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<f64>,
     #[serde(flatten)] pub extra: BTreeMap<String, serde_json::Value>,
 }
 fn default_kind() -> String { "polygon".into() }
+fn default_direction() -> String { "both".into() }
+fn default_targets() -> Vec<String> { vec!["any".into()] }
+fn default_severity() -> String { "Critical".into() }
 fn default_true() -> bool { true }
+
+pub const FENCE_SEVERITIES: &[&str] = &["Info", "Low", "Medium", "High", "Critical"];
+pub const FENCE_TARGETS: &[&str] = &["person", "vehicle", "any"];
+pub const FENCE_DIRECTIONS: &[&str] = &["a2b", "b2a", "both"];
+pub const FENCE_INBOUND: &[&str] = &["", "a2b", "b2a"];
+pub const MAX_LOITER_S: f64 = 86400.0;
+pub const MAX_FOLLOW_S: f64 = 600.0;
+
+fn is_hhmm(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5 && b[2] == b':'
+        && (b[0] == b'0' || b[0] == b'1') && b[1].is_ascii_digit()
+        && b[3].is_ascii_digit() && b[4].is_ascii_digit()
+        && b[3] <= b'5'
+}
+
+/// Port of `GeoFenceEngine.validate` + `_validate_settings` from
+/// `backend/app/ibvap/geofence.py`. Returns human-readable errors; empty means
+/// the fence set is usable. Used by POST /api/fences before persisting.
+pub fn validate_fences(raw: &serde_json::Value) -> Vec<String> {
+    let Some(arr) = raw.as_array() else { return vec!["fences must be a list".into()] };
+    let mut errs = Vec::new();
+    for (i, r) in arr.iter().enumerate() {
+        let p = format!("fence[{i}]");
+        let Some(o) = r.as_object() else { errs.push(format!("{p}: not an object")); continue; };
+        let kind = o.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if kind != "polygon" && kind != "line" {
+            errs.push(format!("{p}: kind must be one of [\"line\", \"polygon\"]"));
+        }
+        let pts = o.get("points").and_then(|v| v.as_array());
+        let ok_pts = pts.map(|a| a.iter().all(|q| q.as_array().map(|p| p.len() == 2
+                && p.iter().all(|v| v.as_f64().map(|f| (0.0..=1.0).contains(&f)).unwrap_or(false)))
+                .unwrap_or(false))).unwrap_or(false);
+        if !ok_pts {
+            errs.push(format!("{p}: points must be a list of [x,y] with 0<=x,y<=1"));
+        } else {
+            let n = pts.map(|a| a.len()).unwrap_or(0);
+            if kind == "polygon" && n < 3 {
+                errs.push(format!("{p}: a polygon needs at least 3 points"));
+            } else if kind == "line" && n < 2 {
+                errs.push(format!("{p}: a line needs at least 2 points"));
+            }
+        }
+        if let Some(d) = o.get("direction") {
+            if !d.as_str().map(|s| FENCE_DIRECTIONS.contains(&s)).unwrap_or(false) {
+                errs.push(format!("{p}: direction must be one of [\"a2b\", \"b2a\", \"both\"]"));
+            }
+        }
+        if let Some(t) = o.get("targets") {
+            let ok = t.as_array().map(|a| a.iter().all(|v| v.as_str()
+                    .map(|s| FENCE_TARGETS.contains(&s)).unwrap_or(false))).unwrap_or(false);
+            if !ok {
+                errs.push(format!("{p}: targets must be a subset of [\"any\", \"person\", \"vehicle\"]"));
+            }
+        }
+        // cam_id must be an integer (numbers like 1.5 and non-numbers are rejected).
+        if let Some(c) = o.get("cam_id") {
+            let ok = c.as_i64().is_some()
+                || c.as_f64().map(|f| f.fract() == 0.0).unwrap_or(false);
+            if !ok { errs.push(format!("{p}: cam_id must be an integer")); }
+        } else {
+            errs.push(format!("{p}: cam_id must be an integer"));
+        }
+        // _validate_settings: absent and JSON null both mean "unset".
+        match o.get("severity") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) => if !v.as_str().map(|s| FENCE_SEVERITIES.contains(&s)).unwrap_or(false) {
+                errs.push(format!("{p}: severity must be one of {FENCE_SEVERITIES:?}"));
+            },
+        }
+        let num = |v: &serde_json::Value| -> Option<f64> {
+            if v.is_boolean() { None } else { v.as_f64() }
+        };
+        match o.get("loiter_after_s") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) => if !num(v).map(|f| (0.0..=MAX_LOITER_S).contains(&f)).unwrap_or(false) {
+                errs.push(format!("{p}: loiter_after_s must be a number of seconds between 0 and {}", MAX_LOITER_S as i64));
+            },
+        }
+        let str_or_empty = |k: &str| o.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let frm = str_or_empty("armed_from");
+        let to = str_or_empty("armed_to");
+        for (name, val) in [("armed_from", &frm), ("armed_to", &to)] {
+            if let Some(v) = o.get(name) {
+                if !v.is_null() && !v.is_string() {
+                    errs.push(format!("{p}: {name} must be a 24-hour HH:MM time"));
+                } else if !val.is_empty() && !is_hhmm(val) {
+                    errs.push(format!("{p}: {name} must be a 24-hour HH:MM time"));
+                }
+            }
+        }
+        if frm.is_empty() != to.is_empty() {
+            errs.push(format!("{p}: armed_from and armed_to must be set together"));
+        }
+        match o.get("inbound") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) => if !v.as_str().map(|s| FENCE_INBOUND.contains(&s)).unwrap_or(false) {
+                errs.push(format!("{p}: inbound must be one of [\"\", \"a2b\", \"b2a\"]"));
+            },
+        }
+        match o.get("follow_window_s") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) => if !num(v).map(|f| (0.0..=MAX_FOLLOW_S).contains(&f)).unwrap_or(false) {
+                errs.push(format!("{p}: follow_window_s must be a number of seconds between 0 and {}", MAX_FOLLOW_S as i64));
+            },
+        }
+    }
+    errs
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FenceFile {

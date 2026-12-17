@@ -9,7 +9,10 @@ version = "0.1.0"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: without it serde_json's parser can drift in the last digit
+# on 17-digit floats, which breaks re-hashing evidence-chain records written
+# by the Python backend (verified against F:\IBVAP\data\hash_chain.jsonl).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_yaml = "0.9"
 thiserror = "2"
 sha2 = "0.10"
