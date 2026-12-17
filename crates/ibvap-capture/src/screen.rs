@@ -1,0 +1,203 @@
+//! Windows screen / monitor capture source (`BitBlt` + `GetDIBits`).
+use crate::{Frame, FrameSource};
+use image::RgbImage;
+
+#[derive(Debug, Clone)]
+pub struct MonitorRect {
+    pub index: usize,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub primary: bool,
+}
+
+#[cfg(windows)]
+pub fn list_monitors() -> Vec<MonitorRect> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+
+    unsafe extern "system" fn cb(
+        _hmon: HMONITOR,
+        _hdc: HDC,
+        rc: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let out = unsafe { &mut *(data.0 as *mut Vec<MonitorRect>) };
+        let r = unsafe { *rc };
+        let idx = out.len();
+        out.push(MonitorRect {
+            index: idx,
+            left: r.left,
+            top: r.top,
+            width: (r.right - r.left).max(1),
+            height: (r.bottom - r.top).max(1),
+            primary: r.left == 0 && r.top == 0,
+        });
+        BOOL(1)
+    }
+
+    let mut out = Vec::new();
+    unsafe {
+        let ptr = &mut out as *mut Vec<MonitorRect>;
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(ptr as isize));
+    }
+    if out.is_empty() {
+        out.push(MonitorRect {
+            index: 0,
+            left: 0,
+            top: 0,
+            width: 1280,
+            height: 720,
+            primary: true,
+        });
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn list_monitors() -> Vec<MonitorRect> {
+    vec![MonitorRect {
+        index: 0,
+        left: 0,
+        top: 0,
+        width: 1280,
+        height: 720,
+        primary: true,
+    }]
+}
+
+#[cfg(windows)]
+pub fn capture_region_rgb(left: i32, top: i32, width: i32, height: i32) -> Result<RgbImage, String> {
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        SRCCOPY,
+    };
+
+    if width <= 0 || height <= 0 {
+        return Err("invalid capture dimensions".into());
+    }
+    unsafe {
+        let hdc_screen = GetDC(None);
+        if hdc_screen.is_invalid() {
+            return Err("GetDC(screen) failed".into());
+        }
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        if hdc_mem.is_invalid() {
+            ReleaseDC(None, hdc_screen);
+            return Err("CreateCompatibleDC failed".into());
+        }
+        let hbm = CreateCompatibleBitmap(hdc_screen, width, height);
+        if hbm.is_invalid() {
+            let _ = DeleteDC(hdc_mem);
+            ReleaseDC(None, hdc_screen);
+            return Err("CreateCompatibleBitmap failed".into());
+        }
+        let old = SelectObject(hdc_mem, hbm.into());
+        let blt_ok = BitBlt(hdc_mem, 0, 0, width, height, Some(hdc_screen), left, top, SRCCOPY);
+        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down scanlines
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lines = GetDIBits(
+            hdc_mem,
+            hbm,
+            0,
+            height as u32,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = SelectObject(hdc_mem, old);
+        let _ = DeleteObject(hbm.into());
+        let _ = DeleteDC(hdc_mem);
+        ReleaseDC(None, hdc_screen);
+
+        if blt_ok.is_err() || lines == 0 {
+            return Err("screen BitBlt/GetDIBits failed".into());
+        }
+        let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        for px in bgra.as_chunks::<4>().0 {
+            rgb.push(px[2]);
+            rgb.push(px[1]);
+            rgb.push(px[0]);
+        }
+        RgbImage::from_raw(width as u32, height as u32, rgb)
+            .ok_or_else(|| "RgbImage size mismatch".into())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn capture_region_rgb(_left: i32, _top: i32, width: i32, height: i32) -> Result<RgbImage, String> {
+    Ok(RgbImage::new(width.max(1) as u32, height.max(1) as u32))
+}
+
+pub struct ScreenSource {
+    pub cam_id: i64,
+    pub monitor_index: usize,
+    seq: u64,
+}
+
+impl ScreenSource {
+    pub fn new(cam_id: i64, spec: &str) -> Self {
+        let idx = spec
+            .trim()
+            .strip_prefix("monitor:")
+            .or_else(|| spec.trim().strip_prefix("screen:"))
+            .unwrap_or(spec.trim())
+            .parse::<usize>()
+            .unwrap_or(0);
+        Self {
+            cam_id,
+            monitor_index: idx,
+            seq: 0,
+        }
+    }
+}
+
+impl FrameSource for ScreenSource {
+    fn next_frame(&mut self) -> Option<Frame> {
+        let mons = list_monitors();
+        let m = mons.get(self.monitor_index).or_else(|| mons.first())?;
+        let mut img = capture_region_rgb(m.left, m.top, m.width, m.height).ok()?;
+        // Downscale ultra-wide/4K desktops to max 1280px wide to keep detector fast.
+        if img.width() > 1280 {
+            let new_h = (img.height() as f32 * (1280.0 / img.width() as f32)).round() as u32;
+            img = image::imageops::resize(
+                &img,
+                1280,
+                new_h.max(2),
+                image::imageops::FilterType::Triangle,
+            );
+        }
+        self.seq += 1;
+        Some(Frame {
+            cam_id: self.cam_id,
+            seq: self.seq,
+            image: img,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_monitor_listing_non_empty() {
+        let mons = list_monitors();
+        assert!(!mons.is_empty());
+        assert!(mons[0].width > 0 && mons[0].height > 0);
+    }
+}
