@@ -6,6 +6,7 @@ mod api;
 mod clips_wl;
 mod media;
 mod runtime;
+mod svc;
 mod ws_routes;
 
 use axum::{
@@ -22,7 +23,7 @@ use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const WRITE_DENIED: &str = "write access denied — send the API token in the \
 X-IBVAP-Token header (see data/api_token on the server)";
@@ -56,6 +57,7 @@ pub struct Inner {
     pub weapon_registry_path: PathBuf,
     pub active_model: String,
     pub switching: bool,
+    pub switch_error: Option<String>,
     pub switch_target: Option<String>,
     pub store: Option<EventStore>,
     pub chain: EvidenceChain,
@@ -419,6 +421,7 @@ pub fn build_state(l: Launch) -> AppState {
             models_dir,
             active_model,
             switching: false,
+            switch_error: None,
             switch_target: None,
             store,
             chain: EvidenceChain::new(chain_path),
@@ -454,7 +457,8 @@ pub fn router(state: AppState) -> Router {
         .route("/cam/{cam_id}", get(media::cam_page))
         .route("/camera/{cam_id}", get(media::cam_page))
         .route("/meta/{cam_id}", get(api::meta))
-        .route("/stream", get(media::stream_mjpeg_all))
+        .route("/stream", get(media::stream_mosaic))
+        .route("/stream/mjpeg", get(media::stream_mjpeg_all))
         .route("/stream/{cam_id}", get(media::stream_mjpeg_cam))
         .route("/snap/{cam_id}/{name}", get(media::snap_file))
         .route("/anpr_snap/{cam_id}/{name}", get(media::anpr_snap_file))
@@ -469,7 +473,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/face/results", get(media::face_results))
         .route("/api/face/gallery", get(media::face_gallery))
         .route("/api/learn/pool", get(api::learn_pool))
-        .route("/api/streams", get(api::get_streams).post(api::post_streams))
+        .route("/api/streams", get(api::get_streams).post(api::post_streams).put(api::post_streams))
         .route("/api/mobile-info", get(api::mobile_info))
         .route("/api/evidence/recent", get(api::evidence_recent))
         .route("/api/evidence/verify", get(api::evidence_verify))
@@ -486,7 +490,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/learn/retrain", post(api::learn_retrain))
         .route("/api/shutdown", post(api::shutdown))
         .route("/api/events/{event_id}/ack", post(api::ack_event))
-        .route("/api/streams/{cam_id}", delete(api::delete_stream))
+        .route(
+            "/api/streams/{cam_id}",
+            delete(api::delete_stream)
+                .post(api::update_stream)
+                .put(api::update_stream),
+        )
         .route("/ws/live", get(ws_routes::ws_live))
         .route("/ws/camera/{cam_id}", get(ws_routes::ws_camera))
         .route("/api/watchlists", get(clips_wl::get_watchlists).post(clips_wl::post_watchlist))
@@ -528,12 +537,24 @@ async fn main() {
     let state = build_state(launch);
     let app = router(state.clone());
 
+    if has_flag("--service") {
+        svc::set_desired_state_running();
+        std::thread::Builder::new()
+            .name("ibvap-service-dispatcher".into())
+            .spawn(move || {
+                if let Err(e) = svc::run_dispatcher("IBVAPServer") {
+                    eprintln!("ibvap-server: service dispatcher: {e}");
+                }
+            })
+            .ok();
+    }
+
     if https_port > 0 {
         let (cert_dir, lan_ip) = {
             let g = state.inner.lock().unwrap();
             (
                 PathBuf::from(g.cfg_str(&["cctv", "ingest", "cert_dir"], "certs")),
-                g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1"),
+                runtime::effective_lan_ip(&g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1")),
             )
         };
         let app_tls = app.clone();
@@ -550,12 +571,25 @@ async fn main() {
         has_flag("--service")
     );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
+    let shutdown = async {
+        loop {
+            if svc::stop_requested() {
+                println!("ibvap-server: service stop requested; shutting down");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown)
     .await
     .expect("serve");
+    println!("ibvap-server: stopping capture workers and pipeline");
+    state.runtime.shutdown();
+    svc::mark_server_stopped();
 }
 
 #[cfg(test)]
@@ -727,7 +761,8 @@ mod tests {
         assert!(s["raw_url"].as_str().unwrap().contains("u:p@"));
         assert!(!s["url"].as_str().unwrap().contains("p@"));
         assert_eq!(s["type"], "rtsp");
-        assert_eq!(v["streams"][0]["phone_url"], "https://127.0.0.1:8443/cam/0");
+        assert!(v["streams"][0]["phone_url"].as_str().unwrap().starts_with("https://"));
+        assert!(v["streams"][0]["phone_url"].as_str().unwrap().ends_with(":8443/cam/0"));
         assert!(std::fs::read_to_string(dir.join("data/streams.json")).unwrap().contains("streams"));
         let (st, v) = call(&app, "DELETE", "/api/streams/1", tok, None).await;
         assert_eq!(st, StatusCode::ACCEPTED);
@@ -748,6 +783,8 @@ mod tests {
         let (st, v) = call(&app, "POST", "/api/streams/probe", tok, Some(json!({"url": "ws"}))).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["ok"], true);
+        assert_eq!(v["width"], 0);
+        assert_eq!(v["latency_ms"], 0.0);
     }
 
     #[tokio::test]
