@@ -56,8 +56,6 @@ pub struct Inner {
     pub registry_path: PathBuf,
     pub weapon_registry_path: PathBuf,
     pub active_model: String,
-    pub switching: bool,
-    pub switch_error: Option<String>,
     pub switch_target: Option<String>,
     pub store: Option<EventStore>,
     pub chain: EvidenceChain,
@@ -384,7 +382,7 @@ pub fn build_state(l: Launch) -> AppState {
             let fences_bg = fences.fences.clone();
             let chain_bg = chain_path.clone();
             let streams_bg = streams.clone();
-            std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name("ibvap-model-loader".into())
                 .spawn(move || {
                     rt_bg.start_live_pipeline(
@@ -397,7 +395,9 @@ pub fn build_state(l: Launch) -> AppState {
                         &streams_bg,
                     );
                 })
-                .ok();
+            {
+                eprintln!("ibvap-server: model loader thread failed to start: {e}");
+            }
         }
     }
 
@@ -420,8 +420,6 @@ pub fn build_state(l: Launch) -> AppState {
             weapon_registry_path: models_dir.join("weapon_registry.json"),
             models_dir,
             active_model,
-            switching: false,
-            switch_error: None,
             switch_target: None,
             store,
             chain: EvidenceChain::new(chain_path),
@@ -539,14 +537,16 @@ async fn main() {
 
     if has_flag("--service") {
         svc::set_desired_state_running();
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("ibvap-service-dispatcher".into())
             .spawn(move || {
                 if let Err(e) = svc::run_dispatcher("IBVAPServer") {
                     eprintln!("ibvap-server: service dispatcher: {e}");
                 }
             })
-            .ok();
+        {
+            eprintln!("ibvap-server: service dispatcher thread failed to start: {e}");
+        }
     }
 
     if https_port > 0 {
@@ -883,5 +883,154 @@ mod tests {
         let (st, v) = call(&app, "GET", "/api/clips", None, None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn model_profiles_registry_and_switch_resolution() {
+        let (state, _dir) = test_state("model_resolution");
+        let tok = Some("test-token-0123456789abcdefghij");
+        let models_dir = state.inner.lock().unwrap().models_dir.clone();
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::write(models_dir.join("yolo26n.onnx"), b"stub").unwrap();
+        std::fs::write(models_dir.join("ft.onnx"), b"stub").unwrap();
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg_json = json!({
+                "model_profiles": {
+                    "nano": {"label": "Nano", "det_weights": "yolo26n.onnx", "max_batch": 4}
+                }
+            });
+            g.registry_path = models_dir.join("registry.json");
+            std::fs::write(
+                &g.registry_path,
+                r#"[{"name":"thermal_x","weights":"models/ft.onnx","label":"Thermal","base_mAP":{"mAP50":0.61,"mAP50_95":0.36},"ft_mAP":{"mAP50":0.84,"mAP50_95":0.52},"delta":0.16,"kind":"thermal","dataset":"LLVIP","created":1.0}]"#,
+            )
+            .unwrap();
+        }
+        let app = router(state.clone());
+        let (st, v) = call(&app, "GET", "/api/models", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["profiles"]["nano"]["weights"], "yolo26n.onnx");
+        assert_eq!(v["profiles"]["nano"]["configured"], true);
+        assert_eq!(v["profiles"]["thermal_x"]["ref"], true);
+        assert_eq!(v["profiles"]["thermal_x"]["base_mAP"], json!(0.36));
+        assert_eq!(v["profiles"]["thermal_x"]["ft_mAP"], json!(0.52));
+        assert_eq!(v["profiles"]["thermal_x"]["delta"], json!(0.16));
+
+        // Configured profile resolves `det_weights`, then reaches runtime swap.
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/switch-model",
+            tok,
+            Some(json!({"profile": "NANO"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().contains("no live inference pipeline"));
+
+        // Registry `weights_ref` resolves `models/...` into models_dir.
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/switch-model",
+            tok,
+            Some(json!({"weights_ref": "thermal_x"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().contains("no live inference pipeline"));
+
+        // Missing file is a named 400 instead of a queued fake switch.
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/switch-model",
+            tok,
+            Some(json!({"weights": "does-not-exist.onnx"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap().contains("weights file not found"));
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/switch-model",
+            tok,
+            Some(json!({"weights_ref": "missing"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap().contains("Unknown weights_ref"));
+    }
+
+    #[tokio::test]
+    async fn status_calibration_retrain_validation_and_forwarding() {
+        let (state, _dir) = test_state("calib_status");
+        let tok = Some("test-token-0123456789abcdefghij");
+        let app = router(state.clone());
+
+        let (st, v) = call(&app, "GET", "/status", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["buffered_bgr"], json!({}));
+        assert!(v["mosaic"]["tiles"].is_array());
+        assert!(v["learning"]["calibration"]["enabled"].is_boolean());
+
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/learn/calibration",
+            tok,
+            Some(json!({"action": "bogus"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(v["errors"][0], "action: reset|freeze|unfreeze|set");
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/learn/calibration",
+            tok,
+            Some(json!({"action": "set", "person_delta": "x", "cam_id": "abc"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let errs = v["errors"].as_array().unwrap();
+        assert!(errs.iter().any(|e| e == "person_delta: number"));
+        assert!(errs.iter().any(|e| e == "cam_id: int or null"));
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/learn/calibration",
+            tok,
+            Some(json!({"action": "set", "cam_id": 0, "person_delta": 0.1})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().contains("no live inference pipeline"));
+
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/learn/retrain",
+            tok,
+            Some(json!({"mode": "anpr", "target": "bogus"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(v["errors"][0], "target must be detector or ocr");
+        let (st, _v) = call(
+            &app,
+            "POST",
+            "/api/learn/retrain",
+            tok,
+            Some(json!({"epochs": 0})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // Missing mode defaults to detector; absent training script is a named 503.
+        let (st, v) = call(&app, "POST", "/api/learn/retrain", tok, Some(json!({}))).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().contains("training script not found"));
     }
 }
