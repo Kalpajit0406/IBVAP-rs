@@ -45,6 +45,7 @@ pub enum PipelineCmd {
         weights: PathBuf,
         max_batch: usize,
         provider: Provider,
+        label: Option<String>,
         done: Option<mpsc::SyncSender<Result<String, String>>>,
     },
     Calibrate {
@@ -100,6 +101,17 @@ pub struct PipelineMetrics {
     pub harvester_pending: u64,
     pub harvester_kept: u64,
     pub calibrator: serde_json::Value,
+    pub snapshots_enabled: bool,
+    pub snapshots_written: u64,
+    pub snapshots_dir: String,
+    pub snapshots_escalate_posture: bool,
+    pub anpr_writer_written: u64,
+    pub face_writer_written: u64,
+    pub behaviour: serde_json::Value,
+    pub fps: f64,
+    pub worker_bps: f64,
+    pub muxer_tps: f64,
+    pub snapshots_dropped: u64,
 }
 
 pub struct AsyncPipelineHandle {
@@ -137,6 +149,12 @@ impl AsyncPipelineHandle {
                 if tick_interval.as_millis() < 10 {
                     tick_interval = Duration::from_millis(16);
                 }
+                let mut win_start = Instant::now();
+                let mut win_frames = 0u64;
+                let mut win_batches = 0u64;
+                let mut win_ticks = 0u64;
+                let mut last_pool_check: Option<Instant> = None;
+                let mut cached_pool = (0u64, 0u64);
                 while !stop_w.load(Ordering::Relaxed) {
                     // Wait briefly for at least one command so idle CPU stays near 0%.
                     match rx.recv_timeout(tick_interval) {
@@ -162,7 +180,11 @@ impl AsyncPipelineHandle {
                     let t0 = Instant::now();
                     let batch = pipeline.process_tick();
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    win_ticks += 1;
+                    let mut dropped_now = false;
                     if !batch.is_empty() {
+                        win_frames += batch.len() as u64;
+                        win_batches += 1;
                         {
                             let mut map = latest_w.lock().unwrap();
                             for item in &batch {
@@ -190,17 +212,27 @@ impl AsyncPipelineHandle {
                                 h.frames_in += 1;
                             }
                         }
-                        if let Some(otx) = out_w.lock().unwrap().as_ref() {
-                            let _ = otx.try_send(batch);
-                        }
+                        dropped_now = if let Some(otx) = out_w.lock().unwrap().as_ref() {
+                            otx.try_send(batch).is_err()
+                        } else {
+                            false
+                        };
                     }
                     // Publish telemetry every pass (even gated-only passes update counters).
                     {
                         let stats = &pipeline.mux.stats;
                         let cam_stats = pipeline.mux.camera_stats();
                         let sub = pipeline.subsystem_state();
-                        let (kept, pending) = pipeline.harvester.pool_counts();
-                        let calib = pipeline.calibrator.snapshot(now_epoch_s());
+                        let now = Instant::now();
+                        let pool_due = last_pool_check
+                            .map(|t| now.duration_since(t) >= Duration::from_secs(1))
+                            .unwrap_or(true);
+                        if pool_due {
+                            cached_pool = pipeline.harvester.pool_counts();
+                            last_pool_check = Some(now);
+                        }
+                        let (kept, pending) = cached_pool;
+                        let calib = pipeline.calibrator.status();
                         let anpr_recent = pipeline.recent_anpr();
                         let anpr_total = pipeline.anpr_confirmed_total;
                         let crossings = pipeline.geofence.total_crossings;
@@ -252,6 +284,41 @@ impl AsyncPipelineHandle {
                         m.harvester_kept = kept;
                         m.harvester_pending = pending;
                         m.calibrator = calib;
+                        m.snapshots_enabled = pipeline.snapshots.enabled;
+                        m.snapshots_written = pipeline.snapshots.written;
+                        m.snapshots_dir = pipeline.snapshots.dir.to_string_lossy().into_owned();
+                        m.snapshots_escalate_posture = pipeline.snapshots.escalate_posture;
+                        m.anpr_writer_written = pipeline.anpr_writer.written;
+                        m.face_writer_written = pipeline.face_writer.written;
+                        let be = &pipeline.behaviour;
+                        m.behaviour = serde_json::json!({
+                            "enabled": be.enabled,
+                            "running": {
+                                "enabled": be.run_on,
+                                "events": be.running_alerts,
+                                "speed_bh_s": be.run_speed
+                            },
+                            "group": {
+                                "enabled": be.grp_on,
+                                "events": be.group_alerts,
+                                "min_size": be.grp_min,
+                                "radius_bh": be.grp_radius,
+                                "min_duration_s": be.grp_min_s
+                            }
+                        });
+                        if dropped_now {
+                            m.snapshots_dropped += 1;
+                        }
+                        let wall = win_start.elapsed().as_secs_f64();
+                        if wall >= 1.0 {
+                            m.fps = win_frames as f64 / wall;
+                            m.worker_bps = win_batches as f64 / wall;
+                            m.muxer_tps = win_ticks as f64 / wall;
+                            win_start = Instant::now();
+                            win_frames = 0;
+                            win_batches = 0;
+                            win_ticks = 0;
+                        }
                     }
                 }
             })
@@ -278,8 +345,8 @@ impl AsyncPipelineHandle {
         let _ = self.tx.try_send(PipelineCmd::PushH264 { cam_id, packet });
     }
 
-    pub fn send(&self, cmd: PipelineCmd) {
-        let _ = self.tx.send(cmd);
+    pub fn send(&self, cmd: PipelineCmd) -> bool {
+        self.tx.send(cmd).is_ok()
     }
 
     pub fn latest_for(&self, cam_id: i64) -> Option<FrameOutput> {
@@ -327,15 +394,19 @@ fn apply_cmd(pipeline: &mut FullPipeline, cmd: PipelineCmd) -> bool {
             weights,
             max_batch,
             provider,
+            label,
             done,
         } => {
             let result = match Detector::load_batch_with_fallback(&weights, max_batch, provider) {
                 Ok(det) => {
-                    let name = weights
+                    let fallback = weights
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or("detector")
                         .to_string();
+                    let name = label
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(fallback);
                     pipeline.mux.swap_detector(det);
                     pipeline.set_model_name(name.clone());
                     Ok(name)
@@ -355,9 +426,16 @@ fn apply_cmd(pipeline: &mut FullPipeline, cmd: PipelineCmd) -> bool {
             person_delta,
             vehicle_delta,
         } => {
+            let cal_now = now_epoch_s();
             pipeline
                 .calibrator
                 .apply_action(&action, cam_id, person_delta, vehicle_delta);
+            if pipeline.calibrator.enabled {
+                let path = pipeline.calibration_path.clone();
+                if let Err(e) = pipeline.calibrator.save(&path, cal_now) {
+                    eprintln!("ibvap-pipeline: calibration save failed: {e}");
+                }
+            }
         }
         PipelineCmd::Stop => return false,
     }
