@@ -8,6 +8,25 @@ use ibvap_core::{Config, Detection, TrackTrail};
 use ibvap_inference::Detector;
 use ibvap_tracking::Tracker;
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_epoch_s() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Per-camera counters published to `/status` and `/api/health`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct CamStreamStats {
+    pub fps: f64,
+    pub frames_in: u64,
+    pub frames_inferred: u64,
+    pub frames_gated: u64,
+    pub frames_rate_skipped: u64,
+    pub last_frame_ts: f64,
+}
 
 pub mod async_runner;
 pub mod engine;
@@ -180,6 +199,8 @@ struct CamState {
     gate: MotionGate, tracker: Tracker,
     last_detect_tick: i64, last_dets: Vec<Detection>,
     prev_dets: Vec<Detection>, slot: Option<(u64, image::RgbImage)>,
+    frames_in: u64, frames_inferred: u64, frames_gated: u64,
+    frames_rate_skipped: u64, last_frame_ts: f64, fps_ema: f64,
 }
 
 pub struct StreamMuxer {
@@ -205,6 +226,8 @@ impl StreamMuxer {
             gate: MotionGate::from_config(cfg.as_ref()),
             tracker: Tracker::new(), last_detect_tick: -1_000_000,
             last_dets: vec![], prev_dets: vec![], slot: None,
+            frames_in: 0, frames_inferred: 0, frames_gated: 0,
+            frames_rate_skipped: 0, last_frame_ts: 0.0, fps_ema: 0.0,
         })
     }
     /// One-deep slot per stream (nvstreammux-style): newest frame wins,
@@ -224,6 +247,25 @@ impl StreamMuxer {
     pub fn gate_stats(&self, cam_id: i64) -> Option<GateStats> {
         self.cams.get(&cam_id).map(|c| c.gate.stats.clone())
     }
+    /// Snapshot of per-camera frame counts, gating and FPS for the status API.
+    pub fn camera_stats(&self) -> HashMap<i64, CamStreamStats> {
+        self.cams
+            .iter()
+            .map(|(&id, c)| {
+                (
+                    id,
+                    CamStreamStats {
+                        fps: c.fps_ema,
+                        frames_in: c.frames_in,
+                        frames_inferred: c.frames_inferred,
+                        frames_gated: c.frames_gated,
+                        frames_rate_skipped: c.frames_rate_skipped,
+                        last_frame_ts: c.last_frame_ts,
+                    },
+                )
+            })
+            .collect()
+    }
     /// Drain all slots on one shared tick; returns one result per stream
     /// that had a frame. Inferred streams went through ONE batched call
     /// per max_batch chunk; others carry tracks forward extrapolated.
@@ -239,13 +281,32 @@ impl StreamMuxer {
         for id in ids {
             let Some((seq, img)) = self.cam(id).slot.take() else { continue };
             self.stats.frames_in += 1;
+            let now = now_epoch_s();
+            {
+                let st = self.cam(id);
+                st.frames_in += 1;
+                if st.last_frame_ts > 0.0 {
+                    let dt = now - st.last_frame_ts;
+                    if dt > 1e-3 {
+                        let inst = 1.0 / dt;
+                        st.fps_ema = if st.fps_ema == 0.0 {
+                            inst
+                        } else {
+                            0.85 * st.fps_ema + 0.15 * inst
+                        };
+                    }
+                }
+                st.last_frame_ts = now;
+            }
             if tick - self.cam(id).last_detect_tick < detect_every {
                 self.stats.frames_rate_skipped += 1;
+                self.cam(id).frames_rate_skipped += 1;
                 results.push(self.carry(id, seq, false));
                 continue;
             }
             if self.motion_gating && !self.cam(id).gate.should_detect(&img) {
                 self.stats.frames_gated += 1;
+                self.cam(id).frames_gated += 1;
                 self.cam(id).last_detect_tick = tick;
                 results.push(self.carry(id, seq, true));
                 continue;
@@ -268,6 +329,7 @@ impl StreamMuxer {
             for ((id, seq, _), dets) in chunk.iter().zip(outputs) {
                 let st = self.cam(*id);
                 st.last_detect_tick = tick;
+                st.frames_inferred += 1;
                 st.prev_dets = st.last_dets.clone();
                 let tracked = st.tracker.update(dets);
                 st.last_dets = tracked.clone();
