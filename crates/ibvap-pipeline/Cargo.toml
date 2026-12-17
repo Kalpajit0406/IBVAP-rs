@@ -7,8 +7,11 @@ license.workspace = true
 cuda = ["ibvap-inference/cuda"]
 tensorrt = ["ibvap-inference/tensorrt"]
 [dependencies]
+ibvap-capture = { path = "../ibvap-capture" }
 ibvap-core = { path = "../ibvap-core" }
 ibvap-inference = { path = "../ibvap-inference" }
+ibvap-logic = { path = "../ibvap-logic" }
 ibvap-tracking = { path = "../ibvap-tracking" }
 image.workspace = true
 serde.workspace = true
+serde_json.workspace = true
