@@ -3,7 +3,10 @@
 //! in `media.rs`. Subsystems that are not wired to a live inference pipeline
 //! report `{"enabled": false}` rather than synthetic values.
 mod api;
+mod clips_wl;
 mod media;
+mod runtime;
+mod ws_routes;
 
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -16,11 +19,10 @@ use axum::{
 use ibvap_core::{Config, FenceFile};
 use ibvap_logic::{EvidenceChain, EventStore};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const WRITE_DENIED: &str = "write access denied — send the API token in the \
 X-IBVAP-Token header (see data/api_token on the server)";
@@ -28,6 +30,8 @@ X-IBVAP-Token header (see data/api_token on the server)";
 #[derive(Clone)]
 pub struct AppState {
     pub inner: Arc<Mutex<Inner>>,
+    pub runtime: Arc<runtime::RuntimeHub>,
+    pub static_dir: Option<PathBuf>,
     pub token: String,
     pub require_token: bool,
     pub allow_loopback: bool,
@@ -289,6 +293,8 @@ pub struct Launch {
     pub port: u16,
     pub https_port: u16,
     pub token: Option<String>,
+    pub live_pipeline: bool,
+    pub static_dir: Option<PathBuf>,
 }
 
 pub fn build_state(l: Launch) -> AppState {
@@ -352,6 +358,46 @@ pub fn build_state(l: Launch) -> AppState {
         .and_then(|v| v.as_str().map(str::to_string))
         .or_else(|| get(&["model", "weights"]).and_then(|v| v.as_str().map(stem)))
         .unwrap_or_else(|| "yolo26n".to_string());
+    let lan_phone_intake = get(&["cctv", "ingest", "lan_phone_intake"])
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let snapshots_dir = s_or(&["snapshots", "dir"], l.data_dir.join("snapshots"));
+    let anpr_dir = s_or(&["anpr_results", "dir"], l.data_dir.join("anpr_results"));
+    let face_dir = s_or(&["face", "dir"], l.data_dir.join("face_results"));
+    let face_gallery = s_or(&["face", "gallery"], face_root.join("gallery.json"));
+    let learn_pool = s_or(&["learning", "paths", "pool"], l.data_dir.join("learning"));
+    let registry_path = s_or(&["model", "registry"], models_dir.join("registry.json"));
+
+    let watchlists_path = s_or(&["watchlists", "store"], l.data_dir.join("watchlists.json"));
+    let clips_dir = s_or(&["clips", "dir"], l.data_dir.join("clips"));
+    let runtime = runtime::RuntimeHub::new(watchlists_path, clips_dir);
+    if l.live_pipeline {
+        let store_live = EventStore::open(&db_path, get(&["site"]).as_ref()).ok();
+        if let Some(st_live) = store_live {
+            let rt_bg = runtime.clone();
+            let cfg_bg = cfg_json.clone();
+            let data_bg = l.data_dir.clone();
+            let models_bg = models_dir.clone();
+            let fences_bg = fences.fences.clone();
+            let chain_bg = chain_path.clone();
+            let streams_bg = streams.clone();
+            std::thread::Builder::new()
+                .name("ibvap-model-loader".into())
+                .spawn(move || {
+                    rt_bg.start_live_pipeline(
+                        &cfg_bg,
+                        &data_bg,
+                        &models_bg,
+                        fences_bg,
+                        st_live,
+                        chain_bg,
+                        &streams_bg,
+                    );
+                })
+                .ok();
+        }
+    }
 
     AppState {
         inner: Arc::new(Mutex::new(Inner {
@@ -362,13 +408,13 @@ pub fn build_state(l: Launch) -> AppState {
             layout: json!({"mode": "grid", "mains": []}),
             streams,
             streams_path,
-            snapshots_dir: s_or(&["snapshots", "dir"], l.data_dir.join("snapshots")),
-            anpr_dir: s_or(&["anpr_results", "dir"], l.data_dir.join("anpr_results")),
-            face_dir: s_or(&["face", "dir"], l.data_dir.join("face_results")),
-            face_gallery: s_or(&["face", "gallery"], face_root.join("gallery.json")),
+            snapshots_dir,
+            anpr_dir,
+            face_dir,
+            face_gallery,
             face_thumbs: face_root.join("thumbs"),
-            learn_pool: s_or(&["learning", "paths", "pool"], l.data_dir.join("learning")),
-            registry_path: s_or(&["model", "registry"], models_dir.join("registry.json")),
+            learn_pool,
+            registry_path,
             weapon_registry_path: models_dir.join("weapon_registry.json"),
             models_dir,
             active_model,
@@ -378,13 +424,13 @@ pub fn build_state(l: Launch) -> AppState {
             chain: EvidenceChain::new(chain_path),
             http_port: l.port,
             https_port: l.https_port,
-            lan_phone_intake: get(&["cctv", "ingest", "lan_phone_intake"])
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            lan_phone_intake,
             last_train: json!({"state": "idle"}),
             frame_seq: 0,
             shutdown: false,
         })),
+        runtime,
+        static_dir: l.static_dir,
         token,
         require_token,
         allow_loopback,
@@ -441,6 +487,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/shutdown", post(api::shutdown))
         .route("/api/events/{event_id}/ack", post(api::ack_event))
         .route("/api/streams/{cam_id}", delete(api::delete_stream))
+        .route("/ws/live", get(ws_routes::ws_live))
+        .route("/ws/camera/{cam_id}", get(ws_routes::ws_camera))
+        .route("/api/watchlists", get(clips_wl::get_watchlists).post(clips_wl::post_watchlist))
+        .route("/api/watchlists/{id}", delete(clips_wl::delete_watchlist))
+        .route("/api/clips", get(clips_wl::list_clips))
+        .route("/clips/{cam_id}/{file}", get(clips_wl::serve_clip))
+        .route("/api/health", get(clips_wl::health))
         .layer(guard)
         .with_state(state)
 }
@@ -454,8 +507,13 @@ async fn main() {
             .map(|w| w[1].clone())
             .unwrap_or_else(|| default.to_string())
     };
+    let has_flag = |flag: &str| args.iter().any(|a| a == flag);
     let port: u16 = arg("--port", "8090").parse().unwrap_or(8090);
     let https_port: u16 = arg("--https-port", "8443").parse().unwrap_or(8443);
+    let static_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--static-dir")
+        .map(|w| PathBuf::from(&w[1]));
     let launch = Launch {
         cfg_path: PathBuf::from(arg("--config", "config.yaml")),
         data_dir: PathBuf::from(arg("--data-dir", "data")),
@@ -463,15 +521,33 @@ async fn main() {
         port,
         https_port,
         token: None,
+        live_pipeline: !has_flag("--no-pipeline"),
+        static_dir,
     };
     let cfg_path = launch.cfg_path.clone();
     let state = build_state(launch);
-    let app = router(state);
+    let app = router(state.clone());
+
+    if https_port > 0 {
+        let (cert_dir, lan_ip) = {
+            let g = state.inner.lock().unwrap();
+            (
+                PathBuf::from(g.cfg_str(&["cctv", "ingest", "cert_dir"], "certs")),
+                g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1"),
+            )
+        };
+        let app_tls = app.clone();
+        tokio::spawn(async move {
+            ws_routes::spawn_https_phone_server(app_tls, https_port, cert_dir, lan_ip).await;
+        });
+    }
+
     let addr = format!("0.0.0.0:{port}");
     let have_cfg = cfg_path.exists();
     println!(
-        "ibvap-rs server listening on {addr} (config: {})",
-        if have_cfg { cfg_path.display().to_string() } else { "none — using defaults".into() }
+        "ibvap-rs server listening on {addr} (config: {}, service: {})",
+        if have_cfg { cfg_path.display().to_string() } else { "none — using defaults".into() },
+        has_flag("--service")
     );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     axum::serve(
@@ -505,6 +581,8 @@ mod tests {
             port: 0,
             https_port: 8443,
             token: Some("test-token-0123456789abcdefghij".into()),
+            live_pipeline: false,
+            static_dir: None,
         });
         (state, dir)
     }
@@ -545,13 +623,13 @@ mod tests {
     #[test]
     fn utc_stamp_format() {
         assert_eq!(utc_stamp(0.0), "19700101_000000");
-        assert!(utc_stamp(1_787_508_291.0).starts_with("20260824_1"));
+        assert_eq!(utc_stamp(1_787_508_291.0), "20260823_180451");
     }
 
     #[tokio::test]
     async fn write_guard_requires_token() {
         let (state, _dir) = test_state("guard");
-        let app = router(state);
+        let app = router(state.clone());
         // GET is open.
         let (st, _) = call(&app, "GET", "/status", None, None).await;
         assert_eq!(st, StatusCode::OK);
@@ -618,7 +696,7 @@ mod tests {
     async fn layout_streams_and_models() {
         let (state, dir) = test_state("routes");
         let tok = Some("test-token-0123456789abcdefghij");
-        let app = router(state);
+        let app = router(state.clone());
         // Layout validation.
         let (st, v) = call(&app, "POST", "/api/layout", tok, Some(json!({"mode": "bogus"}))).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -650,7 +728,7 @@ mod tests {
         assert!(!s["url"].as_str().unwrap().contains("p@"));
         assert_eq!(s["type"], "rtsp");
         assert_eq!(v["streams"][0]["phone_url"], "https://127.0.0.1:8443/cam/0");
-        assert_eq!(std::fs::read_to_string(dir.join("data/streams.json")).unwrap().contains("streams"), true);
+        assert!(std::fs::read_to_string(dir.join("data/streams.json")).unwrap().contains("streams"));
         let (st, v) = call(&app, "DELETE", "/api/streams/1", tok, None).await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(v["deleted"], 1);
@@ -683,7 +761,7 @@ mod tests {
             let id = st.log(0, "Critical", 0.91, 2, 1, &json!({"zone": "Gate"}), None, "intrusion").unwrap();
             assert!(!id.is_empty());
         }
-        let app = router(state);
+        let app = router(state.clone());
         let (_, v) = call(&app, "GET", "/api/events?limit=10", None, None).await;
         assert_eq!(v["events"].as_array().unwrap().len(), 1);
         assert_eq!(v["events"][0]["category"], "intrusion");
@@ -707,7 +785,7 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["records"], 1);
         let (_, v) = call(&app, "GET", "/api/evidence/recent?limit=5", None, None).await;
-        assert_eq!(v["records"][0]["type"], "ack");
+        assert_eq!(v["records"][0]["event"]["type"], "ack");
         // Export CSV header.
         let resp = app.clone().oneshot(Request::builder().uri("/api/events/export").body(Body::empty()).unwrap()).await.unwrap();
         assert!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/csv"));
@@ -718,9 +796,15 @@ mod tests {
         let (_, v) = call(&app, "GET", "/api/events/export?fmt=json", None, None).await;
         assert_eq!(v["count"], 1);
         // Learning review validation + persistence.
-        let (st, v) = call(&app, "POST", "/api/learn/review", tok, Some(json!({"id": "bad id!", "verdict": "keep"}))).await;
+        let (st, v) = call(&app, "POST", "/api/learn/review", tok, Some(json!({"id": "bad id!", "verdict": "nope"}))).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(v["errors"].as_array().unwrap().len() >= 2);
+        // Seed item_1 in manifest so learn_pool surfaces it with its review verdict.
+        {
+            let pool = state.inner.lock().unwrap().learn_pool.clone();
+            std::fs::create_dir_all(&pool).unwrap();
+            std::fs::write(pool.join("manifest.jsonl"), "{\"id\":\"item_1\",\"ts\":1.0}\n").unwrap();
+        }
         let (st, v) = call(&app, "POST", "/api/learn/review", tok, Some(json!({"id": "item_1", "verdict": "keep"}))).await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(v["reviewed"], "item_1");
@@ -730,5 +814,37 @@ mod tests {
         let (st, v) = call(&app, "POST", "/api/learn/retrain", tok, Some(json!({"mode": "nope"}))).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "mode: detector|posture|anpr|thermal|weapon");
+    }
+
+    #[tokio::test]
+    async fn watchlists_clips_health_and_embedded_pages() {
+        let (state, _dir) = test_state("new_routes");
+        let tok = Some("test-token-0123456789abcdefghij");
+        let app = router(state.clone());
+        // Embedded monitor & camera pages render directly with zero external static folder.
+        let resp = app.clone().oneshot(Request::builder().uri("/monitor").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("Command Monitor"));
+        let resp = app.clone().oneshot(Request::builder().uri("/cam/2").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("CAM_ID"));
+        // Watchlists CRUD
+        let (st, v) = call(&app, "POST", "/api/watchlists", tok, Some(json!({"kind": "plate_bolo", "value": "mh-12 ab 9999", "label": "Stolen"}))).await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        assert_eq!(v["saved"]["value"], "MH12AB9999");
+        let wid = v["saved"]["id"].as_str().unwrap().to_string();
+        let (_, v) = call(&app, "GET", "/api/watchlists", None, None).await;
+        assert_eq!(v["entries"].as_array().unwrap().len(), 1);
+        let (st, _) = call(&app, "DELETE", &format!("/api/watchlists/{wid}"), tok, None).await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        // Health & clips
+        let (st, v) = call(&app, "GET", "/api/health", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        let (st, v) = call(&app, "GET", "/api/clips", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["count"], 0);
     }
 }
