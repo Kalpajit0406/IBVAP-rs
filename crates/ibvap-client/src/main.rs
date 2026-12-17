@@ -1,216 +1,374 @@
-//! IBVAP-rs native client (egui). UI parity target: Flutter client
-//! screens — Monitor (mosaic + fence overlay + alert log + fences +
-//! learning), Overview (model hot-swap, pipeline stats, cameras,
-//! subsystems), Snapshots (grid + filters), Settings (server URL,
-//! poll interval, about). See docs/parity/ui-parity.md for what
-//! matches and what does not yet.
+//! IBVAP-rs native desktop command center (`eframe` / `egui`).
+mod client;
+mod live_ws;
+mod managers;
+mod panels;
+
+use client::{ApiClient, ClientSettings};
+use eframe::egui::{self, Color32, TextureHandle};
+use ibvap_core::Fence;
+use live_ws::LiveWsClient;
+use managers::{ServerManager, TunnelManager};
+use panels::UiState;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[derive(PartialEq, Clone, Copy)]
-enum Screen { Monitor, Overview, Snapshots, Settings }
-
-struct App {
-    server: String,
-    server_edit: String,
-    poll_secs: u64,
-    screen: Screen,
-    status: Arc<Mutex<Option<serde_json::Value>>>,
-    snapshots: Arc<Mutex<Option<serde_json::Value>>>,
-    error: Arc<Mutex<Option<String>>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Monitor,
+    Overview,
+    ClipsSnaps,
+    AnprWatchlist,
+    EventsEvidence,
+    StreamsModels,
+    LearningSettings,
 }
-impl App {
-    fn new(server: String) -> Self {
-        let status = Arc::new(Mutex::new(None));
-        let snapshots = Arc::new(Mutex::new(None));
-        let error = Arc::new(Mutex::new(None));
-        let (s2, sn2, e2, url) =
-            (status.clone(), snapshots.clone(), error.clone(), server.clone());
-        std::thread::spawn(move || loop {
-            match ureq::get(format!("{url}/status")).call() {
-                Ok(mut resp) => match resp.body_mut().read_json::<serde_json::Value>() {
-                    Ok(v) => { *s2.lock().unwrap() = Some(v); *e2.lock().unwrap() = None; }
-                    Err(e) => *e2.lock().unwrap() = Some(e.to_string()),
-                },
-                Err(e) => *e2.lock().unwrap() = Some(e.to_string()),
-            }
-            if let Ok(mut resp) = ureq::get(format!("{url}/api/snapshots")).call() {
-                if let Ok(v) = resp.body_mut().read_json::<serde_json::Value>() {
-                    *sn2.lock().unwrap() = Some(v);
-                }
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        });
-        Self { server_edit: server.clone(), server, poll_secs: 1,
-               screen: Screen::Monitor, status, snapshots, error }
+
+#[derive(Default, Clone)]
+struct PolledData {
+    status: Option<Value>,
+    health: Option<Value>,
+    fences: Vec<Fence>,
+    snapshots: Option<Value>,
+    clips: Option<Value>,
+    anpr: Option<Value>,
+    faces: Option<Value>,
+    watchlists: Option<Value>,
+    events: Option<Value>,
+    evidence: Option<Value>,
+    streams: Option<Value>,
+    models: Option<Value>,
+    mobile_info: Option<Value>,
+    learn_pool: Option<Value>,
+    error: Option<String>,
+    last_top_event_id: String,
+}
+
+fn trigger_alarm_beep() {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBeep(u_type: u32) -> i32;
+        }
+        let _ = MessageBeep(0x0000_0010);
     }
-    fn monitor(&mut self, ui: &mut egui::Ui, v: &serde_json::Value) {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.heading("Monitor");
-                // Mosaic placeholder grid with fence overlay drawing:
-                // live MJPEG texture lands with Phase 5 parity work.
-                let cams = v["cameras"].as_array().cloned().unwrap_or_default();
-                let cols = if cams.len() <= 1 { 1 } else if cams.len() <= 4 { 2 } else { 3 };
-                egui::Grid::new("mosaic").num_columns(cols).show(ui, |ui| {
-                    for (i, c) in cams.iter().enumerate() {
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(320.0, 180.0), egui::Sense::click());
-                        let painter = ui.painter_at(rect);
-                        painter.rect_filled(rect, 4.0, egui::Color32::from_gray(24));
-                        painter.text(rect.left_top() + egui::vec2(8.0, 8.0),
-                            egui::Align2::LEFT_TOP,
-                            format!("cam {} {} live={} fps={}",
-                                c["cam_id"], c["name"].as_str().unwrap_or(""),
-                                c["live"], c["fps"]),
-                            egui::FontId::proportional(14.0), egui::Color32::WHITE);
-                        // fence overlay (normalised points -> tile rect)
-                        if let Some(fences) = v["fence_list"].as_array() {
-                            for f in fences {
-                                if f["cam_id"] != c["cam_id"] { continue; }
-                                if let Some(pts) = f["points"].as_array() {
-                                    let line: Vec<egui::Pos2> = pts.iter().filter_map(|p| {
-                                        Some(egui::pos2(
-                                            rect.left() + p[0].as_f64()? as f32 * rect.width(),
-                                            rect.top() + p[1].as_f64()? as f32 * rect.height()))
-                                    }).collect();
-                                    if line.len() > 1 {
-                                        painter.add(egui::Shape::line(line,
-                                            egui::Stroke::new(2.0_f32, egui::Color32::YELLOW)));
-                                    }
+}
+
+struct IbvapApp {
+    tab: Tab,
+    settings: ClientSettings,
+    api: ApiClient,
+    live_ws: LiveWsClient,
+    polled: Arc<Mutex<PolledData>>,
+    force_refresh: Arc<AtomicBool>,
+    textures: HashMap<i64, TextureHandle>,
+    ui_state: UiState,
+    server_mgr: ServerManager,
+    tunnel_mgr: TunnelManager,
+    sound_flag: Arc<AtomicBool>,
+    _stop_poller: Arc<AtomicBool>,
+}
+
+impl IbvapApp {
+    fn new(server_override: Option<String>) -> Self {
+        let mut settings = ClientSettings::load_or_default();
+        if let Some(url) = server_override {
+            settings.server_url = url;
+        }
+        let api = ApiClient::new(&settings.server_url, &settings.api_token);
+        let live_ws = LiveWsClient::spawn(api.ws_live_url(None));
+        let polled = Arc::new(Mutex::new(PolledData::default()));
+        let force_refresh = Arc::new(AtomicBool::new(true));
+        let sound_flag = Arc::new(AtomicBool::new(settings.sound_alarm));
+        let stop_poller = Arc::new(AtomicBool::new(false));
+
+        let mut server_mgr = ServerManager::default();
+        if settings.auto_start_server {
+            server_mgr.start(8090, 8443, "config.yaml");
+        }
+
+        Self::spawn_poller(
+            api.clone(),
+            polled.clone(),
+            force_refresh.clone(),
+            sound_flag.clone(),
+            stop_poller.clone(),
+        );
+
+        Self {
+            tab: Tab::Monitor,
+            settings,
+            api,
+            live_ws,
+            polled,
+            force_refresh,
+            textures: HashMap::new(),
+            ui_state: UiState::default(),
+            server_mgr,
+            tunnel_mgr: TunnelManager::default(),
+            sound_flag,
+            _stop_poller: stop_poller,
+        }
+    }
+
+    fn spawn_poller(
+        api: ApiClient,
+        polled: Arc<Mutex<PolledData>>,
+        force_refresh: Arc<AtomicBool>,
+        sound_flag: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+    ) {
+        std::thread::Builder::new()
+            .name("client-poller".into())
+            .spawn(move || {
+                let mut tick: u64 = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let forced = force_refresh.swap(false, Ordering::Relaxed);
+                    match api.get_json("/status") {
+                        Ok(st) => {
+                            let mut d = polled.lock().unwrap();
+                            d.status = Some(st);
+                            d.error = None;
+                        }
+                        Err(e) => {
+                            polled.lock().unwrap().error = Some(e);
+                            std::thread::sleep(Duration::from_millis(1200));
+                            continue;
+                        }
+                    }
+
+                    if forced || tick.is_multiple_of(2) {
+                        if let Ok(ev) = api.get_json("/api/events?limit=80") {
+                            let mut alarm = false;
+                            let mut d = polled.lock().unwrap();
+                            if let Some(first) = ev["events"].as_array().and_then(|a| a.first()) {
+                                let eid = first["event_id"].as_str().unwrap_or("").to_string();
+                                let sev = first["severity"].as_str().unwrap_or("Normal");
+                                if !eid.is_empty()
+                                    && !d.last_top_event_id.is_empty()
+                                    && eid != d.last_top_event_id
+                                    && matches!(sev, "Critical" | "High")
+                                    && sound_flag.load(Ordering::Relaxed)
+                                {
+                                    alarm = true;
+                                }
+                                if !eid.is_empty() {
+                                    d.last_top_event_id = eid;
                                 }
                             }
+                            d.events = Some(ev);
+                            drop(d);
+                            if alarm {
+                                trigger_alarm_beep();
+                            }
                         }
-                        if (i + 1) % cols == 0 { ui.end_row(); }
+                    }
+
+                    if forced || tick.is_multiple_of(4) {
+                        let health = api.get_json("/api/health").ok();
+                        let fences = api
+                            .get_json("/api/fences")
+                            .ok()
+                            .and_then(|v| v.get("fences").cloned())
+                            .and_then(|arr| serde_json::from_value::<Vec<Fence>>(arr).ok());
+                        let ev_ver = api.get_json("/api/evidence/verify").ok();
+                        let streams = api.get_json("/api/streams").ok();
+                        let models = api.get_json("/api/models").ok();
+                        let mut d = polled.lock().unwrap();
+                        if let Some(h) = health { d.health = Some(h); }
+                        if let Some(f) = fences { d.fences = f; }
+                        if let Some(v) = ev_ver { d.evidence = Some(v); }
+                        if let Some(s) = streams { d.streams = Some(s); }
+                        if let Some(m) = models { d.models = Some(m); }
+                    }
+
+                    if forced || tick.is_multiple_of(6) {
+                        let snaps = api.get_json("/api/snapshots?limit=60").ok();
+                        let clips = api.get_json("/api/clips?limit=60").ok();
+                        let anpr = api.get_json("/api/anpr/results?limit=30").ok();
+                        let faces = api.get_json("/api/face/results?limit=30").ok();
+                        let wl = api.get_json("/api/watchlists").ok();
+                        let mob = api.get_json("/api/mobile-info").ok();
+                        let pool = api.get_json("/api/learn/pool").ok();
+                        let mut d = polled.lock().unwrap();
+                        if let Some(x) = snaps { d.snapshots = Some(x); }
+                        if let Some(x) = clips { d.clips = Some(x); }
+                        if let Some(x) = anpr { d.anpr = Some(x); }
+                        if let Some(x) = faces { d.faces = Some(x); }
+                        if let Some(x) = wl { d.watchlists = Some(x); }
+                        if let Some(x) = mob { d.mobile_info = Some(x); }
+                        if let Some(x) = pool { d.learn_pool = Some(x); }
+                    }
+
+                    tick += 1;
+                    std::thread::sleep(Duration::from_millis(800));
+                }
+            })
+            .ok();
+    }
+}
+
+impl eframe::App for IbvapApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sound_flag.store(self.settings.sound_alarm, Ordering::Relaxed);
+        ctx.request_repaint_after(Duration::from_millis(33));
+
+        let data = self.polled.lock().unwrap().clone();
+        let feeds = self.live_ws.feeds.lock().unwrap().clone();
+        let ws_ok = self.live_ws.connected.load(Ordering::Relaxed);
+
+        egui::TopBottomPanel::top("ibvap_top").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("IBVAP-rs");
+                ui.separator();
+                ui.selectable_value(&mut self.tab, Tab::Monitor, "Monitor");
+                ui.selectable_value(&mut self.tab, Tab::Overview, "Overview");
+                ui.selectable_value(&mut self.tab, Tab::ClipsSnaps, "Clips & Snaps");
+                ui.selectable_value(&mut self.tab, Tab::AnprWatchlist, "ANPR & Watchlists");
+                ui.selectable_value(&mut self.tab, Tab::EventsEvidence, "Events & Evidence");
+                ui.selectable_value(&mut self.tab, Tab::StreamsModels, "Streams & Models");
+                ui.selectable_value(&mut self.tab, Tab::LearningSettings, "Learning & Settings");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(err) = &data.error {
+                        ui.colored_label(Color32::RED, format!("API offline: {err}"));
+                    } else if ws_ok {
+                        ui.colored_label(Color32::GREEN, "● Live WS");
+                    } else {
+                        ui.colored_label(Color32::YELLOW, "● REST Ready");
+                    }
+                    if let Some((msg, is_err)) = &self.ui_state.toast {
+                        ui.colored_label(if *is_err { Color32::RED } else { Color32::LIGHT_GREEN }, msg);
                     }
                 });
-                if cams.is_empty() { ui.label("No cameras reported by server."); }
-            });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.heading("Alert log");
-                if let Some(alerts) = v["alerts"].as_array() {
-                    for a in alerts.iter().rev().take(20) {
-                        ui.label(format!("{} {} cam {}",
-                            a["kind"].as_str().unwrap_or("alert"),
-                            a["label"].as_str().unwrap_or(""), a["cam_id"]));
-                    }
-                    if alerts.is_empty() { ui.label("No alerts."); }
-                } else { ui.label("No alerts."); }
-                ui.separator();
-                ui.heading("Virtual fences");
-                ui.label(format!("Fences: {}", v["fences"]));
-                if let Some(fences) = v["fence_list"].as_array() {
-                    for f in fences {
-                        ui.label(format!("{} cam {} {} enabled={}",
-                            f["label"].as_str().unwrap_or(""), f["cam_id"],
-                            f["kind"].as_str().unwrap_or(""), f["enabled"]));
-                    }
-                }
-                ui.separator();
-                ui.heading("Continuous learning");
-                ui.label(format!("Learning: {}", v["subsystems"]["learning"]));
             });
         });
-    }
-    fn overview(&mut self, ui: &mut egui::Ui, v: &serde_json::Value) {
-        ui.heading("Overview");
-        ui.label(format!("Engine: {}", v["engine"].as_str().unwrap_or("?")));
-        ui.label(format!("Active model: {}",
-            v["active_model"].as_str().unwrap_or("?")));
-        ui.separator();
-        ui.heading("Pipeline stats");
-        ui.label(format!("Frames in: {}  inferred: {}  gated: {}  rate-skipped: {}",
-            v["stats"]["frames_in"], v["stats"]["frames_inferred"],
-            v["stats"]["frames_gated"], v["stats"]["frames_rate_skipped"]));
-        ui.separator();
-        ui.heading("Cameras");
-        if let Some(cams) = v["cameras"].as_array() {
-            for c in cams {
-                ui.label(format!("cam {} {} live={} idle={} fps={}",
-                    c["cam_id"], c["name"].as_str().unwrap_or(""),
-                    c["live"], c["idle"], c["fps"]));
-            }
-        }
-        ui.separator();
-        ui.heading("Subsystems");
-        if let Some(sub) = v["subsystems"].as_object() {
-            for (k, val) in sub { ui.label(format!("{k}: {val}")); }
-        }
-    }
-    fn snapshots(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Snapshots");
-        let snaps = self.snapshots.lock().unwrap().clone();
-        match snaps {
-            Some(v) => {
-                let items = v.as_array().cloned()
-                    .or_else(|| v["snapshots"].as_array().cloned())
-                    .unwrap_or_default();
-                ui.label(format!("{} snapshots", items.len()));
-                for s in items.iter().take(50) {
-                    ui.label(format!("cam {} {} {}",
-                        s["cam_id"], s["reason"].as_str().unwrap_or(""),
-                        s["file"].as_str().unwrap_or("")));
-                }
-            }
-            None => { ui.label("loading snapshots..."); }
-        }
-    }
-    fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Settings");
-        ui.horizontal(|ui| {
-            ui.label("Server base URL:");
-            ui.text_edit_singleline(&mut self.server_edit);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Status poll interval (s):");
-            ui.add(egui::DragValue::new(&mut self.poll_secs).range(1..=30));
-        });
-        ui.label(format!("Connected server: {}", self.server));
-        ui.separator();
-        ui.label("IBVAP-rs Command Client — Rust rewrite of the Flutter \
-                  IBVAP client. Training stays Python, offline.");
-    }
-}
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(500));
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("IBVAP-rs");
-                ui.selectable_value(&mut self.screen, Screen::Monitor, "Monitor");
-                ui.selectable_value(&mut self.screen, Screen::Overview, "Overview");
-                ui.selectable_value(&mut self.screen, Screen::Snapshots, "Snapshots");
-                ui.selectable_value(&mut self.screen, Screen::Settings, "Settings");
-                if let Some(e) = self.error.lock().unwrap().as_ref() {
-                    ui.colored_label(egui::Color32::RED, format!("offline: {e}"));
-                }
-            });
-        });
+
+        let mut trigger_refresh = false;
         egui::CentralPanel::default().show(ctx, |ui| {
-            let status = self.status.lock().unwrap().clone();
-            match self.screen {
-                Screen::Settings => self.settings(ui),
-                Screen::Snapshots => self.snapshots(ui),
-                Screen::Monitor => match &status {
-                    Some(v) => self.monitor(ui, v),
-                    None => { ui.label("connecting..."); }
+            match self.tab {
+                Tab::Monitor => {
+                    trigger_refresh |= panels::show_monitor(
+                        ui,
+                        ctx,
+                        &feeds,
+                        &mut self.textures,
+                        &data.fences,
+                        &mut self.settings,
+                        &mut self.ui_state,
+                        &self.api,
+                    );
+                }
+                Tab::Overview => match &data.status {
+                    Some(st) => panels::show_overview(ui, st, data.health.as_ref()),
+                    None => {
+                        ui.label("Connecting to IBVAP-rs server...");
+                    }
                 },
-                Screen::Overview => match &status {
-                    Some(v) => self.overview(ui, v),
-                    None => { ui.label("connecting..."); }
-                },
+                Tab::ClipsSnaps => {
+                    panels::show_clips_snaps(
+                        ui,
+                        ctx,
+                        &self.api,
+                        data.snapshots.as_ref(),
+                        data.clips.as_ref(),
+                        &mut self.ui_state,
+                    );
+                }
+                Tab::AnprWatchlist => {
+                    trigger_refresh |= panels::show_anpr_watchlists(
+                        ui,
+                        &self.api,
+                        data.anpr.as_ref(),
+                        data.faces.as_ref(),
+                        data.watchlists.as_ref(),
+                        &mut self.ui_state,
+                    );
+                }
+                Tab::EventsEvidence => {
+                    trigger_refresh |= panels::show_events_evidence(
+                        ui,
+                        &self.api,
+                        data.events.as_ref(),
+                        data.evidence.as_ref(),
+                        &mut self.ui_state,
+                    );
+                }
+                Tab::StreamsModels => {
+                    trigger_refresh |= panels::show_streams_models(
+                        ui,
+                        &self.api,
+                        data.streams.as_ref(),
+                        data.models.as_ref(),
+                        data.mobile_info.as_ref(),
+                        &mut self.ui_state,
+                    );
+                }
+                Tab::LearningSettings => {
+                    trigger_refresh |= panels::show_learning_settings(
+                        ui,
+                        &self.api,
+                        data.learn_pool.as_ref(),
+                        &mut self.settings,
+                        &mut self.server_mgr,
+                        &mut self.tunnel_mgr,
+                        &mut self.ui_state,
+                    );
+                }
             }
         });
+
+        if trigger_refresh {
+            self.force_refresh.store(true, Ordering::Relaxed);
+        }
     }
 }
+
 fn main() -> eframe::Result<()> {
-    let server = std::env::args().nth(1)
-        .unwrap_or_else(|| "http://127.0.0.1:8090".to_string());
+    let server = std::env::args().nth(1);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0]).with_title("IBVAP-rs"),
+            .with_inner_size([1360.0, 860.0])
+            .with_title("IBVAP-rs — Intelligent Surveillance Command"),
         ..Default::default()
     };
-    eframe::run_native("IBVAP-rs", options, Box::new(|_| Ok(Box::new(App::new(server)))))
+    eframe::run_native(
+        "IBVAP-rs",
+        options,
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(IbvapApp::new(server)))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_and_fence_roundtrip() {
+        let s = ClientSettings::default();
+        let j = serde_json::to_string(&s).unwrap();
+        let back: ClientSettings = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.server_url, "http://127.0.0.1:8090");
+
+        let raw = serde_json::json!({
+            "id": "f_ui1",
+            "cam_id": 0,
+            "kind": "polygon",
+            "points": [[0.1, 0.2], [0.8, 0.2], [0.8, 0.9]],
+            "direction": "both",
+            "targets": ["person"],
+            "label": "Gate",
+            "enabled": true,
+            "custom_ui_tag": "keep_me"
+        });
+        let f: Fence = serde_json::from_value(raw).unwrap();
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v["custom_ui_tag"], "keep_me");
+    }
 }
