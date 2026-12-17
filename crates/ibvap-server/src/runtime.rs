@@ -38,7 +38,7 @@ pub fn detect_lan_ip() -> Option<String> {
 /// Configured LAN IP unless it is empty/loopback; then use the detected route IP.
 pub fn effective_lan_ip(configured: &str) -> String {
     let c = configured.trim();
-    if !c.is_empty() && c != "127.0.0.1" && c != "0.0.0.0" {
+    if !c.is_empty() && !c.eq_ignore_ascii_case("localhost") && c != "127.0.0.1" && c != "0.0.0.0" {
         return c.to_string();
     }
     detect_lan_ip().unwrap_or_else(|| {
@@ -88,6 +88,7 @@ pub struct RuntimeHub {
     forwarder_stop: Arc<AtomicBool>,
     switching: Arc<AtomicBool>,
     switch_error: Arc<Mutex<Option<String>>>,
+    loaded_model: Arc<Mutex<Option<String>>>,
 }
 
 impl RuntimeHub {
@@ -104,6 +105,7 @@ impl RuntimeHub {
             forwarder_stop: Arc::new(AtomicBool::new(false)),
             switching: Arc::new(AtomicBool::new(false)),
             switch_error: Arc::new(Mutex::new(None)),
+            loaded_model: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -183,6 +185,7 @@ impl RuntimeHub {
         );
         if let Some(stem) = weights_path.file_stem().and_then(|s| s.to_str()) {
             full.set_model_name(stem);
+            *self.loaded_model.lock().unwrap() = Some(stem.to_string());
         }
 
         let (handle, out_rx) = AsyncPipelineHandle::spawn(full);
@@ -336,7 +339,7 @@ impl RuntimeHub {
             "phone"
         } else if lower.starts_with("webcam:") || url.chars().all(|c| c.is_ascii_digit()) {
             "webcam"
-        } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        } else if crate::api::media_kind(&url) == "youtube" {
             "youtube"
         } else {
             "file"
@@ -363,22 +366,33 @@ impl RuntimeHub {
                     return;
                 }
 
-                let mut src: Box<dyn FrameSource + Send> = match kind_c.as_str() {
-                    "screen" => Box::new(ScreenSource::new(cam_id, &url)),
-                    "webcam" => {
-                        let idx = url.strip_prefix("webcam:").unwrap_or(&url).parse().unwrap_or(0);
-                        Box::new(MediaFoundationSource::open_webcam(cam_id, idx))
-                    }
-                    "youtube" => Box::new(MediaFoundationSource::open_ytdlp(cam_id, &url)),
-                    _ => Box::new(MediaFoundationSource::open_file(cam_id, &url, true)),
+                let mut src: Box<dyn FrameSource + Send> = if kind_c == "youtube" {
+                    Box::new(MediaFoundationSource::open_ytdlp(cam_id, &url))
+                } else if kind_c == "screen" {
+                    Box::new(ScreenSource::new(cam_id, &url))
+                } else if kind_c == "webcam" {
+                    let idx = url.strip_prefix("webcam:").unwrap_or(&url).parse().unwrap_or(0);
+                    Box::new(MediaFoundationSource::open_webcam(cam_id, idx))
+                } else {
+                    Box::new(MediaFoundationSource::open_file(cam_id, &url, true))
                 };
                 while !stop2.load(Ordering::Relaxed) {
-                    if let Some(f) = src.next_frame() {
+                    let frame = src.next_frame();
+                    let got_frame = frame.is_some();
+                    if let Some(f) = frame {
                         Self::maybe_encode_h264(&hub, &mut enc, cam_id, &f.image, seq * interval.as_millis() as u64);
                         seq += 1;
                         hub.push_frame(cam_id, f.seq, f.image);
                     }
-                    std::thread::sleep(interval);
+                    if src.self_paced() {
+                        // The YouTube source sleeps to the stream FPS when it has
+                        // a reader. Only back off while waiting for a reconnect.
+                        if !got_frame {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    } else {
+                        std::thread::sleep(interval);
+                    }
                 }
             })
             .ok();
@@ -443,7 +457,12 @@ impl RuntimeHub {
     /// Ask the live pipeline to load a new detector. Returns once the command
     /// is queued; the worker monitors completion and publishes `switching` and
     /// `switch_error` for `/status` and `/api/models`.
-    pub fn swap_detector(&self, weights: PathBuf, max_batch: usize) -> Result<(), String> {
+    pub fn swap_detector(
+        &self,
+        weights: PathBuf,
+        max_batch: usize,
+        label: Option<String>,
+    ) -> Result<(), String> {
         let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(1);
         {
             let guard = self.pipeline.lock().unwrap();
@@ -454,17 +473,26 @@ impl RuntimeHub {
             };
             self.switching.store(true, Ordering::Relaxed);
             *self.switch_error.lock().unwrap() = None;
-            p.send(PipelineCmd::SwapDetector {
+            if !p.send(PipelineCmd::SwapDetector {
                 weights: weights.clone(),
                 max_batch,
                 provider: Provider::from_env(),
+                label,
                 done: Some(tx),
-            });
+            }) {
+                let msg = "live inference pipeline command channel is closed".to_string();
+                self.switching.store(false, Ordering::Relaxed);
+                *self.switch_error.lock().unwrap() = Some(msg.clone());
+                return Err(msg);
+            }
         }
         let sw = self.switching.clone();
         let err = self.switch_error.clone();
+        let loaded = self.loaded_model.clone();
+        let sw_fail = self.switching.clone();
+        let err_fail = self.switch_error.clone();
         let target = weights;
-        std::thread::Builder::new()
+        let monitor = std::thread::Builder::new()
             .name("ibvap-model-swap".into())
             .spawn(move || {
                 let result = rx
@@ -473,6 +501,7 @@ impl RuntimeHub {
                 match result {
                     Ok(name) => {
                         *err.lock().unwrap() = None;
+                        *loaded.lock().unwrap() = Some(name.clone());
                         println!("ibvap-server: detector swapped to {name}");
                     }
                     Err(e) => {
@@ -481,9 +510,16 @@ impl RuntimeHub {
                     }
                 }
                 sw.store(false, Ordering::Relaxed);
-            })
-            .ok();
-        Ok(())
+            });
+        match monitor {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = format!("model swap worker failed to start: {e}");
+                *err_fail.lock().unwrap() = Some(msg.clone());
+                sw_fail.store(false, Ordering::Relaxed);
+                Err(msg)
+            }
+        }
     }
 
     pub fn switching(&self) -> bool {
@@ -492,6 +528,12 @@ impl RuntimeHub {
 
     pub fn switch_error(&self) -> Option<String> {
         self.switch_error.lock().unwrap().clone()
+    }
+
+    /// Detector name that finished loading; `None` before first load or when
+    /// only the API relay is running.
+    pub fn active_model(&self) -> Option<String> {
+        self.loaded_model.lock().unwrap().clone()
     }
 
     pub fn calibrate(
@@ -524,11 +566,31 @@ impl RuntimeHub {
     pub fn subsystems_status(&self) -> Value {
         let m = self.metrics().unwrap_or_default();
         let active = self.pipeline_active();
+        let behaviour = if m.behaviour.is_null() {
+            serde_json::json!({"enabled": false})
+        } else {
+            m.behaviour.clone()
+        };
         serde_json::json!({
             "anpr": {"enabled": m.anpr_enabled && active, "loaded": m.anpr_loaded},
             "vehicle_type": {"enabled": m.vehicle_type_enabled && active, "loaded": m.vehicle_type_loaded},
             "weapon": {"enabled": m.weapon_enabled && active, "loaded": m.weapon_loaded},
             "face": {"enabled": m.face_enabled && active, "loaded": m.face_loaded},
+            "anpr_results": {
+                "enabled": m.anpr_enabled && active, "loaded": m.anpr_loaded,
+                "written": m.anpr_writer_written
+            },
+            "face_results": {
+                "enabled": m.face_enabled && active, "loaded": m.face_loaded,
+                "written": m.face_writer_written
+            },
+            "snapshots": {
+                "enabled": m.snapshots_enabled && active,
+                "dir": m.snapshots_dir,
+                "written": m.snapshots_written,
+                "escalate_posture": m.snapshots_escalate_posture
+            },
+            "behaviour": behaviour,
             "harvester": {
                 "harvested": m.harvester_harvested,
                 "kept": m.harvester_kept,
