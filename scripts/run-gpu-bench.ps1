@@ -19,7 +19,12 @@ Get-ChildItem 'F:\IBVAP app\backend\runtime\Lib\site-packages\nvidia' -Directory
         if (Test-Path $b) { $env:PATH = "$b;$env:PATH" }
     }
 if (-not $env:IBVAP_TRT_CACHE) { $env:IBVAP_TRT_CACHE = "$root\target\trt-cache" }
+$exeDir = if (Test-Path "$root\target\msvc\release\ibvap-bench.exe") { "$root\target\msvc\release" } else { "$root\target\release" }
+$ortCache = 'C:\Users\DELL\AppData\Local\ort.pyke.io\dfbin\x86_64-pc-windows-msvc\3a0095001aa415a0cb7a56f847bd85764fccd8f20147abedc18994893a49776d'
+foreach ($dll in @('onnxruntime_providers_shared.dll', 'onnxruntime_providers_cuda.dll')) {
+    if (Test-Path "$ortCache\$dll") { Copy-Item "$ortCache\$dll" "$exeDir\" -Force }
+}
 Copy-Item 'F:\IBVAP app\backend\runtime\Lib\site-packages\onnxruntime\capi\onnxruntime_providers_tensorrt.dll' `
-    "$root\target\release\" -Force
-& "$root\target\release\ibvap-bench.exe" @args
+    "$exeDir\" -Force
+& "$exeDir\ibvap-bench.exe" @args
 exit $LASTEXITCODE
