@@ -138,9 +138,292 @@ impl H264AnnexBEncoder {
     }
 }
 
+/// Windows Media Foundation HEVC decoder MFT wrapper (optional decoder when
+/// Microsoft HEVC Video Extension is installed).
+#[cfg(windows)]
+pub mod hevc_mft {
+    use image::RgbImage;
+    use std::ffi::c_void;
+    use windows::Win32::Media::MediaFoundation::{
+        IMFActivate, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType,
+        MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
+        MFT_ENUM_FLAG_ALL, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_OUTPUT_STATUS_SAMPLE_READY,
+        MFT_REGISTER_TYPE_INFO, MFSTARTUP_NOSOCKET, MFMediaType_Video, MFVideoFormat_HEVC,
+        MFVideoFormat_HEVC_ES, MFVideoFormat_NV12, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
+        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MFShutdown, MFTEnumEx,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+
+    const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = 0xC00D6D72u32 as i32;
+
+    /// True when Windows reports at least one HEVC decoder MFT (normally from
+    /// the Microsoft HEVC Video Extension).
+    pub fn available() -> bool {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+            let input = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: MFVideoFormat_HEVC,
+            };
+            let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            let res = MFTEnumEx(
+                MFT_CATEGORY_VIDEO_DECODER,
+                MFT_ENUM_FLAG_ALL,
+                Some(&input),
+                None,
+                &mut acts,
+                &mut count,
+            );
+            let ok = res.is_ok() && count > 0 && !acts.is_null();
+            if !acts.is_null() {
+                CoTaskMemFree(Some(acts as *const c_void));
+            }
+            let _ = MFShutdown();
+            ok
+        }
+    }
+
+    pub struct HevcDecoder {
+        mft: IMFTransform,
+        width: u32,
+        height: u32,
+        stride: i32,
+    }
+
+    unsafe impl Send for HevcDecoder {}
+
+    impl HevcDecoder {
+        pub fn new() -> Result<Self, String> {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
+                    .map_err(|e| format!("MFStartup for HEVC: {e}"))?;
+                let input = MFT_REGISTER_TYPE_INFO {
+                    guidMajorType: MFMediaType_Video,
+                    guidSubtype: MFVideoFormat_HEVC,
+                };
+                let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
+                let mut count = 0u32;
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFT_ENUM_FLAG_ALL,
+                    Some(&input),
+                    None,
+                    &mut acts,
+                    &mut count,
+                )
+                .map_err(|e| format!("MFTEnumEx HEVC: {e}"))?;
+                if count == 0 || acts.is_null() {
+                    return Err(
+                        "HEVC decoder MFT not available: install Microsoft HEVC Video Extension or use the H.264 sub-stream"
+                            .into(),
+                    );
+                }
+                let slice = std::slice::from_raw_parts(acts, count as usize);
+                let activate = slice
+                    .iter()
+                    .find_map(|a| a.as_ref())
+                    .ok_or_else(|| "no HEVC decoder MFT activate object".to_string())?;
+                let mft: IMFTransform = activate
+                    .ActivateObject()
+                    .map_err(|e| format!("activate HEVC decoder MFT: {e}"))?;
+                CoTaskMemFree(Some(acts as *const c_void));
+
+                let in_type: IMFMediaType = MFCreateMediaType()
+                    .map_err(|e| format!("MFCreateMediaType HEVC input: {e}"))?;
+                in_type
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .map_err(|e| format!("HEVC input major type: {e}"))?;
+                in_type
+                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC)
+                    .map_err(|e| format!("HEVC input subtype: {e}"))?;
+                if let Err(first) = mft.SetInputType(0, &in_type, 0) {
+                    in_type
+                        .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC_ES)
+                        .map_err(|e| format!("HEVC ES subtype: {e}"))?;
+                    mft.SetInputType(0, &in_type, 0).map_err(|e| {
+                        format!("HEVC MFT refused input type (HEVC: {first}; HEVC_ES: {e})")
+                    })?;
+                }
+
+                let mut out_type: Option<IMFMediaType> = None;
+                for idx in 0..8u32 {
+                    match mft.GetOutputAvailableType(0, idx) {
+                        Ok(t) => {
+                            if t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12) {
+                                out_type = Some(t);
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let out_type = out_type.ok_or_else(|| {
+                    "HEVC decoder MFT offers no NV12 output type".to_string()
+                })?;
+                mft.SetOutputType(0, &out_type, 0)
+                    .map_err(|e| format!("HEVC MFT set NV12 output: {e}"))?;
+                let packed = out_type.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+                let width = (packed >> 32) as u32;
+                let height = (packed & 0xFFFF_FFFF) as u32;
+                let stride = out_type
+                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                    .map(|v| v as i32)
+                    .unwrap_or(width.max(1) as i32);
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                Ok(Self {
+                    mft,
+                    width: width.max(1),
+                    height: height.max(1),
+                    stride,
+                })
+            }
+        }
+
+        pub fn decode_annex_b(&mut self, data: &[u8]) -> Result<Option<RgbImage>, String> {
+            if data.is_empty() {
+                return Ok(None);
+            }
+            unsafe {
+                let len = data.len() as u32;
+                let buf: IMFMediaBuffer = MFCreateMemoryBuffer(len)
+                    .map_err(|e| format!("HEVC MFCreateMemoryBuffer: {e}"))?;
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                let mut max_len = 0u32;
+                let mut cur_len = 0u32;
+                buf.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
+                    .map_err(|e| format!("HEVC input buffer Lock: {e}"))?;
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                let _ = buf.Unlock();
+                buf.SetCurrentLength(len)
+                    .map_err(|e| format!("HEVC input SetCurrentLength: {e}"))?;
+                let sample: IMFSample = MFCreateSample()
+                    .map_err(|e| format!("HEVC MFCreateSample: {e}"))?;
+                sample
+                    .AddBuffer(&buf)
+                    .map_err(|e| format!("HEVC sample AddBuffer: {e}"))?;
+                self.mft
+                    .ProcessInput(0, &sample, 0)
+                    .map_err(|e| format!("HEVC MFT ProcessInput: {e}"))?;
+
+                let ready = self
+                    .mft
+                    .GetOutputStatus()
+                    .map(|s| (s & MFT_OUTPUT_STATUS_SAMPLE_READY.0 as u32) != 0)
+                    .unwrap_or(false);
+                if !ready {
+                    return Ok(None);
+                }
+
+                let info = self
+                    .mft
+                    .GetOutputStreamInfo(0)
+                    .map_err(|e| format!("HEVC GetOutputStreamInfo: {e}"))?;
+                let provides =
+                    (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+                let size = if info.cbSize > 0 {
+                    info.cbSize
+                } else {
+                    self.width * self.height * 3 / 2
+                };
+                let mut out_bufs = [MFT_OUTPUT_DATA_BUFFER::default()];
+                if !provides {
+                    let obuf: IMFMediaBuffer = MFCreateMemoryBuffer(size)
+                        .map_err(|e| format!("HEVC output buffer: {e}"))?;
+                    let osample: IMFSample = MFCreateSample()
+                        .map_err(|e| format!("HEVC output sample: {e}"))?;
+                    osample
+                        .AddBuffer(&obuf)
+                        .map_err(|e| format!("HEVC output AddBuffer: {e}"))?;
+                    out_bufs[0].pSample = std::mem::ManuallyDrop::new(Some(osample));
+                }
+                let mut status = 0u32;
+                let res = self.mft.ProcessOutput(0, &mut out_bufs, &mut status);
+                let out_events = std::mem::replace(
+                    &mut out_bufs[0].pEvents,
+                    std::mem::ManuallyDrop::new(None),
+                );
+                let _ = std::mem::ManuallyDrop::into_inner(out_events);
+                if let Err(e) = res {
+                    let code = e.code().0;
+                    let owned = std::mem::replace(
+                        &mut out_bufs[0].pSample,
+                        std::mem::ManuallyDrop::new(None),
+                    );
+                    let _ = std::mem::ManuallyDrop::into_inner(owned);
+                    if code == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                        return Ok(None);
+                    }
+                    return Err(format!("HEVC MFT ProcessOutput: {e}"));
+                }
+                let owned = std::mem::replace(
+                    &mut out_bufs[0].pSample,
+                    std::mem::ManuallyDrop::new(None),
+                );
+                let owned = std::mem::ManuallyDrop::into_inner(owned);
+                let Some(osample) = owned else {
+                    return Ok(None);
+                };
+                let obuf = osample
+                    .ConvertToContiguousBuffer()
+                    .map_err(|e| format!("HEVC output contiguous buffer: {e}"))?;
+                let mut optr: *mut u8 = std::ptr::null_mut();
+                let mut omax = 0u32;
+                let mut oval = 0u32;
+                obuf.Lock(&mut optr, Some(&mut omax), Some(&mut oval))
+                    .map_err(|e| format!("HEVC output Lock: {e}"))?;
+                let frame = std::slice::from_raw_parts(optr, oval as usize).to_vec();
+                let _ = obuf.Unlock();
+                Ok(nv12_to_rgb(&frame, self.width, self.height, self.stride))
+            }
+        }
+    }
+
+    fn nv12_to_rgb(data: &[u8], width: u32, height: u32, stride: i32) -> Option<RgbImage> {
+        let w = width as usize;
+        let h = height as usize;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let y_stride = stride.unsigned_abs() as usize;
+        let y_start = if stride < 0 { (h - 1) * y_stride } else { 0 };
+        let uv_base = y_stride * h;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for row in 0..h {
+            let y_row = if stride < 0 {
+                y_start - row * y_stride
+            } else {
+                row * y_stride
+            };
+            let uv_row = uv_base + (row / 2) * y_stride;
+            for col in 0..w {
+                let y = *data.get(y_row + col).unwrap_or(&0) as f32;
+                let uv_col = uv_row + (col / 2) * 2;
+                let u = *data.get(uv_col).unwrap_or(&128) as f32 - 128.0;
+                let v = *data.get(uv_col + 1).unwrap_or(&128) as f32 - 128.0;
+                let c = (y - 16.0).max(0.0);
+                let r = (298.0 * c + 409.0 * v + 128.0) / 256.0;
+                let g = (298.0 * c - 100.0 * u - 208.0 * v + 128.0) / 256.0;
+                let b = (298.0 * c + 516.0 * u + 128.0) / 256.0;
+                rgb.push(r.clamp(0.0, 255.0) as u8);
+                rgb.push(g.clamp(0.0, 255.0) as u8);
+                rgb.push(b.clamp(0.0, 255.0) as u8);
+            }
+        }
+        RgbImage::from_raw(width, height, rgb)
+    }
+}
+
 /// Unified video decoder supporting Windows Media Foundation / openh264 fallback.
 pub enum VideoDecoder {
     OpenH264(openh264::decoder::Decoder),
+    #[cfg(windows)]
+    HevcMft(hevc_mft::HevcDecoder),
 }
 
 impl VideoDecoder {
@@ -152,7 +435,18 @@ impl VideoDecoder {
                 Ok(Self::OpenH264(dec))
             }
             "h265" | "hevc" => {
-                Err("h265 depacketized by retina; Windows HEVC MFT decode requires Microsoft HEVC Video Extension (use camera H.264 sub-stream for lowest latency)".into())
+                #[cfg(windows)]
+                {
+                    if !hevc_mft::available() {
+                        return Err("HEVC decoder MFT not available: install Microsoft HEVC Video Extension or use the H.264 sub-stream for lowest latency (Windows Media Foundation HEVC decoder MFT not found)".into());
+                    }
+                    let dec = hevc_mft::HevcDecoder::new()?;
+                    Ok(Self::HevcMft(dec))
+                }
+                #[cfg(not(windows))]
+                {
+                    Err("HEVC decode requires Windows Media Foundation HEVC decoder MFT; not available on this platform".into())
+                }
             }
             other => Err(format!("unsupported codec: {other}")),
         }
@@ -161,6 +455,8 @@ impl VideoDecoder {
     pub fn backend_name(&self) -> &'static str {
         match self {
             Self::OpenH264(_) => "openh264-cpu",
+            #[cfg(windows)]
+            Self::HevcMft(_) => "windows-mft-hevc",
         }
     }
 
@@ -183,6 +479,8 @@ impl VideoDecoder {
                     Err(e) => Err(format!("h264 decode: {e}")),
                 }
             }
+            #[cfg(windows)]
+            Self::HevcMft(dec) => dec.decode_annex_b(data),
         }
     }
 }
@@ -218,6 +516,14 @@ mod tests {
         assert!(encoded.starts_with(&[0xFF, 0xD8]));
         let decoded = fast_decode_jpeg(&encoded).unwrap();
         assert_eq!(decoded.dimensions(), (64, 48));
+    }
+
+    #[test]
+    fn hevc_backend_never_silently_uses_open_h264() {
+        match VideoDecoder::new("hevc") {
+            Ok(dec) => assert_eq!(dec.backend_name(), "windows-mft-hevc"),
+            Err(e) => assert!(e.contains("HEVC"), "refusal must name HEVC: {e}"),
+        }
     }
 
     #[test]
