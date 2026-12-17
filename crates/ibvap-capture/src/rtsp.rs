@@ -15,6 +15,7 @@
 //! feeds a bounded channel; the pipeline muxer drains newest-frame-wins
 //! into its one-deep per-stream slot, so a slow consumer drops frames
 //! instead of queueing latency.
+use crate::hwdec::{H264NalPacket, VideoDecoder};
 use crate::{redact_url, Frame};
 use futures::StreamExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +38,7 @@ pub struct RtspStats {
 
 pub struct RtspHandle {
     pub rx: mpsc::Receiver<Frame>,
+    pub h264_rx: Option<mpsc::Receiver<H264NalPacket>>,
     pub stats: Arc<Mutex<RtspStats>>,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -51,7 +53,7 @@ impl RtspHandle {
 /// Parse rtsp://user:pass@host/... into (clean_url, Option<Credentials>).
 /// Retina wants credentials out-of-band for digest auth; the URL handed
 /// to it must not carry them, and logs only ever see `redact_url`.
-fn split_credentials(url: &str) -> (String, Option<retina::client::Credentials>) {
+pub(crate) fn split_credentials(url: &str) -> (String, Option<retina::client::Credentials>) {
     if let Some(scheme_end) = url.find("://") {
         let rest = &url[scheme_end + 3..];
         if let Some(at) = rest.find('@') {
@@ -70,6 +72,7 @@ fn split_credentials(url: &str) -> (String, Option<retina::client::Credentials>)
 
 async fn run_once(url: &str, cam_id: i64, seq: &mut u64,
                   tx: &mpsc::SyncSender<Frame>,
+                  h264_tx: Option<&mpsc::SyncSender<H264NalPacket>>,
                   stats: &Arc<Mutex<RtspStats>>,
                   stop: &Arc<AtomicBool>) -> Result<(), String> {
     let (clean_url, creds) = split_credentials(url);
@@ -85,10 +88,11 @@ async fn run_once(url: &str, cam_id: i64, seq: &mut u64,
         st.codec = codec.clone();
         st.connects += 1;
     }
-    if codec == "h265" {
-        return Err("h265 depacketized by retina but no H.265 decoder wired \
-                    (openh264 is H.264-only); use camera H.264 sub-stream".into());
-    }
+    let mut decoder = if codec == "jpeg" {
+        None
+    } else {
+        Some(VideoDecoder::new(&codec)?)
+    };
     session.setup(stream_i, retina::client::SetupOptions::default()
         .transport(retina::client::Transport::Tcp(
             retina::client::TcpTransportOptions::default()))
@@ -97,19 +101,18 @@ async fn run_once(url: &str, cam_id: i64, seq: &mut u64,
     let playing = session.play(retina::client::PlayOptions::default()).await
         .map_err(|e| format!("PLAY: {e}"))?;
     let mut demuxed = playing.demuxed().map_err(|e| format!("demuxed: {e}"))?;
-    let mut decoder = if codec == "h264" {
-        Some(openh264::decoder::Decoder::new()
-            .map_err(|e| format!("openh264 init: {e}"))?)
-    } else { None };
+    let t0 = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let item = tokio::time::timeout(Duration::from_secs(10), demuxed.next()).await
             .map_err(|_| "rtsp frame timeout 10s".to_string())?;
         let Some(item) = item else { return Err("rtsp stream ended".into()) };
         let item = item.map_err(|e| format!("rtsp demux: {e}"))?;
         let retina::codec::CodecItem::VideoFrame(vf) = item else { continue };
+        let is_keyframe = vf.is_random_access_point();
+        let raw_data = vf.data();
         let img = match codec.as_str() {
-            "jpeg" => match image::load_from_memory(vf.data()) {
-                Ok(i) => i.to_rgb8(),
+            "jpeg" => match crate::fast_decode_jpeg(raw_data) {
+                Ok(i) => i,
                 Err(e) => {
                     let mut st = stats.lock().unwrap();
                     st.decode_errors += 1;
@@ -117,31 +120,31 @@ async fn run_once(url: &str, cam_id: i64, seq: &mut u64,
                     continue;
                 }
             },
-            "h264" => {
-                use openh264::formats::YUVSource;
-                let dec = decoder.as_mut().expect("h264 decoder");
-                match dec.decode(vf.data()) {
-                    Ok(Some(yuv)) => {
-                        let (w, h) = yuv.dimensions_i32();
-                        let (w, h) = (w as u32, h as u32);
-                        let mut rgb = vec![0u8; (w * h * 3) as usize];
-                        yuv.write_rgb8(&mut rgb);
-                        match image::RgbImage::from_raw(w, h, rgb) {
-                            Some(i) => i,
-                            None => continue,
-                        }
-                    }
-                    Ok(None) => continue, // needs more data / SPS only
+            _ => {
+                let dec = decoder.as_mut().expect("video decoder");
+                match dec.decode_annex_b(raw_data) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => continue,
                     Err(e) => {
                         let mut st = stats.lock().unwrap();
                         st.decode_errors += 1;
-                        st.last_error = format!("h264 decode: {e}");
+                        st.last_error = e;
                         continue;
                     }
                 }
             }
-            other => return Err(format!("unsupported rtsp codec {other}")),
         };
+        if let Some(htx) = h264_tx {
+            if codec == "h264" {
+                let _ = htx.try_send(H264NalPacket {
+                    data: raw_data.to_vec(),
+                    is_keyframe,
+                    pts_ms: t0.elapsed().as_millis() as u64,
+                    width: img.width(),
+                    height: img.height(),
+                });
+            }
+        }
         *seq += 1;
         {
             let mut st = stats.lock().unwrap();
@@ -169,7 +172,21 @@ async fn run_once(url: &str, cam_id: i64, seq: &mut u64,
 /// Spawn an RTSP source thread with reconnect/backoff. Channel capacity
 /// 4: enough to absorb a tick of jitter, small enough to bound latency.
 pub fn spawn_rtsp_source(url: &str, cam_id: i64) -> RtspHandle {
+    spawn_rtsp_impl(url, cam_id, false)
+}
+
+pub fn spawn_rtsp_source_with_h264(url: &str, cam_id: i64) -> RtspHandle {
+    spawn_rtsp_impl(url, cam_id, true)
+}
+
+fn spawn_rtsp_impl(url: &str, cam_id: i64, with_h264: bool) -> RtspHandle {
     let (tx, rx) = mpsc::sync_channel::<Frame>(4);
+    let (h264_tx, h264_rx) = if with_h264 {
+        let (htx, hrx) = mpsc::sync_channel::<H264NalPacket>(64);
+        (Some(htx), Some(hrx))
+    } else {
+        (None, None)
+    };
     let stats = Arc::new(Mutex::new(RtspStats {
         url_redacted: redact_url(url), ..Default::default()
     }));
@@ -183,7 +200,7 @@ pub fn spawn_rtsp_source(url: &str, cam_id: i64) -> RtspHandle {
             let mut backoff = Duration::from_millis(500);
             loop {
                 if stop2.load(Ordering::Relaxed) { break; }
-                match run_once(&url2, cam_id, &mut seq, &tx, &stats2, &stop2).await {
+                match run_once(&url2, cam_id, &mut seq, &tx, h264_tx.as_ref(), &stats2, &stop2).await {
                     Ok(()) => break, // stopped or consumer gone
                     Err(e) => {
                         {
@@ -203,7 +220,7 @@ pub fn spawn_rtsp_source(url: &str, cam_id: i64) -> RtspHandle {
             }
         });
     });
-    RtspHandle { rx, stats, stop, join: Some(join) }
+    RtspHandle { rx, h264_rx, stats, stop, join: Some(join) }
 }
 
 #[cfg(test)]
