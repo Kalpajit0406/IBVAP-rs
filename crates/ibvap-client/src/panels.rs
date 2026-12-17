@@ -191,6 +191,7 @@ pub struct UiState {
     pub retrain_epochs: u32,
     pub retrain_batch: u32,
     pub retrain_ocr: bool,
+    pub retrain_freeze: u32,
     pub toast: Option<(String, bool)>,
     pub preview_snap_file: Option<String>,
     pub preview_url: String,
@@ -241,6 +242,7 @@ impl Default for UiState {
             retrain_epochs: 0,
             retrain_batch: 0,
             retrain_ocr: false,
+            retrain_freeze: 0,
             toast: None,
             preview_snap_file: None,
             preview_url: String::new(),
@@ -465,11 +467,16 @@ fn retrain_controls(
                 }
             });
         ui.checkbox(&mut state.retrain_dry_run, "dry run");
-        if !compact {
+        let specialised = !matches!(state.retrain_mode.as_str(), "detector" | "posture");
+        if !compact && specialised {
             ui.label("epochs");
             ui.add(egui::DragValue::new(&mut state.retrain_epochs).range(0..=500));
             ui.label("batch");
             ui.add(egui::DragValue::new(&mut state.retrain_batch).range(0..=256));
+            if state.retrain_mode == "thermal" {
+                ui.label("freeze");
+                ui.add(egui::DragValue::new(&mut state.retrain_freeze).range(0..=64));
+            }
         }
         if state.retrain_mode == "anpr" {
             ui.checkbox(&mut state.retrain_ocr, "--ocr");
@@ -480,14 +487,20 @@ fn retrain_controls(
             if state.retrain_dry_run {
                 body.insert("dry_run".into(), json!(true));
             }
-            if state.retrain_epochs > 0 {
+            if specialised && state.retrain_epochs > 0 {
                 body.insert("epochs".into(), json!(state.retrain_epochs));
             }
-            if state.retrain_batch > 0 {
+            if specialised && state.retrain_batch > 0 {
                 body.insert("batch".into(), json!(state.retrain_batch));
             }
-            if state.retrain_mode == "anpr" && state.retrain_ocr {
-                body.insert("ocr".into(), json!(true));
+            if state.retrain_mode == "thermal" && state.retrain_freeze > 0 {
+                body.insert("freeze".into(), json!(state.retrain_freeze));
+            }
+            if state.retrain_mode == "anpr" {
+                body.insert(
+                    "target".into(),
+                    json!(if state.retrain_ocr { "ocr" } else { "detector" }),
+                );
             }
             match api.post_json("/api/learn/retrain", &Value::Object(body)) {
                 Ok(v) => {
@@ -2054,6 +2067,12 @@ pub fn show_clips_snaps(
                                         &format!("/snap/{cam}/{file}"),
                                         file,
                                     );
+                                }
+                                if ui.small_button("Quick Open").clicked() && !file.is_empty() {
+                                    let url = format!("{}/snap/{cam}/{file}", api.base);
+                                    let _ = std::process::Command::new("cmd")
+                                        .args(["/c", "start", "", &url])
+                                        .spawn();
                                 }
                                 if ui.small_button("Folder").clicked() {
                                     let local = s["path"]
