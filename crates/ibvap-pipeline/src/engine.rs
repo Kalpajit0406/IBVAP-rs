@@ -30,7 +30,7 @@ use ibvap_logic::EvidenceChain;
 use image::RgbImage;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -157,6 +157,7 @@ pub struct FullPipeline {
     pub behaviour: BehaviourEngine,
     pub risk_engine: RiskEngine,
     pub calibrator: Calibrator,
+    pub calibration_path: PathBuf,
     pub watchlists: WatchlistStore,
     pub snapshots: SnapshotWriter,
     pub vehicle_arrivals: VehicleArrivalTracker,
@@ -203,6 +204,32 @@ impl FullPipeline {
             .as_ref()
             .map(|c| c.usize_path(&["stream", "jpeg_quality"], 80) as u8)
             .unwrap_or(80);
+        let calibration_path = cfg
+            .as_ref()
+            .map(|c| {
+                PathBuf::from(c.str_path(
+                    &["learning", "paths", "calibration"],
+                    &data_dir.join("calibration.json").to_string_lossy(),
+                ))
+            })
+            .unwrap_or_else(|| data_dir.join("calibration.json"));
+        let mut calibrator = Calibrator::from_config(cfg.as_ref(), now);
+        if calibrator.enabled {
+            match std::fs::read_to_string(&calibration_path) {
+                Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(v) => calibrator.restore(&v),
+                    Err(e) => eprintln!(
+                        "ibvap-pipeline: ignored invalid calibration {}: {e}",
+                        calibration_path.display()
+                    ),
+                },
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!(
+                    "ibvap-pipeline: could not read calibration {}: {e}",
+                    calibration_path.display()
+                ),
+                Err(_) => {}
+            }
+        }
         let mut out = Self {
             mux,
             models,
@@ -210,7 +237,8 @@ impl FullPipeline {
             geofence: GeoFenceEngine::from_config(cfg.as_ref()),
             behaviour: BehaviourEngine::from_config(cfg.as_ref()),
             risk_engine: RiskEngine::from_config(cfg.as_ref()),
-            calibrator: Calibrator::from_config(cfg.as_ref(), now),
+            calibrator,
+            calibration_path,
             watchlists,
             snapshots: SnapshotWriter::from_config(cfg.as_ref(), &data_dir.join("snapshots")),
             vehicle_arrivals: VehicleArrivalTracker::new(
