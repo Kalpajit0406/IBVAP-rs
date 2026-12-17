@@ -1,0 +1,206 @@
+//! Blocking HTTP REST API client for IBVAP-rs (`ureq v3` + `X-IBVAP-Token`).
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientSettings {
+    pub server_url: String,
+    pub api_token: String,
+    pub poll_secs: f32,
+    pub auto_start_server: bool,
+    pub sound_alarm: bool,
+    pub show_trails: bool,
+    pub show_skeletons: bool,
+    pub show_fences: bool,
+}
+
+impl Default for ClientSettings {
+    fn default() -> Self {
+        Self {
+            server_url: "http://127.0.0.1:8090".into(),
+            api_token: load_default_token(),
+            poll_secs: 1.0,
+            auto_start_server: false,
+            sound_alarm: true,
+            show_trails: true,
+            show_skeletons: true,
+            show_fences: true,
+        }
+    }
+}
+
+impl ClientSettings {
+    pub fn load_or_default() -> Self {
+        let p = PathBuf::from("data/client_settings.json");
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&text) {
+                if parsed.api_token.is_empty() {
+                    parsed.api_token = load_default_token();
+                }
+                return parsed;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let p = PathBuf::from("data/client_settings.json");
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let txt = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(p, txt).map_err(|e| e.to_string())
+    }
+}
+
+pub fn load_default_token() -> String {
+    if let Ok(t) = std::env::var("IBVAP_TOKEN") {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    for candidate in ["data/api_token", "../data/api_token", "../../data/api_token"] {
+        if let Ok(t) = std::fs::read_to_string(candidate) {
+            let t = t.trim().to_string();
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    String::new()
+}
+
+#[derive(Clone)]
+pub struct ApiClient {
+    pub base: String,
+    pub token: String,
+    agent: ureq::Agent,
+}
+
+impl ApiClient {
+    pub fn new(base: impl Into<String>, token: impl Into<String>) -> Self {
+        let cfg = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(6)))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            base: base.into().trim_end_matches('/').to_string(),
+            token: token.into(),
+            agent: ureq::Agent::new_with_config(cfg),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        if path.starts_with('/') {
+            format!("{}{}", self.base, path)
+        } else {
+            format!("{}/{}", self.base, path)
+        }
+    }
+
+    pub fn ws_live_url(&self, cam_id: Option<i64>) -> String {
+        let ws_base = if let Some(rest) = self.base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            format!("ws://{}", self.base)
+        };
+        match cam_id {
+            Some(c) => format!("{ws_base}/ws/live?cam_id={c}"),
+            None => format!("{ws_base}/ws/live"),
+        }
+    }
+
+    pub fn get_json(&self, path: &str) -> Result<Value, String> {
+        let mut resp = self
+            .agent
+            .get(&self.url(path))
+            .call()
+            .map_err(|e| format!("GET {path}: {e}"))?;
+        let status = resp.status().as_u16();
+        let txt = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("read {path}: {e}"))?;
+        let v: Value = serde_json::from_str(&txt)
+            .unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
+        if status >= 400 {
+            let msg = v
+                .get("error")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(msg);
+        }
+        Ok(v)
+    }
+
+    pub fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+        let mut req = self.agent.post(&self.url(path));
+        if !self.token.is_empty() {
+            req = req.header("X-IBVAP-Token", &self.token);
+        }
+        let mut resp = req
+            .send_json(body)
+            .map_err(|e| format!("POST {path}: {e}"))?;
+        let status = resp.status().as_u16();
+        let txt = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("read {path}: {e}"))?;
+        let v: Value = serde_json::from_str(&txt)
+            .unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
+        if status >= 400 {
+            let msg = v
+                .get("error")
+                .or_else(|| v.get("errors").and_then(|a| a.as_array()).and_then(|a| a.first()))
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(msg);
+        }
+        Ok(v)
+    }
+
+    pub fn delete_json(&self, path: &str) -> Result<Value, String> {
+        let mut req = self.agent.delete(&self.url(path));
+        if !self.token.is_empty() {
+            req = req.header("X-IBVAP-Token", &self.token);
+        }
+        let mut resp = req.call().map_err(|e| format!("DELETE {path}: {e}"))?;
+        let status = resp.status().as_u16();
+        let txt = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("read {path}: {e}"))?;
+        let v: Value = serde_json::from_str(&txt)
+            .unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
+        if status >= 400 {
+            let msg = v
+                .get("error")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(msg);
+        }
+        Ok(v)
+    }
+
+    pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        let mut resp = self
+            .agent
+            .get(&self.url(path))
+            .call()
+            .map_err(|e| format!("GET {path}: {e}"))?;
+        if resp.status().as_u16() >= 400 {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        resp.body_mut()
+            .read_to_vec()
+            .map_err(|e| format!("bytes {path}: {e}"))
+    }
+}
