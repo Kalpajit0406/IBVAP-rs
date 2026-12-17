@@ -1,9 +1,12 @@
 /target
 /target-*/
-/models/*.onnx
-/models/*.pt
-/models/*.engine
+/dist/
+/certs/
 /data/
+/models/**/*.onnx
+/models/**/*.pt
+/models/**/*.engine
 *.log
+*.zip
 
 /docs/parity/frames/
