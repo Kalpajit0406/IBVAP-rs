@@ -1,0 +1,863 @@
+{
+  "aggregate": {
+    "bands": {
+      "class_match": 0.99,
+      "conf_delta": 0.019999999552965164,
+      "iou": 0.8999999761581421
+    },
+    "class_match_rate": 0.9655172413793104,
+    "matched": 28,
+    "max_conf_delta": 0.032174110412597656,
+    "pass": false,
+    "python_dets": 29,
+    "rust_dets": 28
+  },
+  "batch8_detect_ms": [
+    229.4433,
+    225.0095,
+    212.5968,
+    214.14929999999998
+  ],
+  "frames": [
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.002006828784942627,
+        "mean_conf_delta": 0.002006828784942627,
+        "min_matched_iou": 0.9976188540458679,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 0,
+      "image": "cam00_720p24_f000000.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            362.71124267578125,
+            78.26168823242188,
+            609.0502319335938,
+            531.2175903320312
+          ],
+          "class_id": 0,
+          "conf": 0.449409157037735,
+          "label": "person"
+        }
+      ],
+      "video": "cam00_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 202,
+      "image": "cam00_720p24_f000202.png",
+      "rust_detections": [],
+      "video": "cam00_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 2,
+        "max_conf_delta": 0.0004913806915283203,
+        "mean_conf_delta": 0.00037294626235961914,
+        "min_matched_iou": 0.9924479722976685,
+        "pass": true,
+        "python_dets": 2,
+        "rust_dets": 2
+      },
+      "frame_index": 403,
+      "image": "cam00_720p24_f000403.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            880.516357421875,
+            311.23040771484375,
+            1072.9490966796875,
+            714.4711303710938
+          ],
+          "class_id": 0,
+          "conf": 0.8984346389770508,
+          "label": "person"
+        },
+        {
+          "bbox": [
+            964.7398681640625,
+            215.95465087890625,
+            1065.630126953125,
+            399.79827880859375
+          ],
+          "class_id": 0,
+          "conf": 0.7770894765853882,
+          "label": "person"
+        }
+      ],
+      "video": "cam00_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 605,
+      "image": "cam00_720p24_f000605.png",
+      "rust_detections": [],
+      "video": "cam00_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 807,
+      "image": "cam00_720p24_f000807.png",
+      "rust_detections": [],
+      "video": "cam00_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 1009,
+      "image": "cam00_720p24_f001009.png",
+      "rust_detections": [],
+      "video": "cam00_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 1210,
+      "image": "cam00_720p24_f001210.png",
+      "rust_detections": [],
+      "video": "cam00_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.000042438507080078125,
+        "mean_conf_delta": 0.000042438507080078125,
+        "min_matched_iou": 0.9982074499130249,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 1412,
+      "image": "cam00_720p24_f001412.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            668.6485595703125,
+            2.94085693359375,
+            992.1177978515625,
+            712.552490234375
+          ],
+          "class_id": 0,
+          "conf": 0.9272884130477905,
+          "label": "person"
+        }
+      ],
+      "video": "cam00_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 0,
+      "image": "cam01_720p24_f000000.png",
+      "rust_detections": [],
+      "video": "cam01_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.00024831295013427734,
+        "mean_conf_delta": 0.00024831295013427734,
+        "min_matched_iou": 0.9984123110771179,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 154,
+      "image": "cam01_720p24_f000154.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            26.525619506835938,
+            4.05621337890625,
+            267.22052001953125,
+            595.140625
+          ],
+          "class_id": 0,
+          "conf": 0.9260293245315552,
+          "label": "person"
+        }
+      ],
+      "video": "cam01_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.00022208690643310547,
+        "mean_conf_delta": 0.00022208690643310547,
+        "min_matched_iou": 0.9986032247543335,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 308,
+      "image": "cam01_720p24_f000308.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            595.8148803710938,
+            248.483642578125,
+            937.522216796875,
+            702.6568603515625
+          ],
+          "class_id": 0,
+          "conf": 0.9309298992156982,
+          "label": "person"
+        }
+      ],
+      "video": "cam01_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 462,
+      "image": "cam01_720p24_f000462.png",
+      "rust_detections": [],
+      "video": "cam01_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 0.5,
+        "matched": 1,
+        "max_conf_delta": 0.00314408540725708,
+        "mean_conf_delta": 0.00314408540725708,
+        "min_matched_iou": 0.9982811808586121,
+        "pass": false,
+        "python_dets": 2,
+        "rust_dets": 1
+      },
+      "frame_index": 617,
+      "image": "cam01_720p24_f000617.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            516.58544921875,
+            2.353118896484375,
+            1097.3382568359375,
+            572.9053344726562
+          ],
+          "class_id": 0,
+          "conf": 0.49337807297706604,
+          "label": "person"
+        }
+      ],
+      "video": "cam01_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.00008976459503173828,
+        "mean_conf_delta": 0.00008976459503173828,
+        "min_matched_iou": 0.9988296627998352,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 771,
+      "image": "cam01_720p24_f000771.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            101.2870864868164,
+            2.559326171875,
+            259.0875244140625,
+            438.640625
+          ],
+          "class_id": 0,
+          "conf": 0.8164957761764526,
+          "label": "person"
+        }
+      ],
+      "video": "cam01_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.00036722421646118164,
+        "mean_conf_delta": 0.00036722421646118164,
+        "min_matched_iou": 0.998810350894928,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 925,
+      "image": "cam01_720p24_f000925.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            846.0791015625,
+            2.469482421875,
+            1136.86328125,
+            709.2865600585938
+          ],
+          "class_id": 0,
+          "conf": 0.9093008041381836,
+          "label": "person"
+        }
+      ],
+      "video": "cam01_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 5,
+        "max_conf_delta": 0.02411550283432007,
+        "mean_conf_delta": 0.005295157432556152,
+        "min_matched_iou": 0.9939033389091492,
+        "pass": false,
+        "python_dets": 5,
+        "rust_dets": 5
+      },
+      "frame_index": 1079,
+      "image": "cam01_720p24_f001079.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            0.0,
+            117.9486083984375,
+            184.69317626953125,
+            257.460205078125
+          ],
+          "class_id": 2,
+          "conf": 0.9124457836151123,
+          "label": "car"
+        },
+        {
+          "bbox": [
+            469.3659973144531,
+            0.62945556640625,
+            533.3004760742188,
+            137.2529296875
+          ],
+          "class_id": 0,
+          "conf": 0.8019909262657166,
+          "label": "person"
+        },
+        {
+          "bbox": [
+            898.1558227539062,
+            0.0,
+            1178.5279541015625,
+            73.922119140625
+          ],
+          "class_id": 2,
+          "conf": 0.7977888584136963,
+          "label": "car"
+        },
+        {
+          "bbox": [
+            330.7999267578125,
+            0.038818359375,
+            716.540283203125,
+            137.14544677734375
+          ],
+          "class_id": 2,
+          "conf": 0.5938342809677124,
+          "label": "car"
+        },
+        {
+          "bbox": [
+            331.22955322265625,
+            1.429656982421875,
+            483.2570495605469,
+            136.33929443359375
+          ],
+          "class_id": 2,
+          "conf": 0.45440050959587097,
+          "label": "car"
+        }
+      ],
+      "video": "cam01_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.003764808177947998,
+        "mean_conf_delta": 0.003764808177947998,
+        "min_matched_iou": 0.9978880286216736,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 0,
+      "image": "cam02_720p24_f000000.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            748.3021240234375,
+            2.14495849609375,
+            1028.2197265625,
+            667.5582275390625
+          ],
+          "class_id": 0,
+          "conf": 0.7335401773452759,
+          "label": "person"
+        }
+      ],
+      "video": "cam02_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 154,
+      "image": "cam02_720p24_f000154.png",
+      "rust_detections": [],
+      "video": "cam02_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 308,
+      "image": "cam02_720p24_f000308.png",
+      "rust_detections": [],
+      "video": "cam02_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.0001850128173828125,
+        "mean_conf_delta": 0.0001850128173828125,
+        "min_matched_iou": 0.9984316229820251,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 462,
+      "image": "cam02_720p24_f000462.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            284.6600341796875,
+            2.32891845703125,
+            553.544921875,
+            709.4155883789062
+          ],
+          "class_id": 0,
+          "conf": 0.9533100128173828,
+          "label": "person"
+        }
+      ],
+      "video": "cam02_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 617,
+      "image": "cam02_720p24_f000617.png",
+      "rust_detections": [],
+      "video": "cam02_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 771,
+      "image": "cam02_720p24_f000771.png",
+      "rust_detections": [],
+      "video": "cam02_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.0015246868133544922,
+        "mean_conf_delta": 0.0015246868133544922,
+        "min_matched_iou": 0.998228132724762,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 925,
+      "image": "cam02_720p24_f000925.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            896.2081909179688,
+            250.8751220703125,
+            1162.1802978515625,
+            709.0185546875
+          ],
+          "class_id": 0,
+          "conf": 0.421202689409256,
+          "label": "person"
+        }
+      ],
+      "video": "cam02_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 1079,
+      "image": "cam02_720p24_f001079.png",
+      "rust_detections": [],
+      "video": "cam02_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.0005154013633728027,
+        "mean_conf_delta": 0.0005154013633728027,
+        "min_matched_iou": 0.9983282685279846,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 0,
+      "image": "cam03_720p24_f000000.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            158.0059814453125,
+            4.2928466796875,
+            542.330078125,
+            712.317626953125
+          ],
+          "class_id": 0,
+          "conf": 0.7099335789680481,
+          "label": "person"
+        }
+      ],
+      "video": "cam03_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.002044379711151123,
+        "mean_conf_delta": 0.002044379711151123,
+        "min_matched_iou": 0.999447226524353,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 154,
+      "image": "cam03_720p24_f000154.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            50.93302917480469,
+            2.735382080078125,
+            509.1285705566406,
+            711.588623046875
+          ],
+          "class_id": 0,
+          "conf": 0.5967713594436646,
+          "label": "person"
+        }
+      ],
+      "video": "cam03_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 308,
+      "image": "cam03_720p24_f000308.png",
+      "rust_detections": [],
+      "video": "cam03_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.0001246333122253418,
+        "mean_conf_delta": 0.0001246333122253418,
+        "min_matched_iou": 0.9996072053909302,
+        "pass": true,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 462,
+      "image": "cam03_720p24_f000462.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            289.7457580566406,
+            137.66061401367188,
+            631.065673828125,
+            712.0184936523438
+          ],
+          "class_id": 0,
+          "conf": 0.8660863637924194,
+          "label": "person"
+        }
+      ],
+      "video": "cam03_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 4,
+        "max_conf_delta": 0.0019614100456237793,
+        "mean_conf_delta": 0.000811263918876648,
+        "min_matched_iou": 0.9975172877311707,
+        "pass": true,
+        "python_dets": 4,
+        "rust_dets": 4
+      },
+      "frame_index": 617,
+      "image": "cam03_720p24_f000617.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            535.9168701171875,
+            96.45147705078125,
+            743.6832275390625,
+            673.1229248046875
+          ],
+          "class_id": 0,
+          "conf": 0.9156044721603394,
+          "label": "person"
+        },
+        {
+          "bbox": [
+            0.0,
+            66.2613525390625,
+            65.75874328613281,
+            178.55316162109375
+          ],
+          "class_id": 3,
+          "conf": 0.7546120882034302,
+          "label": "motorcycle"
+        },
+        {
+          "bbox": [
+            229.53045654296875,
+            1.00390625,
+            409.1490478515625,
+            184.09872436523438
+          ],
+          "class_id": 3,
+          "conf": 0.5537527203559875,
+          "label": "motorcycle"
+        },
+        {
+          "bbox": [
+            510.5648193359375,
+            3.180084228515625,
+            849.894775390625,
+            184.22943115234375
+          ],
+          "class_id": 3,
+          "conf": 0.48046058416366577,
+          "label": "motorcycle"
+        }
+      ],
+      "video": "cam03_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 3,
+        "max_conf_delta": 0.0023027658462524414,
+        "mean_conf_delta": 0.0007763902540318668,
+        "min_matched_iou": 0.9939113259315491,
+        "pass": true,
+        "python_dets": 3,
+        "rust_dets": 3
+      },
+      "frame_index": 771,
+      "image": "cam03_720p24_f000771.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            556.7195434570312,
+            81.75961303710938,
+            801.6146240234375,
+            714.3787841796875
+          ],
+          "class_id": 0,
+          "conf": 0.921854555606842,
+          "label": "person"
+        },
+        {
+          "bbox": [
+            194.35122680664062,
+            0.0,
+            407.8433837890625,
+            186.880126953125
+          ],
+          "class_id": 3,
+          "conf": 0.7519470453262329,
+          "label": "motorcycle"
+        },
+        {
+          "bbox": [
+            1135.5184326171875,
+            142.76242065429688,
+            1279.9517822265625,
+            348.2386474609375
+          ],
+          "class_id": 3,
+          "conf": 0.484724760055542,
+          "label": "motorcycle"
+        }
+      ],
+      "video": "cam03_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 1,
+        "max_conf_delta": 0.032174110412597656,
+        "mean_conf_delta": 0.032174110412597656,
+        "min_matched_iou": 0.9980065822601318,
+        "pass": false,
+        "python_dets": 1,
+        "rust_dets": 1
+      },
+      "frame_index": 925,
+      "image": "cam03_720p24_f000925.png",
+      "rust_detections": [
+        {
+          "bbox": [
+            751.1520385742188,
+            1.07135009765625,
+            1188.388671875,
+            634.8402099609375
+          ],
+          "class_id": 0,
+          "conf": 0.4163118898868561,
+          "label": "person"
+        }
+      ],
+      "video": "cam03_720p24.mp4"
+    },
+    {
+      "diff": {
+        "class_match_rate": 1.0,
+        "matched": 0,
+        "max_conf_delta": 0.0,
+        "mean_conf_delta": 0.0,
+        "min_matched_iou": 0.0,
+        "pass": true,
+        "python_dets": 0,
+        "rust_dets": 0
+      },
+      "frame_index": 1079,
+      "image": "cam03_720p24_f001079.png",
+      "rust_detections": [],
+      "video": "cam03_720p24.mp4"
+    }
+  ],
+  "model": "F:\\IBVAP\\yolo26n.onnx",
+  "model_load_ms": 81.676
+}

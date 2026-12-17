@@ -1,0 +1,17 @@
+[package]
+name = "ibvap-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[features]
+cuda = ["ibvap-inference/cuda", "ibvap-pipeline/cuda"]
+tensorrt = ["ibvap-inference/tensorrt", "ibvap-pipeline/tensorrt"]
+[dependencies]
+ibvap-core = { path = "../ibvap-core" }
+ibvap-inference = { path = "../ibvap-inference" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+image.workspace = true
+ibvap-pipeline = { path = "../ibvap-pipeline" }
+ibvap-capture = { path = "../ibvap-capture" }

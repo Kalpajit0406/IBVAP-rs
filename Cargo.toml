@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/ibvap-core","crates/ibvap-tracking","crates/ibvap-logic","crates/ibvap-inference","crates/ibvap-capture","crates/ibvap-server","crates/ibvap-client","crates/ibvap-bench","crates/ibvap-pipeline"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: without it serde_json's parser can drift in the last digit
+# on 17-digit floats, which breaks re-hashing evidence-chain records written
+# by the Python backend (verified against F:\IBVAP\data\hash_chain.jsonl).
+serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_yaml = "0.9"
+thiserror = "2"
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg","png"] }

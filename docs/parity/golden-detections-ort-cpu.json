@@ -1,0 +1,632 @@
+{
+ "meta": {
+  "weights": "F:\\IBVAP\\yolo26n.onnx",
+  "runtime": "onnxruntime",
+  "provider": "CPUExecutionProvider",
+  "ort": "1.31.0",
+  "preprocessing": "cv2 INTER_LINEAR letterbox square pad 114",
+  "batch8_ms": [
+   185.37,
+   184.37,
+   181.79,
+   153.77
+  ],
+  "total_detections": 28
+ },
+ "frames": [
+  {
+   "video": "cam00_720p24.mp4",
+   "frame_index": 0,
+   "timestamp_s": 0.0,
+   "image": "cam00_720p24_f000000.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.449409,
+     "bbox": [
+      362.711,
+      78.262,
+      609.05,
+      531.218
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam00_720p24.mp4",
+   "frame_index": 202,
+   "timestamp_s": 8.4167,
+   "image": "cam00_720p24_f000202.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam00_720p24.mp4",
+   "frame_index": 403,
+   "timestamp_s": 16.7917,
+   "image": "cam00_720p24_f000403.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.898435,
+     "bbox": [
+      880.516,
+      311.23,
+      1072.949,
+      714.471
+     ]
+    },
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.777089,
+     "bbox": [
+      964.74,
+      215.955,
+      1065.63,
+      399.798
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam00_720p24.mp4",
+   "frame_index": 605,
+   "timestamp_s": 25.2083,
+   "image": "cam00_720p24_f000605.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam00_720p24.mp4",
+   "frame_index": 807,
+   "timestamp_s": 33.625,
+   "image": "cam00_720p24_f000807.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam00_720p24.mp4",
+   "frame_index": 1009,
+   "timestamp_s": 42.0417,
+   "image": "cam00_720p24_f001009.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam00_720p24.mp4",
+   "frame_index": 1210,
+   "timestamp_s": 50.4167,
+   "image": "cam00_720p24_f001210.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam00_720p24.mp4",
+   "frame_index": 1412,
+   "timestamp_s": 58.8333,
+   "image": "cam00_720p24_f001412.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.927288,
+     "bbox": [
+      668.649,
+      2.941,
+      992.118,
+      712.552
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam01_720p24.mp4",
+   "frame_index": 0,
+   "timestamp_s": 0.0,
+   "image": "cam01_720p24_f000000.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam01_720p24.mp4",
+   "frame_index": 154,
+   "timestamp_s": 6.4167,
+   "image": "cam01_720p24_f000154.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.926029,
+     "bbox": [
+      26.526,
+      4.056,
+      267.221,
+      595.141
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam01_720p24.mp4",
+   "frame_index": 308,
+   "timestamp_s": 12.8333,
+   "image": "cam01_720p24_f000308.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.93093,
+     "bbox": [
+      595.815,
+      248.484,
+      937.522,
+      702.657
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam01_720p24.mp4",
+   "frame_index": 462,
+   "timestamp_s": 19.25,
+   "image": "cam01_720p24_f000462.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam01_720p24.mp4",
+   "frame_index": 617,
+   "timestamp_s": 25.7083,
+   "image": "cam01_720p24_f000617.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.493378,
+     "bbox": [
+      516.585,
+      2.353,
+      1097.338,
+      572.905
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam01_720p24.mp4",
+   "frame_index": 771,
+   "timestamp_s": 32.125,
+   "image": "cam01_720p24_f000771.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.816496,
+     "bbox": [
+      101.287,
+      2.559,
+      259.088,
+      438.641
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam01_720p24.mp4",
+   "frame_index": 925,
+   "timestamp_s": 38.5417,
+   "image": "cam01_720p24_f000925.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.909301,
+     "bbox": [
+      846.079,
+      2.469,
+      1136.863,
+      709.287
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam01_720p24.mp4",
+   "frame_index": 1079,
+   "timestamp_s": 44.9583,
+   "image": "cam01_720p24_f001079.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 2,
+     "label": "car",
+     "conf": 0.912446,
+     "bbox": [
+      0.0,
+      117.949,
+      184.693,
+      257.46
+     ]
+    },
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.801991,
+     "bbox": [
+      469.366,
+      0.629,
+      533.3,
+      137.253
+     ]
+    },
+    {
+     "class_id": 2,
+     "label": "car",
+     "conf": 0.797789,
+     "bbox": [
+      898.156,
+      0.0,
+      1178.528,
+      73.922
+     ]
+    },
+    {
+     "class_id": 2,
+     "label": "car",
+     "conf": 0.593834,
+     "bbox": [
+      330.8,
+      0.039,
+      716.54,
+      137.145
+     ]
+    },
+    {
+     "class_id": 2,
+     "label": "car",
+     "conf": 0.454401,
+     "bbox": [
+      331.23,
+      1.43,
+      483.257,
+      136.339
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam02_720p24.mp4",
+   "frame_index": 0,
+   "timestamp_s": 0.0,
+   "image": "cam02_720p24_f000000.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.73354,
+     "bbox": [
+      748.302,
+      2.145,
+      1028.22,
+      667.558
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam02_720p24.mp4",
+   "frame_index": 154,
+   "timestamp_s": 6.4167,
+   "image": "cam02_720p24_f000154.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam02_720p24.mp4",
+   "frame_index": 308,
+   "timestamp_s": 12.8333,
+   "image": "cam02_720p24_f000308.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam02_720p24.mp4",
+   "frame_index": 462,
+   "timestamp_s": 19.25,
+   "image": "cam02_720p24_f000462.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.95331,
+     "bbox": [
+      284.66,
+      2.329,
+      553.545,
+      709.416
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam02_720p24.mp4",
+   "frame_index": 617,
+   "timestamp_s": 25.7083,
+   "image": "cam02_720p24_f000617.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam02_720p24.mp4",
+   "frame_index": 771,
+   "timestamp_s": 32.125,
+   "image": "cam02_720p24_f000771.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam02_720p24.mp4",
+   "frame_index": 925,
+   "timestamp_s": 38.5417,
+   "image": "cam02_720p24_f000925.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.421203,
+     "bbox": [
+      896.208,
+      250.875,
+      1162.18,
+      709.019
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam02_720p24.mp4",
+   "frame_index": 1079,
+   "timestamp_s": 44.9583,
+   "image": "cam02_720p24_f001079.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam03_720p24.mp4",
+   "frame_index": 0,
+   "timestamp_s": 0.0,
+   "image": "cam03_720p24_f000000.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.709934,
+     "bbox": [
+      158.006,
+      4.293,
+      542.33,
+      712.318
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam03_720p24.mp4",
+   "frame_index": 154,
+   "timestamp_s": 6.4167,
+   "image": "cam03_720p24_f000154.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.596771,
+     "bbox": [
+      50.933,
+      2.735,
+      509.129,
+      711.589
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam03_720p24.mp4",
+   "frame_index": 308,
+   "timestamp_s": 12.8333,
+   "image": "cam03_720p24_f000308.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  },
+  {
+   "video": "cam03_720p24.mp4",
+   "frame_index": 462,
+   "timestamp_s": 19.25,
+   "image": "cam03_720p24_f000462.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.866086,
+     "bbox": [
+      289.746,
+      137.661,
+      631.066,
+      712.018
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam03_720p24.mp4",
+   "frame_index": 617,
+   "timestamp_s": 25.7083,
+   "image": "cam03_720p24_f000617.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.915604,
+     "bbox": [
+      535.917,
+      96.451,
+      743.683,
+      673.123
+     ]
+    },
+    {
+     "class_id": 3,
+     "label": "motorcycle",
+     "conf": 0.754612,
+     "bbox": [
+      0.0,
+      66.261,
+      65.759,
+      178.553
+     ]
+    },
+    {
+     "class_id": 3,
+     "label": "motorcycle",
+     "conf": 0.553753,
+     "bbox": [
+      229.53,
+      1.004,
+      409.149,
+      184.099
+     ]
+    },
+    {
+     "class_id": 3,
+     "label": "motorcycle",
+     "conf": 0.480461,
+     "bbox": [
+      510.565,
+      3.18,
+      849.895,
+      184.229
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam03_720p24.mp4",
+   "frame_index": 771,
+   "timestamp_s": 32.125,
+   "image": "cam03_720p24_f000771.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.921855,
+     "bbox": [
+      556.72,
+      81.76,
+      801.615,
+      714.379
+     ]
+    },
+    {
+     "class_id": 3,
+     "label": "motorcycle",
+     "conf": 0.751947,
+     "bbox": [
+      194.351,
+      0.0,
+      407.843,
+      186.88
+     ]
+    },
+    {
+     "class_id": 3,
+     "label": "motorcycle",
+     "conf": 0.484725,
+     "bbox": [
+      1135.518,
+      142.762,
+      1279.952,
+      348.239
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam03_720p24.mp4",
+   "frame_index": 925,
+   "timestamp_s": 38.5417,
+   "image": "cam03_720p24_f000925.png",
+   "width": 1280,
+   "height": 720,
+   "detections": [
+    {
+     "class_id": 0,
+     "label": "person",
+     "conf": 0.416312,
+     "bbox": [
+      751.152,
+      1.071,
+      1188.389,
+      634.84
+     ]
+    }
+   ]
+  },
+  {
+   "video": "cam03_720p24.mp4",
+   "frame_index": 1079,
+   "timestamp_s": 44.9583,
+   "image": "cam03_720p24_f001079.png",
+   "width": 1280,
+   "height": 720,
+   "detections": []
+  }
+ ]
+}
