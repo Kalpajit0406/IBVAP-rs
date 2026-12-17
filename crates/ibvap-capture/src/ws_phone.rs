@@ -105,6 +105,7 @@ struct Slot {
     seq: u64,
     stats: PhoneCamStats,
     tuner: UplinkTuner,
+    created_ts: f64,
 }
 
 /// Shared latest-frame store populated by `/ws/camera/{cam_id}` HTTP/WS handlers.
@@ -130,6 +131,7 @@ impl PhoneIngestHub {
             seq: 0,
             stats: PhoneCamStats::default(),
             tuner: UplinkTuner::default(),
+            created_ts: now_s(),
         });
         slot.seq += 1;
         slot.stats.frames_in += 1;
@@ -154,6 +156,7 @@ impl PhoneIngestHub {
             seq: 0,
             stats: PhoneCamStats::default(),
             tuner: UplinkTuner::default(),
+            created_ts: now_s(),
         });
         slot.stats.decode_errors += 1;
     }
@@ -179,6 +182,7 @@ impl PhoneIngestHub {
             seq: 0,
             stats: PhoneCamStats::default(),
             tuner: UplinkTuner::default(),
+            created_ts: now_s(),
         });
         slot.tuner.enabled = enabled;
     }
@@ -190,6 +194,7 @@ impl PhoneIngestHub {
             seq: 0,
             stats: PhoneCamStats::default(),
             tuner: UplinkTuner::default(),
+            created_ts: now_s(),
         });
         slot.tuner.current_level = level.min(3);
         slot.tuner.current().clone()
@@ -203,6 +208,26 @@ impl PhoneIngestHub {
     pub fn take_latest(&self, cam_id: i64) -> Option<Frame> {
         let mut map = self.slots.lock().unwrap();
         map.get_mut(&cam_id).and_then(|s| s.latest.take())
+    }
+
+    /// Remove disconnected dynamic phone slots with no frames for `max_idle_s`.
+    /// Matches Python `WebSocketCapture.STALE_AFTER` / 20 s prune. Returns removed count.
+    pub fn prune_idle_phones(&self, max_idle_s: f64) -> usize {
+        let now = now_s();
+        let mut map = self.slots.lock().unwrap();
+        let before = map.len();
+        map.retain(|_, slot| {
+            if slot.stats.connected {
+                return true;
+            }
+            let last = if slot.stats.last_frame_ts > 0.0 {
+                slot.stats.last_frame_ts
+            } else {
+                slot.created_ts
+            };
+            now - last <= max_idle_s
+        });
+        before - map.len()
     }
 }
 
