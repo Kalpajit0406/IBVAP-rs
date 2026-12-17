@@ -326,6 +326,13 @@ pub async fn stream_mosaic(State(s): State<AppState>) -> Response {
         .filter(|(_, out)| !out.jpeg.is_empty())
         .map(|(id, out)| (id, out.jpeg))
         .collect();
+    if frames.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "no live frames available for mosaic"})),
+        )
+            .into_response();
+    }
     // Decode/resize/encode off the pipeline and runtime threads.
     let result = tokio::task::spawn_blocking(move || compose_mosaic_jpeg(&mode, &mains, &frames)).await;
     match result {
