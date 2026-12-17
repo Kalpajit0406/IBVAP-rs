@@ -80,7 +80,11 @@ pub fn media_kind(url: &str) -> &'static str {
     if u.is_empty() || matches!(u.as_str(), "ws" | "phone" | "mobile" | "browser") {
         return "phone";
     }
-    if u == "screen" {
+    if u == "screen"
+        || u.starts_with("monitor:")
+        || u.starts_with("screen:")
+        || u.starts_with("region:")
+    {
         return "screen";
     }
     if u.starts_with("http://") || u.starts_with("https://") {
@@ -114,34 +118,84 @@ pub fn media_kind(url: &str) -> &'static str {
 
 pub async fn status(State(s): State<AppState>) -> Json<Value> {
     let live_snap = s.runtime.latest_snapshot();
+    // Drop disconnected phone slots after the Python-equivalent 20 s stale limit.
+    let _ = s.runtime.prune_idle_phones(20.0);
     let metrics = s.runtime.metrics();
+    let sub = s.runtime.subsystems_status();
     let pipeline_active = s.runtime.pipeline_active();
     let mut g = s.inner.lock().unwrap();
     g.frame_seq += 1;
+    // Mirror switch state from the runtime worker into the cached status fields.
+    g.switching = s.runtime.switching();
+    g.switch_error = s.runtime.switch_error();
     let mut rows = device_rows(&g);
     let mut cameras = Map::new();
     let mut live_ids = Vec::new();
     let mut meta_map = Map::new();
+    let mut buffered = Map::new();
+    let mut camera_metrics_json = Map::new();
+    if let Some(m) = metrics.as_ref() {
+        for (id, cm) in &m.camera_metrics {
+            camera_metrics_json.insert(
+                id.to_string(),
+                json!({
+                    "fps": round_n(cm.fps, 1),
+                    "frames_in": cm.frames_in,
+                    "frames_inferred": cm.frames_inferred,
+                    "frames_gated": cm.frames_gated,
+                    "frames_rate_skipped": cm.frames_rate_skipped,
+                    "last_frame_ts": cm.last_frame_ts
+                }),
+            );
+        }
+    }
     for r in &mut rows {
         let cid_num = r["cam_id"].as_i64().unwrap_or(0);
         let cid = cid_num.to_string();
         let live_out = live_snap.get(&cid_num);
         let phone_st = s.runtime.phone_hub.stats(cid_num);
         let rtsp_st = s.runtime.rtsp_stats_for(cid_num);
-        let frames_rx = phone_st.frames_in.max(rtsp_st.as_ref().map(|x| x.frames_decoded).unwrap_or(0));
-        let is_live = live_out.is_some() || phone_st.connected || rtsp_st.as_ref().is_some_and(|x| x.frames_decoded > 0);
+        let cm = metrics.as_ref().and_then(|m| m.camera_metrics.get(&cid_num));
+        let frames_rx = phone_st
+            .frames_in
+            .max(rtsp_st.as_ref().map(|x| x.frames_decoded).unwrap_or(0))
+            .max(cm.map(|c| c.frames_in).unwrap_or(0));
+        let is_live = live_out.is_some()
+            || phone_st.connected
+            || rtsp_st.as_ref().is_some_and(|x| x.frames_decoded > 0)
+            || cm.is_some_and(|c| c.frames_in > 0);
         if is_live {
             live_ids.push(cid_num);
         }
         r["connected"] = json!(is_live);
         r["socket_open"] = json!(phone_st.connected);
         r["frames_received"] = json!(frames_rx);
+        if let Some(c) = cm {
+            r["delivered_fps"] = json!(round_n(c.fps, 1));
+            r["infer_count"] = json!(c.frames_inferred);
+            r["gated_count"] = json!(c.frames_gated + c.frames_rate_skipped);
+            let gate_pct = if c.frames_in > 0 {
+                (c.frames_gated + c.frames_rate_skipped) as f64 * 100.0 / c.frames_in as f64
+            } else {
+                0.0
+            };
+            r["gate_skip_pct"] = json!(round_n(gate_pct, 1));
+            r["last_motion"] = if c.last_frame_ts > 0.0 {
+                json!(c.last_frame_ts)
+            } else {
+                Value::Null
+            };
+        }
         r["state"] = json!(if is_live { "live" } else { "offline" });
         cameras.insert(
             cid.clone(),
             json!({"live": is_live, "socket_open": phone_st.connected, "frames_received": frames_rx}),
         );
         if let Some(lo) = live_out {
+            buffered.insert(
+                cid.clone(),
+                json!({"seq": lo.seq, "jpeg_bytes": lo.jpeg.len()}),
+            );
             meta_map.insert(cid, serde_json::to_value(lo).unwrap_or(json!({})));
         }
     }
@@ -166,10 +220,54 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
     let calibration_enabled = g.cfg_bool(&["learning", "calibration", "enabled"], true);
     let last_train = g.last_train.clone();
     let active_model = g.active_model.clone();
-    let switching = g.switching;
+    let switching = s.runtime.switching();
+    let switch_error = s.runtime.switch_error();
     let uptime = g.started.elapsed().as_secs_f64();
     let inf_ms = metrics.as_ref().map(|m| m.tick_ms_ema).unwrap_or(0.0);
     let frames_proc = metrics.as_ref().map(|m| m.total_frames_in).unwrap_or(0);
+    let tick_ms = metrics.as_ref().map(|m| m.tick_ms_ema).unwrap_or(0.0);
+    let frame_secs = metrics
+        .as_ref()
+        .and_then(|m| {
+            if m.active_provider.is_empty() {
+                None
+            } else {
+                Some(m.total_frames_in as f64 / 1000.0)
+            }
+        })
+        .filter(|v| *v > 0.0 && tick_ms > 0.0);
+    let inferred = metrics.as_ref().map(|m| m.frames_inferred).unwrap_or(0);
+    let gated = metrics.as_ref().map(|m| m.frames_gated).unwrap_or(0);
+    let rate_skipped = metrics.as_ref().map(|m| m.frames_rate_skipped).unwrap_or(0);
+    let detected_passes = metrics.as_ref().map(|m| m.detector_passes).unwrap_or(0);
+    let mean_batch = metrics.as_ref().map(|m| m.mean_batch).unwrap_or(0.0);
+    let last_batch = metrics.as_ref().map(|m| m.last_batch).unwrap_or(0);
+    let gpu_saving = metrics.as_ref().map(|m| m.gpu_saving_pct).unwrap_or(0.0);
+    let last_infer_ms = metrics.as_ref().map(|m| m.last_infer_ms).unwrap_or(0.0);
+    let anpr_recent = metrics
+        .as_ref()
+        .map(|m| Value::Array(m.anpr_active.clone()))
+        .unwrap_or_else(|| json!([]));
+    let anpr_confirmed = metrics.as_ref().map(|m| m.anpr_confirmed).unwrap_or(0);
+    let geo_crossings = metrics.as_ref().map(|m| m.geofence_crossings).unwrap_or(0);
+    let geo_dwelling = metrics.as_ref().map(|m| m.geofence_dwelling).unwrap_or(0);
+    let calib_snapshot = metrics
+        .as_ref()
+        .map(|m| m.calibrator.clone())
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| json!({}));
+    let calibration_json = {
+        let mut c = Map::new();
+        c.insert("enabled".into(), json!(calibration_enabled));
+        if let Some(obj) = calib_snapshot.as_object() {
+            for (k, v) in obj {
+                c.insert(k.clone(), v.clone());
+            }
+        };
+        c.insert("snapshot".into(), calib_snapshot);
+        Value::Object(c)
+    };
+    let uplink_enabled = g.lan_phone_intake;
     Json(json!({
         "device": g.cfg_str(&["display", "device"], "ibvap"),
         "engine": "ibvap-rs",
@@ -178,37 +276,68 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
         "uptime_s": uptime,
         "active_model": active_model,
         "switching": switching,
+        "switch_error": switch_error,
         "cameras": cameras,
         "devices": rows,
         "frames_processed": frames_proc,
         "inference_ms": (inf_ms * 100.0).round() / 100.0,
         "fps": if inf_ms > 0.0 { ((1000.0 / inf_ms).min(30.0) * 10.0).round() / 10.0 } else { 0.0 },
         "pipeline": {
-            "muxer_tps": 0.0, "worker_bps": 0.0, "snapshots_dropped": 0,
-            "mean_batch": 0.0, "last_batch": 0,
-            "detector_passes": metrics.as_ref().map(|m| m.total_ticks).unwrap_or(0),
-            "frames_inferred": frames_proc, "frames_gated": 0, "frames_rate_skipped": 0,
-            "frames_duplicate": 0, "gpu_saving_pct": 0.0
+            "muxer_tps": if frame_secs.is_some() { ((1000.0 / tick_ms.max(1.0)) * 10.0).round() / 10.0 } else { 0.0 },
+            "worker_bps": 0.0, "snapshots_dropped": 0,
+            "mean_batch": round_n(mean_batch, 2), "last_batch": last_batch,
+            "detector_passes": detected_passes,
+            "frames_in": frames_proc,
+            "frames_inferred": inferred, "frames_gated": gated, "frames_rate_skipped": rate_skipped,
+            "frames_duplicate": 0, "gpu_saving_pct": round_n(gpu_saving, 1),
+            "last_infer_ms": round_n(last_infer_ms, 2),
+            "cameras": camera_metrics_json
         },
-        "buffered_bgr": live_snap.len(),
+        "buffered_bgr": buffered,
         "meta": meta_map,
-        "anpr": {"enabled": pipeline_active},
-        "vehicle_type": {"enabled": pipeline_active},
-        "anpr_results": {"enabled": pipeline_active},
-        "weapon": {"enabled": pipeline_active},
-        "face": {"enabled": pipeline_active},
-        "uplink": {"enabled": true},
+        "anpr": {
+            "enabled": sub["anpr"]["enabled"].as_bool().unwrap_or(false),
+            "loaded": sub["anpr"]["loaded"].as_bool().unwrap_or(false),
+            "confirmed": anpr_confirmed
+        },
+        "vehicle_type": {
+            "enabled": sub["vehicle_type"]["enabled"].as_bool().unwrap_or(false),
+            "loaded": sub["vehicle_type"]["loaded"].as_bool().unwrap_or(false)
+        },
+        "anpr_results": {
+            "enabled": sub["anpr"]["enabled"].as_bool().unwrap_or(false),
+            "loaded": sub["anpr"]["loaded"].as_bool().unwrap_or(false),
+            "count": anpr_recent.as_array().map(|a| a.len()).unwrap_or(0),
+            "results": anpr_recent
+        },
+        "weapon": {
+            "enabled": sub["weapon"]["enabled"].as_bool().unwrap_or(false),
+            "loaded": sub["weapon"]["loaded"].as_bool().unwrap_or(false)
+        },
+        "face": {
+            "enabled": sub["face"]["enabled"].as_bool().unwrap_or(false),
+            "loaded": sub["face"]["loaded"].as_bool().unwrap_or(false)
+        },
+        "uplink": {"enabled": uplink_enabled},
         "alerts": [],
         "behaviour": {"enabled": pipeline_active},
-        "face_results": {"enabled": pipeline_active},
+        "face_results": {
+            "enabled": sub["face"]["enabled"].as_bool().unwrap_or(false),
+            "loaded": sub["face"]["loaded"].as_bool().unwrap_or(false)
+        },
         "input_mode": "all",
         "geofence": {
             "enabled": true, "fences": geo_fences, "active": geo_count,
-            "crossings": 0, "dwelling": 0
+            "crossings": geo_crossings, "dwelling": geo_dwelling
         },
         "learning": {
             "enabled": learning_enabled,
-            "calibration": {"enabled": calibration_enabled},
+            "calibration": calibration_json,
+            "harvester": {
+                "harvested": sub["harvester"]["harvested"].as_u64().unwrap_or(0),
+                "kept": sub["harvester"]["kept"].as_u64().unwrap_or(0),
+                "pending": sub["harvester"]["pending"].as_u64().unwrap_or(0)
+            },
             "last_train": last_train
         },
         "snapshots": {"enabled": pipeline_active},
@@ -274,18 +403,76 @@ fn registry_entries(g: &Inner) -> Map<String, Value> {
     out
 }
 
+fn resolve_model_path(g: &Inner, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw.trim());
+    if p.is_absolute() {
+        return p;
+    }
+    let under_models = g.models_dir.join(&p);
+    if under_models.is_file() {
+        return under_models;
+    }
+    if p.is_file() {
+        return p;
+    }
+    under_models
+}
+
 pub async fn models(State(s): State<AppState>) -> Json<Value> {
-    let g = s.inner.lock().unwrap();
-    let mut profiles = Vec::new();
+    let mut g = s.inner.lock().unwrap();
+    g.switching = s.runtime.switching();
+    g.switch_error = s.runtime.switch_error();
+    let sub = s.runtime.subsystems_status();
+    let reg_map = registry_entries(&g);
+    let mut profiles = Map::new();
+    let mut configured_lower: HashSet<String> = HashSet::new();
     if let Some(Value::Object(m)) = cfg_get(&g, &["model_profiles"]) {
         for (name, v) in m {
-            profiles.push(json!({
-                "name": name,
-                "label": v.get("label").and_then(|x| x.as_str()).unwrap_or(name),
-            }));
+            configured_lower.insert(name.to_lowercase());
+            let entry = reg_map.get(name);
+            let mut p = Map::new();
+            p.insert("name".into(), json!(name));
+            p.insert(
+                "label".into(),
+                json!(v.get("label").and_then(|x| x.as_str()).unwrap_or(name.as_str())),
+            );
+            p.insert(
+                "weights".into(),
+                v.get("weights").cloned().unwrap_or(Value::Null),
+            );
+            p.insert("configured".into(), json!(true));
+            p.insert("ref".into(), json!(entry.is_some()));
+            p.insert(
+                "delta".into(),
+                entry.and_then(|e| e.get("delta")).cloned().unwrap_or(Value::Null),
+            );
+            p.insert(
+                "base_mAP".into(),
+                entry.and_then(|e| e.get("base_mAP")).cloned().unwrap_or(Value::Null),
+            );
+            p.insert(
+                "ft_mAP".into(),
+                entry.and_then(|e| e.get("ft_mAP")).cloned().unwrap_or(Value::Null),
+            );
+            p.insert(
+                "kind".into(),
+                entry
+                    .and_then(|e| e.get("kind"))
+                    .cloned()
+                    .unwrap_or_else(|| json!("configured")),
+            );
+            profiles.insert(name.clone(), Value::Object(p));
         }
     }
-    let registry = Value::Object(registry_entries(&g));
+    for (name, entry) in &reg_map {
+        if !configured_lower.contains(&name.to_lowercase()) && !profiles.contains_key(name) {
+            let mut p = entry.as_object().cloned().unwrap_or_default();
+            p.insert("name".into(), json!(name));
+            p.insert("configured".into(), json!(false));
+            profiles.insert(name.clone(), Value::Object(p));
+        }
+    }
+    let registry = Value::Object(reg_map);
     let weapons = crate::load_json(&g.weapon_registry_path).unwrap_or_else(|| json!([]));
     let mut files = Vec::new();
     let mut seen = HashSet::new();
@@ -316,9 +503,12 @@ pub async fn models(State(s): State<AppState>) -> Json<Value> {
     }
     files.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Json(json!({
-        "active": g.active_model, "switching": g.switching,
+        "active": g.active_model, "switching": g.switching, "switch_error": g.switch_error,
+        "switch_target": g.switch_target,
         "profiles": profiles, "registry": registry, "weapons": weapons,
-        "weapon_active": {"enabled": false}, "anpr_active": {"enabled": false},
+        "weapon_active": sub["weapon"].clone(), "anpr_active": sub["anpr"].clone(),
+        "face_active": sub["face"].clone(),
+        "vehicle_type_active": sub["vehicle_type"].clone(),
         "files": files
     }))
 }
@@ -328,20 +518,45 @@ pub async fn switch_model(
     Json(b): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     let mut g = s.inner.lock().unwrap();
-    if let Some(wref) = b.get("weights_ref").and_then(|v| v.as_str()) {
+    let max_batch = g.cfg(
+        &["model", "max_batch"],
+    ).and_then(|v| v.as_u64()).unwrap_or(8).max(1) as usize;
+    if b.get("weights_ref").is_some() {
+        let wref = b.get("weights_ref").and_then(|v| v.as_str()).unwrap_or("");
         let reg = registry_entries(&g);
         let Some(entry) = reg.get(wref) else {
             return bad(format!("Unknown weights_ref '{wref}'"));
         };
+        let Some(raw) = entry.get("weights").and_then(|v| v.as_str()) else {
+            return bad(format!("weights_ref '{wref}' has no weights path in registry.json"));
+        };
         let label = entry["label"].as_str().unwrap_or(wref).to_string();
-        g.active_model = label;
-        g.switch_target = Some(wref.to_string());
-        return (
-            StatusCode::ACCEPTED,
-            Json(json!({"queued": wref, "note": "no hot-swap inference worker is running in ibvap-rs; recorded target only"})),
-        );
-    }
-    if let Some(weights) = b.get("weights").and_then(|v| v.as_str()) {
+        let wpath = resolve_model_path(&g, raw);
+        if !wpath.is_file() {
+            return bad(format!("weights file not found for weights_ref '{wref}': {}", wpath.display()));
+        }
+        match s.runtime.swap_detector(wpath.clone(), max_batch) {
+            Ok(()) => {
+                g.active_model = label;
+                g.switching = true;
+                g.switch_error = None;
+                g.switch_target = Some(wref.to_string());
+                (
+                    StatusCode::ACCEPTED,
+                    Json(json!({"queued": wref, "weights": raw, "switching": true})),
+                )
+            }
+            Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e}))),
+        }
+    } else if b.get("weights").is_some() {
+        let weights = b.get("weights").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if weights.is_empty() {
+            return bad("weights must be a non-empty path");
+        }
+        let wpath = resolve_model_path(&g, weights);
+        if !wpath.is_file() {
+            return bad(format!("weights file not found: {}", wpath.display()));
+        }
         let pose = b
             .get("pose_weights")
             .and_then(|v| v.as_str())
@@ -352,42 +567,62 @@ pub async fn switch_model(
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| stem(weights));
-        g.active_model = name.clone();
-        g.switch_target = Some(weights.to_string());
-        let wpath = if PathBuf::from(weights).is_file() {
-            PathBuf::from(weights)
-        } else {
-            g.models_dir.join(weights)
-        };
-        if wpath.is_file() {
-            s.runtime.swap_detector(wpath, 8);
+        match s.runtime.swap_detector(wpath, max_batch) {
+            Ok(()) => {
+                g.active_model = name.clone();
+                g.switching = true;
+                g.switch_error = None;
+                g.switch_target = Some(weights.to_string());
+                (
+                    StatusCode::ACCEPTED,
+                    Json(json!({"queued": name, "weights": weights, "pose_weights": pose, "switching": true})),
+                )
+            }
+            Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e}))),
         }
-        return (
-            StatusCode::ACCEPTED,
-            Json(json!({"queued": name, "weights": weights, "pose_weights": pose})),
-        );
+    } else {
+        let profile = b
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let mut valid: Vec<String> = Vec::new();
+        let mut matched_weight: Option<String> = None;
+        if let Some(Value::Object(m)) = cfg_get(&g, &["model_profiles"]) {
+            for (k, v) in m {
+                valid.push(k.clone());
+                if k.to_lowercase() == profile {
+                    matched_weight = v.get("weights").and_then(|x| x.as_str()).map(str::to_string);
+                }
+            }
+        }
+        if !valid.iter().any(|p| p.to_lowercase() == profile) {
+            return bad(format!(
+                "Unknown profile '{profile}'. Valid profiles: [{}]",
+                valid.join(", ")
+            ));
+        }
+        let Some(raw) = matched_weight else {
+            return bad(format!("profile '{profile}' has no weights configured in model_profiles"));
+        };
+        let wpath = resolve_model_path(&g, &raw);
+        if !wpath.is_file() {
+            return bad(format!("weights file not found for profile '{profile}': {}", wpath.display()));
+        }
+        match s.runtime.swap_detector(wpath, max_batch) {
+            Ok(()) => {
+                g.active_model = profile.clone();
+                g.switching = true;
+                g.switch_error = None;
+                g.switch_target = Some(profile.clone());
+                (
+                    StatusCode::ACCEPTED,
+                    Json(json!({"queued": profile, "weights": raw, "switching": true})),
+                )
+            }
+            Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e}))),
+        }
     }
-    let profile = b
-        .get("profile")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let mut valid: Vec<String> = Vec::new();
-    if let Some(Value::Object(m)) = cfg_get(&g, &["model_profiles"]) {
-        valid = m.keys().cloned().collect();
-    }
-    if !valid.iter().any(|p| p == &profile) {
-        return bad(format!(
-            "Unknown profile '{profile}'. Valid profiles: [{}]",
-            valid.join(", ")
-        ));
-    }
-    g.active_model = profile.clone();
-    g.switch_target = Some(profile.clone());
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({"queued": profile, "note": "no hot-swap inference worker is running in ibvap-rs; recorded target only"})),
-    )
 }
 
 // ───────────────────────────── fences ─────────────────────────────
@@ -757,7 +992,7 @@ fn stream_public(g: &Inner, s: &Value) -> Value {
     let id = s.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let raw = s.get("url").and_then(|v| v.as_str()).unwrap_or("ws").to_string();
     let ws = is_ws(&raw);
-    let ip = g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1");
+    let ip = crate::runtime::effective_lan_ip(&g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1"));
     let https_port = g.https_port;
     json!({
         "id": id,
@@ -793,7 +1028,7 @@ pub async fn get_streams(State(s): State<AppState>) -> Json<Value> {
     let g = s.inner.lock().unwrap();
     let rows: Vec<Value> = g.streams.iter().map(|st| stream_public(&g, st)).collect();
     Json(json!({
-        "lan_ip": g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1"),
+        "lan_ip": crate::runtime::effective_lan_ip(&g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1")),
         "https_port": g.https_port,
         "lan_phone_intake": g.lan_phone_intake,
         "http_port": g.http_port,
@@ -816,14 +1051,53 @@ fn cam_label(cam_id: i64) -> String {
 
 pub async fn post_streams(
     State(s): State<AppState>,
-    Json(mut payload): Json<Value>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    upsert_stream(&s, payload, None)
+}
+
+pub async fn update_stream(
+    State(s): State<AppState>,
+    Path(cam_id): Path<String>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let Ok(id) = cam_id.trim().parse::<i64>() else {
+        return bad("cam_id must be an integer");
+    };
+    let exists = {
+        let g = s.inner.lock().unwrap();
+        g.streams
+            .iter()
+            .any(|x| x.get("id").and_then(|v| v.as_i64()) == Some(id))
+    };
+    if !exists {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("stream {cam_id} does not exist")})),
+        );
+    }
+    upsert_stream(&s, payload, Some(id))
+}
+
+fn upsert_stream(
+    s: &AppState,
+    mut payload: Value,
+    forced_id: Option<i64>,
 ) -> (StatusCode, Json<Value>) {
     if !payload.is_object() {
         return bad("body must be a JSON object");
     }
     let mut g = s.inner.lock().unwrap();
-    let cam_id = match payload.get("id").and_then(|v| {
-        v.as_i64().or_else(|| v.as_str().and_then(|x| x.trim().parse::<i64>().ok()))
+    let existing = forced_id.and_then(|id| {
+        g.streams
+            .iter()
+            .find(|x| x.get("id").and_then(|v| v.as_i64()) == Some(id))
+            .cloned()
+    });
+    let cam_id = match forced_id.or_else(|| {
+        payload.get("id").and_then(|v| {
+            v.as_i64().or_else(|| v.as_str().and_then(|x| x.trim().parse::<i64>().ok()))
+        })
     }) {
         Some(id) => id,
         None => {
@@ -840,17 +1114,23 @@ pub async fn post_streams(
         }
     };
     payload["id"] = json!(cam_id);
-    let defaults = |k: &str, v: Value| -> Value {
-        payload.get(k).cloned().unwrap_or(v)
-    };
+    let base = existing.clone().unwrap_or_else(|| json!({
+        "id": cam_id,
+        "name": cam_label(cam_id),
+        "url": "ws",
+        "zone_sensitivity": 0.6,
+        "transport": "tcp",
+        "decode_fps": 15.0,
+        "enabled": true,
+    }));
     let entry = json!({
         "id": cam_id,
-        "name": defaults("name", json!(cam_label(cam_id))),
-        "url": defaults("url", json!("ws")),
-        "zone_sensitivity": defaults("zone_sensitivity", json!(0.6)),
-        "transport": defaults("transport", json!("tcp")),
-        "decode_fps": defaults("decode_fps", json!(15.0)),
-        "enabled": defaults("enabled", json!(true)),
+        "name": payload.get("name").cloned().unwrap_or_else(|| base["name"].clone()),
+        "url": payload.get("url").cloned().unwrap_or_else(|| base["url"].clone()),
+        "zone_sensitivity": payload.get("zone_sensitivity").cloned().unwrap_or_else(|| base["zone_sensitivity"].clone()),
+        "transport": payload.get("transport").cloned().unwrap_or_else(|| base["transport"].clone()),
+        "decode_fps": payload.get("decode_fps").cloned().unwrap_or_else(|| base["decode_fps"].clone()),
+        "enabled": payload.get("enabled").cloned().unwrap_or_else(|| base["enabled"].clone()),
     });
     // Merge so unknown keys the client sent survive in streams.json.
     let mut merged = entry;
@@ -948,19 +1228,59 @@ pub async fn streams_probe(
     if u.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "URL is required"})));
     }
-    if is_ws(u) || u.eq_ignore_ascii_case("screen") || u.to_ascii_lowercase().starts_with("monitor:") {
+    let lower = u.to_ascii_lowercase();
+    if is_ws(u)
+        || lower == "screen"
+        || lower.starts_with("monitor:")
+        || lower.starts_with("screen:")
+        || lower.starts_with("region:")
+    {
         return (
             StatusCode::OK,
-            Json(json!({"ok": true, "note": "Phone / screen slots aren't network streams — nothing to probe. Save the camera and it will appear once connected."})),
+            Json(json!({
+                "ok": true, "codec": "", "width": 0, "height": 0, "fps": 0.0, "latency_ms": 0.0,
+                "error": "",
+                "note": "Phone / screen slots aren't network streams — nothing to probe. Save the camera and it will appear once connected."
+            })),
         );
     }
-    if u.to_ascii_lowercase().starts_with("rtsp://") || u.to_ascii_lowercase().starts_with("rtsps://") {
+    if lower.starts_with("rtsp://") || lower.starts_with("rtsps://") {
         let res = ibvap_capture::discover::probe_rtsp_url(u, 4000).await;
-        return (StatusCode::OK, serde_json::to_value(res).unwrap_or_else(|_| json!({"ok": false})).into());
+        return (StatusCode::OK, serde_json::to_value(res).unwrap_or_else(|_| {
+            json!({"ok": false, "codec": "", "width": 0, "height": 0, "fps": 0.0, "latency_ms": 0.0, "error": "probe serialization failed"})
+        }).into());
+    }
+    let is_file = std::path::Path::new(u).is_file();
+    if is_file {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        if let Ok((iw, ih)) = image::image_dimensions(u) {
+            w = iw;
+            h = ih;
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true, "codec": "file", "width": w, "height": h, "fps": 0.0, "latency_ms": 0.0,
+                "error": "", "note": "local file checked"
+            })),
+        );
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true, "codec": "http", "width": 0, "height": 0, "fps": 0.0, "latency_ms": 0.0,
+                "error": "", "note": "URL accepted; stream metadata is resolved when the worker starts"
+            })),
+        );
     }
     (
         StatusCode::OK,
-        Json(json!({"ok": std::path::Path::new(u).is_file() || u.starts_with("http"), "note": "local/http source checked"})),
+        Json(json!({
+            "ok": false, "codec": "", "width": 0, "height": 0, "fps": 0.0, "latency_ms": 0.0,
+            "error": format!("unsupported or missing source: {u}")
+        })),
     )
 }
 
@@ -973,7 +1293,7 @@ pub async fn streams_discover(State(_s): State<AppState>) -> Json<Value> {
 
 pub async fn mobile_info(State(s): State<AppState>) -> Json<Value> {
     let g = s.inner.lock().unwrap();
-    let lan_ip = g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1");
+    let lan_ip = crate::runtime::effective_lan_ip(&g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1"));
     let http_port = g.http_port;
     let slots: Vec<Value> = g
         .streams
@@ -1029,8 +1349,11 @@ pub async fn layout(
 
 pub async fn shutdown(State(s): State<AppState>) -> (StatusCode, Json<Value>) {
     s.inner.lock().unwrap().shutdown = true;
-    tokio::spawn(async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    let runtime = s.runtime.clone();
+    tokio::spawn(async move {
+        tokio::task::spawn_blocking(move || runtime.shutdown())
+            .await
+            .ok();
         std::process::exit(0);
     });
     (StatusCode::OK, Json(json!({"status": "shutting_down"})))
@@ -1231,11 +1554,68 @@ pub async fn learn_calibration(
     if !errs.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"errors": errs})));
     }
-    // No calibration engine is running in ibvap-rs yet; accept + label.
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({"queued": action, "note": "no calibration engine is running in ibvap-rs"})),
-    )
+    let cam_id = b.get("cam_id").and_then(|v| v.as_i64());
+    let person_delta = b.get("person_delta").and_then(|v| v.as_f64());
+    let vehicle_delta = b.get("vehicle_delta").and_then(|v| v.as_f64());
+    drop(g);
+    match s.runtime.calibrate(action, cam_id, person_delta, vehicle_delta) {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"queued": action, "cam_id": cam_id, "applied": true})),
+        ),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": e})),
+        ),
+    }
+}
+
+fn retrain_script_path(g: &Inner, mode: &str) -> PathBuf {
+    let configured_path = g.cfg_str(&["learning", "retrain_script"], "training/retrain.py");
+    let train_dir = g.cfg_str(&["learning", "training_dir"], "training");
+    let special = match mode {
+        "anpr" => Some("train_anpr.py"),
+        "thermal" => Some("train_thermal.py"),
+        "weapon" => Some("train_weapon.py"),
+        _ => None,
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(file) = special {
+        candidates.push(PathBuf::from(&train_dir).join(file));
+        candidates.push(PathBuf::from("training").join(file));
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("training").join(file));
+        }
+    } else {
+        let cfg_p = PathBuf::from(&configured_path);
+        candidates.push(cfg_p.clone());
+        if let Some(name) = cfg_p.file_name() {
+            candidates.push(PathBuf::from(&train_dir).join(name));
+            candidates.push(PathBuf::from("training").join(name));
+        }
+    }
+    // Project root from the compile-time workspace layout (source tree or
+    // `cargo run`): lets a dev build find `training/*.py` beside Cargo.toml.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(root) = manifest_dir.ancestors().nth(2) {
+        let file = match mode {
+            "anpr" => "train_anpr.py",
+            "thermal" => "train_thermal.py",
+            "weapon" => "train_weapon.py",
+            _ => "retrain.py",
+        };
+        candidates.push(root.join("training").join(file));
+        candidates.push(root.join(&configured_path));
+    }
+    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+        return found.clone();
+    }
+    // Return the configured path so the error names what was expected.
+    if special.is_some() {
+        PathBuf::from(&train_dir).join(special.unwrap_or("train.py"))
+    } else {
+        PathBuf::from(configured_path)
+    }
 }
 
 pub async fn learn_retrain(
@@ -1246,6 +1626,34 @@ pub async fn learn_retrain(
     if !matches!(mode, "detector" | "posture" | "anpr" | "thermal" | "weapon") {
         return bad("mode: detector|posture|anpr|thermal|weapon");
     }
+    let mut errs: Vec<String> = Vec::new();
+    if let Some(v) = b.get("dry_run") {
+        if !v.is_boolean() {
+            errs.push("dry_run must be a boolean".into());
+        }
+    }
+    if let Some(v) = b.get("ocr") {
+        if !v.is_boolean() {
+            errs.push("ocr must be a boolean".into());
+        }
+    }
+    let mut epochs: Option<u64> = None;
+    if let Some(v) = b.get("epochs") {
+        match v.as_u64() {
+            Some(n) if n > 0 => epochs = Some(n),
+            _ => errs.push("epochs must be a positive integer".into()),
+        }
+    }
+    let mut batch: Option<u64> = None;
+    if let Some(v) = b.get("batch") {
+        match v.as_u64() {
+            Some(n) if n > 0 => batch = Some(n),
+            _ => errs.push("batch must be a positive integer".into()),
+        }
+    }
+    if !errs.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"errors": errs})));
+    }
     let mut g = s.inner.lock().unwrap();
     if g.last_train.get("state").and_then(|v| v.as_str()) == Some("running") {
         return (
@@ -1253,23 +1661,121 @@ pub async fn learn_retrain(
             Json(json!({"error": "a training run is already in progress"})),
         );
     }
-    let script_path = g.cfg_str(&["learning", "retrain_script"], "training/retrain.py");
-    let script = PathBuf::from(&script_path);
-    if !script.exists() {
+    let script = retrain_script_path(&g, mode);
+    let script_path = script.display().to_string();
+    if !script.is_file() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": format!("training script not found: {script_path}")})),
         );
     }
-    let flags = vec!["--mode".to_string(), mode.to_string()];
+    let mut flags: Vec<String> = Vec::new();
+    if matches!(mode, "detector" | "posture") {
+        flags.push("--mode".into());
+        flags.push(mode.to_string());
+    }
+    if b.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) {
+        flags.push("--dry-run".into());
+    }
+    if let Some(n) = epochs {
+        flags.push("--epochs".into());
+        flags.push(n.to_string());
+    }
+    if let Some(n) = batch {
+        flags.push("--batch".into());
+        flags.push(n.to_string());
+    }
+    if mode == "anpr" && b.get("ocr").and_then(|v| v.as_bool()).unwrap_or(false) {
+        flags.push("--ocr".into());
+    }
     let python = std::env::var("IBVAP_PYTHON").unwrap_or_else(|_| "python".to_string());
-    match std::process::Command::new(&python).arg(&script).args(&flags).spawn() {
+    let spawned = std::process::Command::new(&python)
+        .arg(&script)
+        .args(&flags)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    match spawned {
         Ok(mut child) => {
+            use std::io::{BufRead, BufReader};
             let started = now_s();
-            g.last_train = json!({"state": "running", "mode": mode, "started_at": started});
-            std::thread::spawn(move || {
-                let _ = child.wait();
+            g.last_train = json!({
+                "state": "running",
+                "mode": mode,
+                "started_at": started,
+                "script": script_path.clone(),
+                "flags": flags.clone(),
+                "log_tail": [],
+                "result": Value::Null
             });
+            drop(g);
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+            let tx_out = line_tx.clone();
+            std::thread::spawn(move || {
+                if let Some(out) = stdout {
+                    for line in BufReader::new(out).lines().map_while(Result::ok) {
+                        let _ = tx_out.send(line);
+                    }
+                }
+            });
+            let tx_err = line_tx.clone();
+            std::thread::spawn(move || {
+                if let Some(err) = stderr {
+                    for line in BufReader::new(err).lines().map_while(Result::ok) {
+                        let _ = tx_err.send(line);
+                    }
+                }
+            });
+            drop(line_tx);
+            let state = s.clone();
+            let mode_owned = mode.to_string();
+            std::thread::Builder::new()
+                .name(format!("ibvap-train-{mode_owned}"))
+                .spawn(move || {
+                    let mut tail: Vec<String> = Vec::new();
+                    let mut parsed: Value = Value::Null;
+                    let prefixes = [
+                        "RETRAIN_RESULT ",
+                        "THERMAL_RESULT ",
+                        "WEAPON_RESULT ",
+                        "ANPR_RESULT ",
+                    ];
+                    while let Ok(line) = line_rx.recv() {
+                        if let Some(rest) = prefixes.iter().find_map(|p| line.strip_prefix(p)) {
+                            if let Ok(v) = serde_json::from_str::<Value>(rest.trim()) {
+                                parsed = v;
+                            }
+                        }
+                        tail.push(line);
+                        if tail.len() > 40 {
+                            let drop_n = tail.len() - 40;
+                            tail.drain(0..drop_n);
+                        }
+                        let mut g = state.inner.lock().unwrap();
+                        if let Some(obj) = g.last_train.as_object_mut() {
+                            obj.insert("log_tail".into(), json!(tail));
+                        }
+                    }
+                    let exit = child.wait();
+                    let mut g = state.inner.lock().unwrap();
+                    let (code, ok) = match exit {
+                        Ok(st) => (st.code(), st.success()),
+                        Err(_) => (None, false),
+                    };
+                    g.last_train = json!({
+                        "state": if ok { "done" } else { "failed" },
+                        "mode": mode_owned,
+                        "started_at": started,
+                        "finished_at": now_s(),
+                        "exit_code": code,
+                        "log_tail": tail,
+                        "result": parsed
+                    });
+                })
+                .ok();
             (
                 StatusCode::ACCEPTED,
                 Json(json!({"started": true, "script": script_path, "flags": flags})),
@@ -1279,5 +1785,25 @@ pub async fn learn_retrain(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": format!("could not start training: {e}")})),
         ),
+    }
+}
+
+#[cfg(test)]
+mod retrain_tests {
+    #[test]
+    fn result_prefix_parsing_accepts_all_modes() {
+        let prefixes = [
+            "RETRAIN_RESULT ",
+            "THERMAL_RESULT ",
+            "WEAPON_RESULT ",
+            "ANPR_RESULT ",
+        ];
+        let line = "RETRAIN_RESULT {\"mAP\": 0.71}";
+        let rest = prefixes
+            .iter()
+            .find_map(|p| line.strip_prefix(p))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(rest.trim()).unwrap();
+        assert_eq!(v["mAP"], 0.71);
     }
 }
