@@ -160,15 +160,20 @@ pub async fn probe_rtsp_url(url: &str, timeout_ms: u64) -> RtspProbeResult {
                 .unwrap_or_default();
             let fps = video.and_then(|s| s.framerate()).unwrap_or(0.0) as f64;
             let (width, height) = parse_sdp_dimensions(session.sdp());
+            let ok = !codec.is_empty();
             RtspProbeResult {
-                ok: !codec.is_empty(),
+                ok,
                 url_redacted: redacted,
+                error: if ok {
+                    String::new()
+                } else {
+                    "RTSP DESCRIBE returned no video stream".into()
+                },
                 codec,
                 width,
                 height,
                 fps,
                 latency_ms,
-                error: String::new(),
             }
         }
         Ok(Err(e)) => RtspProbeResult {
