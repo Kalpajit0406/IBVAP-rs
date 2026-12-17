@@ -12,7 +12,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn now_epoch_s() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
 
 #[derive(Debug)]
 pub enum PipelineCmd {
@@ -38,8 +45,26 @@ pub enum PipelineCmd {
         weights: PathBuf,
         max_batch: usize,
         provider: Provider,
+        done: Option<mpsc::SyncSender<Result<String, String>>>,
+    },
+    Calibrate {
+        action: String,
+        cam_id: Option<i64>,
+        person_delta: Option<f64>,
+        vehicle_delta: Option<f64>,
     },
     Stop,
+}
+
+/// Per-camera counters derived from the muxer on each tick.
+#[derive(Debug, Clone, Default)]
+pub struct CameraMetric {
+    pub fps: f64,
+    pub frames_in: u64,
+    pub frames_inferred: u64,
+    pub frames_gated: u64,
+    pub frames_rate_skipped: u64,
+    pub last_frame_ts: f64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -50,6 +75,31 @@ pub struct PipelineMetrics {
     pub total_events: u64,
     pub active_provider: String,
     pub camera_health: HashMap<i64, CameraHealth>,
+    pub camera_metrics: HashMap<i64, CameraMetric>,
+    pub frames_inferred: u64,
+    pub frames_gated: u64,
+    pub frames_rate_skipped: u64,
+    pub detector_passes: u64,
+    pub last_batch: usize,
+    pub last_infer_ms: f64,
+    pub mean_batch: f64,
+    pub gpu_saving_pct: f64,
+    pub geofence_crossings: u64,
+    pub geofence_dwelling: usize,
+    pub anpr_active: Vec<serde_json::Value>,
+    pub anpr_confirmed: u64,
+    pub anpr_enabled: bool,
+    pub anpr_loaded: bool,
+    pub vehicle_type_enabled: bool,
+    pub vehicle_type_loaded: bool,
+    pub weapon_enabled: bool,
+    pub weapon_loaded: bool,
+    pub face_enabled: bool,
+    pub face_loaded: bool,
+    pub harvester_harvested: u64,
+    pub harvester_pending: u64,
+    pub harvester_kept: u64,
+    pub calibrator: serde_json::Value,
 }
 
 pub struct AsyncPipelineHandle {
@@ -122,7 +172,6 @@ impl AsyncPipelineHandle {
                         {
                             let mut m = metrics_w.lock().unwrap();
                             m.total_ticks += 1;
-                            m.total_frames_in = pipeline.mux.stats.frames_in;
                             m.tick_ms_ema = if m.tick_ms_ema == 0.0 {
                                 elapsed_ms
                             } else {
@@ -144,6 +193,65 @@ impl AsyncPipelineHandle {
                         if let Some(otx) = out_w.lock().unwrap().as_ref() {
                             let _ = otx.try_send(batch);
                         }
+                    }
+                    // Publish telemetry every pass (even gated-only passes update counters).
+                    {
+                        let stats = &pipeline.mux.stats;
+                        let cam_stats = pipeline.mux.camera_stats();
+                        let sub = pipeline.subsystem_state();
+                        let (kept, pending) = pipeline.harvester.pool_counts();
+                        let calib = pipeline.calibrator.snapshot(now_epoch_s());
+                        let anpr_recent = pipeline.recent_anpr();
+                        let anpr_total = pipeline.anpr_confirmed_total;
+                        let crossings = pipeline.geofence.total_crossings;
+                        let dwelling = pipeline.geofence.active_dwelling;
+                        let harvested = pipeline.harvester.harvested_total;
+                        let mut m = metrics_w.lock().unwrap();
+                        m.total_frames_in = stats.frames_in;
+                        m.frames_inferred = stats.frames_inferred;
+                        m.frames_gated = stats.frames_gated;
+                        m.frames_rate_skipped = stats.frames_rate_skipped;
+                        m.detector_passes = stats.detector_passes;
+                        m.last_batch = stats.last_batch;
+                        m.last_infer_ms = stats.last_infer_ms;
+                        m.mean_batch = if stats.detector_passes > 0 {
+                            stats.frames_inferred as f64 / stats.detector_passes as f64
+                        } else {
+                            0.0
+                        };
+                        m.gpu_saving_pct = stats.skip_pct();
+                        m.camera_metrics = cam_stats
+                            .into_iter()
+                            .map(|(id, c)| {
+                                (
+                                    id,
+                                    CameraMetric {
+                                        fps: c.fps,
+                                        frames_in: c.frames_in,
+                                        frames_inferred: c.frames_inferred,
+                                        frames_gated: c.frames_gated,
+                                        frames_rate_skipped: c.frames_rate_skipped,
+                                        last_frame_ts: c.last_frame_ts,
+                                    },
+                                )
+                            })
+                            .collect();
+                        m.geofence_crossings = crossings;
+                        m.geofence_dwelling = dwelling;
+                        m.anpr_active = anpr_recent;
+                        m.anpr_confirmed = anpr_total;
+                        m.anpr_enabled = sub.anpr_enabled;
+                        m.anpr_loaded = sub.anpr_loaded;
+                        m.vehicle_type_enabled = sub.vehicle_type_enabled;
+                        m.vehicle_type_loaded = sub.vehicle_type_loaded;
+                        m.weapon_enabled = sub.weapon_enabled;
+                        m.weapon_loaded = sub.weapon_loaded;
+                        m.face_enabled = sub.face_enabled;
+                        m.face_loaded = sub.face_loaded;
+                        m.harvester_harvested = harvested;
+                        m.harvester_kept = kept;
+                        m.harvester_pending = pending;
+                        m.calibrator = calib;
                     }
                 }
             })
@@ -219,15 +327,139 @@ fn apply_cmd(pipeline: &mut FullPipeline, cmd: PipelineCmd) -> bool {
             weights,
             max_batch,
             provider,
+            done,
         } => {
-            if let Ok(det) = Detector::load_batch_with_fallback(&weights, max_batch, provider) {
-                pipeline.mux.swap_detector(det);
-                if let Some(stem) = weights.file_stem().and_then(|s| s.to_str()) {
-                    pipeline.set_model_name(stem);
+            let result = match Detector::load_batch_with_fallback(&weights, max_batch, provider) {
+                Ok(det) => {
+                    let name = weights
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("detector")
+                        .to_string();
+                    pipeline.mux.swap_detector(det);
+                    pipeline.set_model_name(name.clone());
+                    Ok(name)
                 }
+                Err(e) => Err(format!(
+                    "could not load detector {}: {e}",
+                    weights.display()
+                )),
+            };
+            if let Some(tx) = done {
+                let _ = tx.send(result);
             }
+        }
+        PipelineCmd::Calibrate {
+            action,
+            cam_id,
+            person_delta,
+            vehicle_delta,
+        } => {
+            pipeline
+                .calibrator
+                .apply_action(&action, cam_id, person_delta, vehicle_delta);
         }
         PipelineCmd::Stop => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::SecondaryModels;
+    use ibvap_logic::event_store::EventStore;
+    use ibvap_logic::watchlist::WatchlistStore;
+    use ibvap_logic::EvidenceChain;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    fn test_pipeline(tag: &str) -> Option<(FullPipeline, PathBuf)> {
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("models")
+            .join("yolo26n.onnx");
+        if !model_path.is_file() {
+            return None;
+        }
+        let tmp = std::env::temp_dir().join(format!("ibvap_runner_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let det = Detector::load_batch_with_fallback(&model_path, 1, Provider::Cpu).ok()?;
+        let store = Arc::new(
+            EventStore::open(&tmp.join("events.db").to_string_lossy(), None).unwrap(),
+        );
+        let ev = Arc::new(Mutex::new(EvidenceChain::new(tmp.join("evidence.jsonl"))));
+        let wl = WatchlistStore::open(tmp.join("watchlists.json"));
+        let pipe = FullPipeline::new(
+            det,
+            SecondaryModels::default(),
+            None,
+            &tmp,
+            store,
+            ev,
+            wl,
+            Vec::new(),
+        );
+        Some((pipe, tmp))
+    }
+
+    #[test]
+    fn calibrate_command_changes_state_without_restart() {
+        let Some((mut pipe, tmp)) = test_pipeline("calib") else {
+            return;
+        };
+        apply_cmd(
+            &mut pipe,
+            PipelineCmd::Calibrate {
+                action: "set".into(),
+                cam_id: Some(0),
+                person_delta: Some(0.12),
+                vehicle_delta: Some(0.04),
+            },
+        );
+        let snap = pipe.calibrator.snapshot(0.0);
+        let cam = &snap["cams"]["0"];
+        assert!((cam["person_delta"].as_f64().unwrap() - 0.12).abs() < 1e-6);
+        assert!(cam["manual"].as_bool().unwrap());
+        apply_cmd(
+            &mut pipe,
+            PipelineCmd::Calibrate {
+                action: "freeze".into(),
+                cam_id: Some(0),
+                person_delta: None,
+                vehicle_delta: None,
+            },
+        );
+        assert!(pipe.calibrator.snapshot(0.0)["cams"]["0"]["frozen"]
+            .as_bool()
+            .unwrap());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn metrics_update_after_frames() {
+        let Some((pipe, tmp)) = test_pipeline("metrics") else {
+            return;
+        };
+        let (handle, _rx) = AsyncPipelineHandle::spawn(pipe);
+        let img = image::RgbImage::from_pixel(320, 240, image::Rgb([40, 40, 40]));
+        handle.push_frame(0, 1, img);
+        let mut seen = false;
+        for _ in 0..100 {
+            let m = handle.metrics();
+            if m.total_frames_in >= 1 && m.camera_metrics.contains_key(&0) {
+                assert!(m.calibrator.is_object() || m.calibrator.is_null());
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        handle.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(seen, "pipeline metrics did not update after a frame");
+    }
 }
