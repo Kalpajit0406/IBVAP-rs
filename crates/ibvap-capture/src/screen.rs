@@ -139,8 +139,8 @@ pub fn capture_region_rgb(left: i32, top: i32, width: i32, height: i32) -> Resul
 }
 
 #[cfg(not(windows))]
-pub fn capture_region_rgb(_left: i32, _top: i32, width: i32, height: i32) -> Result<RgbImage, String> {
-    Ok(RgbImage::new(width.max(1) as u32, height.max(1) as u32))
+pub fn capture_region_rgb(_left: i32, _top: i32, _width: i32, _height: i32) -> Result<RgbImage, String> {
+    Err("screen capture requires Windows GDI on this platform".into())
 }
 
 /// Parsed screen source specification: `monitor:N` (or bare N) selects a whole
