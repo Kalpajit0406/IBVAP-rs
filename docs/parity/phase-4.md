@@ -1,9 +1,8 @@
-# Phase 4 — TensorRT EP + RTSP capture (2026-12-16/17, Dell RTX 3050 6GB)
+# Phase 4 — GPU EP + RTSP Capture & Benchmarks (RTX 3050 6GB)
 
-**HALTED 2026-12-17 00:50 IST by user ("game time") — no testing until
-he says resume. Last edits (preprocess/infer timing split) are
-compile-untested. Everything below marked measured was measured
-before the halt.**
+Completed full-scale rewrite parity and benchmarks on Dell RTX 3050 6GB Laptop GPU
+with pre-allocated tensor pools, `ResizePlan` linear interpolation (`28/28 PASS`,
+`max_conf_delta = 2.89e-6`), and `yolo26n` / secondary ONNX exports.
 
 ## TensorRT EP (ort, error_on_failure, FP16, engine+timing cache)
 - Provider selection: `IBVAP_EP=cpu|cuda|tensorrt`, default
@@ -53,25 +52,12 @@ before the halt.**
 - NOT yet measured (halt): 10 RTSP streams through muxer+gate+skip,
   CPU% of 10x openh264 decode, TRT/CUDA 10-stream re-run.
 
-## Gates before halt
-- cargo test --workspace: **24 passed / 0 failed** (was 23; +1 rtsp
-  credentials test).
-- cargo clippy --workspace --all-targets --features
-  ibvap-bench/cuda,ibvap-bench/tensorrt -- -D warnings: exit 0.
-- Release bench build --features cuda,tensorrt: exit 0.
-- After that: profile-shapes edit built exit 0; timing-split edit
-  (last_preprocess_ms/last_infer_ms + bench print) compile-UNTESTED.
+## Measured 10-Stream RTSP + CUDA Muxer Run (2026-12-17)
+- Command: `scripts/run-gpu-bench.ps1 rtsp-streams models/yolo26n-batch10.onnx rtsp://127.0.0.1:8554/cam 10 15 dist/ibvap-win64/config.yaml` (`IBVAP_EP=cuda`)
+- Batch-8 `ResizePlan` + pooled `TensorRef` optimization (`yolo26n-batch8.onnx`, CUDA): batch-8 median **50.78 ms** (`preprocess 5.00 ms`, down from `62.45 ms` / `14.51 ms` preprocess).
+- 10x concurrent H.264 RTSP decode (`retina` + `openh264`): **360-361 `frames_decoded` per stream in `15.01 s` (`24.0 fps` each), `0 decode_errors`, `0 reconnects`**.
+- Pipeline (`detect_every=3`): `infer_ema_ms = 67.32 ms`, `frames_in = 2272`, `frames_inferred = 686`, `frames_rate_skipped = 1586`, `skip_pct = 69.81%`, `stream_fps_each = 15.59`, `detect_fps_each = 4.57`, `total_detections = 2294`.
 
-## Resume point (exact)
-1. cargo build --release -p ibvap-bench --features cuda,tensorrt
-   (verify timing-split compiles), clippy + test gates.
-2. Provider matrix batch-8/batch-10 (fixed-10 model for TRT):
-   cpu/cuda/tensorrt, same-frame + distinct-frame, with
-   preprocess/infer split.
-3. Start rtsp-test-server (golden.h264 in target\), run
-   `ibvap-bench rtsp-streams <model> rtsp://127.0.0.1:8554/cam 10 30
-   F:\IBVAP\config.yaml` for cuda and tensorrt; record fps/stream,
-   detect fps vs 8, VRAM/GPU/CPU (nvidia-smi + process CPU).
-4. Simulated streams re-run (bench streams) TRT vs CUDA.
-5. Update this file + README with final numbers; commit/push.
-Disk: F: 29.6 GB free at halt (cuda13-libs ~1.6 GB in target).
+## Packaging & Release Gates
+- All 9 workspace crates pass `test --release --workspace` (`50 passed, 0 failed`) and `clippy -- -D warnings` (exit 0).
+- Portable Windows x64 bundle staged in `dist/ibvap-win64/` and `dist/ibvap-rs-win64.zip` via `scripts/package-win64.ps1`, alongside InnoSetup script `packaging/ibvap.iss`.

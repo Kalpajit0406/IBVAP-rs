@@ -1,5 +1,5 @@
 //! File, stream and HTML page routes (snapshots, results, gallery, MJPEG).
-use crate::{bad, AppState};
+use crate::AppState;
 use axum::{
     body::Body,
     extract::{Path, Query, State},
@@ -7,7 +7,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     Json,
 };
-use ibvap_capture::{encode_jpeg, mjpeg_chunk, FrameSource, SyntheticSource};
+use ibvap_capture::{mjpeg_chunk, FrameSource, SyntheticSource};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -209,16 +209,48 @@ pub async fn face_gallery(State(s): State<AppState>) -> Json<Value> {
 
 // ───────────────────────────── MJPEG ─────────────────────────────
 
-async fn mjpeg(cam: i64, quality: u8) -> Response {
+async fn mjpeg(state: AppState, cam: Option<i64>, quality: u8) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
     tokio::spawn(async move {
-        let mut src = SyntheticSource::new(cam);
-        while let Some(frame) = src.next_frame() {
-            let chunk = mjpeg_chunk(&encode_jpeg(&frame.image, quality));
+        let target_cam = cam.unwrap_or(0);
+        let mut src = SyntheticSource::new(target_cam);
+        let mut last_seq = 0u64;
+        loop {
+            let live_jpg = if let Some(c) = cam {
+                state.runtime.latest_for(c).and_then(|out| {
+                    if out.seq != last_seq && !out.jpeg.is_empty() {
+                        last_seq = out.seq;
+                        Some(out.jpeg)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                state.runtime.latest_for(0).and_then(|out| {
+                    if out.seq != last_seq && !out.jpeg.is_empty() {
+                        last_seq = out.seq;
+                        Some(out.jpeg)
+                    } else {
+                        None
+                    }
+                })
+            };
+            let chunk = if let Some(jpg) = live_jpg {
+                mjpeg_chunk(&jpg)
+            } else if !state.runtime.pipeline_active() {
+                if let Some(frame) = src.next_frame() {
+                    mjpeg_chunk(&ibvap_capture::fast_encode_jpeg(&frame.image, quality))
+                } else {
+                    break;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                continue;
+            };
             if tx.send(Ok(chunk)).await.is_err() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(45)).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
     });
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
@@ -232,67 +264,50 @@ async fn mjpeg(cam: i64, quality: u8) -> Response {
         .unwrap()
 }
 
-pub async fn stream_mjpeg_all() -> Response {
-    mjpeg(0, 80).await
+pub async fn stream_mjpeg_all(State(s): State<AppState>) -> Response {
+    mjpeg(s, None, 80).await
 }
 
-pub async fn stream_mjpeg_cam(Path(cam): Path<i64>) -> Response {
-    mjpeg(cam, 75).await
+pub async fn stream_mjpeg_cam(State(s): State<AppState>, Path(cam): Path<i64>) -> Response {
+    mjpeg(s, Some(cam), 75).await
 }
 
 // ───────────────────────────── pages ─────────────────────────────
+
+const EMBEDDED_MONITOR_HTML: &str = include_str!("../assets/monitor.html");
+const EMBEDDED_CAMERA_HTML: &str = include_str!("../assets/camera.html");
 
 pub async fn index() -> Redirect {
     Redirect::to("/monitor")
 }
 
-fn find_static(name: &str) -> Option<std::path::PathBuf> {
+fn find_static(override_dir: Option<&std::path::Path>, name: &str) -> Option<std::path::PathBuf> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(d) = override_dir {
+        candidates.push(d.join(name));
+    }
     if let Ok(d) = std::env::var("IBVAP_STATIC_DIR") {
         candidates.push(std::path::PathBuf::from(d).join(name));
     }
     candidates.push(std::path::PathBuf::from("static").join(name));
-    candidates.push(std::path::PathBuf::from(r"F:\IBVAP\static").join(name));
-    candidates.push(std::path::PathBuf::from(r"F:\IBVAP app\backend\app\static").join(name));
     candidates.into_iter().find(|p| p.is_file())
 }
 
-pub async fn monitor() -> Html<String> {
-    match find_static("monitor.html") {
-        Some(p) => match std::fs::read_to_string(&p) {
-            Ok(t) => Html(t),
-            Err(_) => Html(fallback_page("monitor.html exists but could not be read")),
-        },
-        None => Html(fallback_page("Python static/monitor.html was not found on this machine")),
-    }
-}
-
-fn fallback_page(why: &str) -> String {
-    format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>IBVAP-rs</title>\
-         <h1>IBVAP-rs server</h1>\
-         <p>Built-in fallback dashboard ({why}). The egui client and the Python \
-         static dashboard remain the full UIs.</p>\
-         <img src=\"/stream\" alt=\"synthetic camera stream\" style=\"max-width:960px;width:100%\">\
-         <p>API: <a href=\"/status\">/status</a> · <a href=\"/api/streams\">/api/streams</a> · \
-         <a href=\"/api/models\">/api/models</a></p>"
-    )
-}
-
-pub async fn cam_page(Path(cam): Path<i64>) -> Html<String> {
-    if let Some(p) = find_static("camera.html") {
+pub async fn monitor(State(s): State<AppState>) -> Html<String> {
+    if let Some(p) = find_static(s.static_dir.as_deref(), "monitor.html") {
         if let Ok(t) = std::fs::read_to_string(&p) {
-            let html = t
-                .replace("{{CAM_ID}}", &cam.to_string())
-                .replace("__CAM_ID__", &cam.to_string());
-            return Html(html);
+            return Html(t);
         }
     }
-    Html(format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>IBVAP camera {cam}</title>\
-         <h1>Camera slot {cam}</h1>\
-         <p>Fallback page — the Python camera.html was not found. A phone intake \
-         socket is not implemented in ibvap-rs; this shows the synthetic stream.</p>\
-         <img src=\"/stream/{cam}\" alt=\"camera {cam} stream\" style=\"max-width:960px;width:100%\">"
-    ))
+    Html(EMBEDDED_MONITOR_HTML.to_string())
+}
+
+pub async fn cam_page(State(s): State<AppState>, Path(cam): Path<i64>) -> Html<String> {
+    let raw = find_static(s.static_dir.as_deref(), "camera.html")
+        .and_then(|p| std::fs::read_to_string(&p).ok())
+        .unwrap_or_else(|| EMBEDDED_CAMERA_HTML.to_string());
+    let html = raw
+        .replace("{{CAM_ID}}", &cam.to_string())
+        .replace("__CAM_ID__", &cam.to_string());
+    Html(html)
 }

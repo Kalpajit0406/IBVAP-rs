@@ -295,6 +295,43 @@ impl EventStore {
         conn.execute("UPDATE events SET ack_hash=? WHERE event_id=?", params![ack_hash, event_id])?;
         Ok(())
     }
+
+    pub fn unsynced(&self, limit: i64) -> rusqlite::Result<Vec<Value>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = conn.prepare(
+            "SELECT * FROM events WHERE COALESCE(synced, 0) = 0 ORDER BY id ASC LIMIT ?",
+        )?;
+        let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+        let rows = st.query_map([limit.max(1)], |r| Ok(row_to_json(r, &cols)))?;
+        rows.collect()
+    }
+
+    pub fn mark_synced(&self, event_id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("UPDATE events SET synced=1 WHERE event_id=?", params![event_id])?;
+        Ok(())
+    }
+
+    pub fn unsynced_count(&self) -> rusqlite::Result<i64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row("SELECT COUNT(*) FROM events WHERE COALESCE(synced, 0) = 0", [], |r| r.get(0))
+    }
+
+    pub fn prune(&self, retention_days: f64, max_rows: i64) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut deleted = 0usize;
+        if retention_days > 0.0 {
+            let cutoff = now_s() - retention_days * 86_400.0;
+            deleted += conn.execute("DELETE FROM events WHERE ts < ?", params![cutoff])?;
+        }
+        if max_rows > 0 {
+            deleted += conn.execute(
+                "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
+                params![max_rows],
+            )?;
+        }
+        Ok(deleted)
+    }
 }
 
 /// Wire format for SSE / exports (`ibvap/sinks.py` `event_payload`).
@@ -408,6 +445,28 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["details"]["a"], 1);
         assert!(rows[0].get("severity").is_some());
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    #[test]
+    fn unsynced_mark_and_prune() {
+        let path = tmp_db("sync_prune");
+        let store = EventStore::open(&path, None).unwrap();
+        let e1 = store.log(0, "Medium", 35.0, 1, 0, &json!({}), None, "risk").unwrap();
+        let e2 = store.log(0, "High", 65.0, 2, 0, &json!({}), None, "risk").unwrap();
+        let e3 = store.log(1, "Critical", 92.0, 1, 1, &json!({}), None, "weapon").unwrap();
+        assert_eq!(store.unsynced_count().unwrap(), 3);
+        let pending = store.unsynced(10).unwrap();
+        assert_eq!(pending.len(), 3);
+        store.mark_synced(&e1).unwrap();
+        assert_eq!(store.unsynced_count().unwrap(), 2);
+        let pending2 = store.unsynced(10).unwrap();
+        assert_eq!(pending2[0]["event_id"], e2.as_str());
+        assert_eq!(pending2[1]["event_id"], e3.as_str());
+        let removed = store.prune(0.0, 2).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(store.query(&Query { limit: 10, ..Default::default() }).unwrap().len(), 2);
+        drop(store);
         let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
     }
 }

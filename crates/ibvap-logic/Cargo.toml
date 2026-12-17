@@ -8,6 +8,8 @@ ibvap-core = { path = "../ibvap-core" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+ureq = { version = "3", features = ["json"] }
 # SQLite event store (Python backend data/events.db parity). Bundled compiles
 # sqlite3.c with the MSVC toolchain via scripts/cargo-msvc.ps1.
 rusqlite = { version = "0.37", features = ["bundled"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_UI_WindowsAndMessaging"] }

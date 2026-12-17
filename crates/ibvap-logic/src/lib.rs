@@ -290,8 +290,30 @@ impl EvidenceChain {
 /// Hex SHA-256 of bytes (snapshot digests, etc.).
 pub fn sha256_hex(bytes: &[u8]) -> String { hex_encode(&Sha256::digest(bytes)) }
 
+pub mod behaviour;
+pub mod calibration;
+pub mod clips;
 pub mod event_store;
+pub mod geofence;
+pub mod learn;
+pub mod risk;
+pub mod sinks;
+pub mod snapshots;
+pub mod watchlist;
+
+pub use behaviour::{BehaviourEngine, BehaviourEvent};
+pub use calibration::Calibrator;
+pub use clips::{list_clips, mux_h264_mp4, ClipRecorder, H264Packet};
 pub use event_store::{event_payload, EventStore, Query as EventQuery};
+pub use geofence::{Breach, GeoFenceEngine};
+pub use learn::Harvester;
+pub use risk::{RiskAssessment, RiskEngine};
+pub use sinks::{build_sinks, drain_once, AlertSink, SinkRunnerState};
+pub use snapshots::{
+    AnprResultWriter, ArrivalPhase, FaceResultWriter, FaceVerdict, PersonArrivalTracker,
+    SnapshotWriter, VehicleArrivalTracker,
+};
+pub use watchlist::{normalize_plate, WatchlistMatch, WatchlistStore};
 
 #[cfg(test)]
 mod tests {

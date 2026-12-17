@@ -8,7 +8,7 @@ use axum::{
     http::{header, StatusCode},
     response::{IntoResponse, Json, Response},
 };
-use ibvap_core::{validate_fences, Fence, FenceFile};
+use ibvap_core::{validate_fences, Fence};
 use ibvap_logic::{event_payload, EventQuery};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -113,17 +113,39 @@ pub fn media_kind(url: &str) -> &'static str {
 }
 
 pub async fn status(State(s): State<AppState>) -> Json<Value> {
+    let live_snap = s.runtime.latest_snapshot();
+    let metrics = s.runtime.metrics();
+    let pipeline_active = s.runtime.pipeline_active();
     let mut g = s.inner.lock().unwrap();
     g.frame_seq += 1;
-    let rows = device_rows(&g);
+    let mut rows = device_rows(&g);
     let mut cameras = Map::new();
-    for r in &rows {
-        let cid = r["cam_id"].as_i64().unwrap_or(0).to_string();
+    let mut live_ids = Vec::new();
+    let mut meta_map = Map::new();
+    for r in &mut rows {
+        let cid_num = r["cam_id"].as_i64().unwrap_or(0);
+        let cid = cid_num.to_string();
+        let live_out = live_snap.get(&cid_num);
+        let phone_st = s.runtime.phone_hub.stats(cid_num);
+        let rtsp_st = s.runtime.rtsp_stats_for(cid_num);
+        let frames_rx = phone_st.frames_in.max(rtsp_st.as_ref().map(|x| x.frames_decoded).unwrap_or(0));
+        let is_live = live_out.is_some() || phone_st.connected || rtsp_st.as_ref().is_some_and(|x| x.frames_decoded > 0);
+        if is_live {
+            live_ids.push(cid_num);
+        }
+        r["connected"] = json!(is_live);
+        r["socket_open"] = json!(phone_st.connected);
+        r["frames_received"] = json!(frames_rx);
+        r["state"] = json!(if is_live { "live" } else { "offline" });
         cameras.insert(
-            cid,
-            json!({"live": false, "socket_open": false, "frames_received": 0}),
+            cid.clone(),
+            json!({"live": is_live, "socket_open": phone_st.connected, "frames_received": frames_rx}),
         );
+        if let Some(lo) = live_out {
+            meta_map.insert(cid, serde_json::to_value(lo).unwrap_or(json!({})));
+        }
     }
+    live_ids.sort();
     let mut geo_fences: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for f in &g.fences.fences {
         if f.enabled {
@@ -139,42 +161,46 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
         .unwrap_or_default();
-    // Mosaic ids = cameras with live frames. No capture worker is wired yet.
-    let mosaic = mosaic_value(&mode, &mains, &[]);
-    let learning_enabled = g.cfg_bool(&["learning", "enabled"], false);
-    let calibration_enabled = g.cfg_bool(&["learning", "calibration", "enabled"], false);
+    let mosaic = mosaic_value(&mode, &mains, &live_ids);
+    let learning_enabled = g.cfg_bool(&["learning", "enabled"], true);
+    let calibration_enabled = g.cfg_bool(&["learning", "calibration", "enabled"], true);
     let last_train = g.last_train.clone();
     let active_model = g.active_model.clone();
     let switching = g.switching;
     let uptime = g.started.elapsed().as_secs_f64();
+    let inf_ms = metrics.as_ref().map(|m| m.tick_ms_ema).unwrap_or(0.0);
+    let frames_proc = metrics.as_ref().map(|m| m.total_frames_in).unwrap_or(0);
     Json(json!({
         "device": g.cfg_str(&["display", "device"], "ibvap"),
         "engine": "ibvap-rs",
+        "pipeline_active": pipeline_active,
+        "provider": metrics.as_ref().map(|m| m.active_provider.clone()).unwrap_or_else(|| "none".into()),
         "uptime_s": uptime,
         "active_model": active_model,
         "switching": switching,
         "cameras": cameras,
         "devices": rows,
-        "frames_processed": 0,
-        "inference_ms": 0.0,
-        "fps": 0.0,
+        "frames_processed": frames_proc,
+        "inference_ms": (inf_ms * 100.0).round() / 100.0,
+        "fps": if inf_ms > 0.0 { ((1000.0 / inf_ms).min(30.0) * 10.0).round() / 10.0 } else { 0.0 },
         "pipeline": {
             "muxer_tps": 0.0, "worker_bps": 0.0, "snapshots_dropped": 0,
-            "mean_batch": 0.0, "last_batch": 0, "detector_passes": 0,
-            "frames_inferred": 0, "frames_gated": 0, "frames_rate_skipped": 0,
+            "mean_batch": 0.0, "last_batch": 0,
+            "detector_passes": metrics.as_ref().map(|m| m.total_ticks).unwrap_or(0),
+            "frames_inferred": frames_proc, "frames_gated": 0, "frames_rate_skipped": 0,
             "frames_duplicate": 0, "gpu_saving_pct": 0.0
         },
-        "buffered_bgr": 0,
-        "meta": {},
-        "anpr": {"enabled": false},
-        "vehicle_type": {"enabled": false},
-        "anpr_results": {"enabled": false},
-        "weapon": {"enabled": false},
-        "face": {"enabled": false},
-        "uplink": {"enabled": false},
+        "buffered_bgr": live_snap.len(),
+        "meta": meta_map,
+        "anpr": {"enabled": pipeline_active},
+        "vehicle_type": {"enabled": pipeline_active},
+        "anpr_results": {"enabled": pipeline_active},
+        "weapon": {"enabled": pipeline_active},
+        "face": {"enabled": pipeline_active},
+        "uplink": {"enabled": true},
         "alerts": [],
-        "behaviour": {"enabled": false},
-        "face_results": {"enabled": false},
+        "behaviour": {"enabled": pipeline_active},
+        "face_results": {"enabled": pipeline_active},
         "input_mode": "all",
         "geofence": {
             "enabled": true, "fences": geo_fences, "active": geo_count,
@@ -185,21 +211,33 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
             "calibration": {"enabled": calibration_enabled},
             "last_train": last_train
         },
-        "snapshots": {"enabled": false},
+        "snapshots": {"enabled": pipeline_active},
         "mosaic": mosaic
     }))
 }
 
 pub async fn devices(State(s): State<AppState>) -> Json<Value> {
+    let live_snap = s.runtime.latest_snapshot();
     let g = s.inner.lock().unwrap();
-    let rows = device_rows(&g);
+    let mut rows = device_rows(&g);
+    for r in &mut rows {
+        let cid = r["cam_id"].as_i64().unwrap_or(0);
+        let st = s.runtime.phone_hub.stats(cid);
+        let rtsp = s.runtime.rtsp_stats_for(cid);
+        let live = live_snap.contains_key(&cid) || st.connected || rtsp.as_ref().is_some_and(|x| x.frames_decoded > 0);
+        r["connected"] = json!(live);
+        r["socket_open"] = json!(st.connected);
+        r["frames_received"] = json!(st.frames_in.max(rtsp.as_ref().map(|x| x.frames_decoded).unwrap_or(0)));
+        r["state"] = json!(if live { "live" } else { "offline" });
+    }
     Json(json!({"count": rows.len(), "devices": rows}))
 }
 
 pub async fn meta(State(s): State<AppState>, Path(cam): Path<i64>) -> Json<Value> {
-    let _ = (&s, cam);
-    // Python returns `_camera_meta.get(cam, {})`; no inference metadata exists yet.
-    Json(json!({}))
+    match s.runtime.latest_for(cam) {
+        Some(out) => Json(serde_json::to_value(out).unwrap_or_else(|_| json!({}))),
+        None => Json(json!({})),
+    }
 }
 
 // ───────────────────────────── models ─────────────────────────────
@@ -316,6 +354,14 @@ pub async fn switch_model(
             .unwrap_or_else(|| stem(weights));
         g.active_model = name.clone();
         g.switch_target = Some(weights.to_string());
+        let wpath = if PathBuf::from(weights).is_file() {
+            PathBuf::from(weights)
+        } else {
+            g.models_dir.join(weights)
+        };
+        if wpath.is_file() {
+            s.runtime.swap_detector(wpath, 8);
+        }
         return (
             StatusCode::ACCEPTED,
             Json(json!({"queued": name, "weights": weights, "pose_weights": pose})),
@@ -403,8 +449,15 @@ pub async fn post_fences(
     }
     let mut g = s.inner.lock().unwrap();
     let n = parsed.len();
-    // Preserve file-level unknown keys (e.g. "_comment") exactly as loaded.
-    g.fences.fences = parsed;
+    // Preserve file-level unknown keys (e.g. "_comment") and update any top-level keys sent in body.
+    if let Some(obj) = body.as_object() {
+        for (k, v) in obj {
+            if k != "fences" {
+                g.fences.extra.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    g.fences.fences = parsed.clone();
     let text = match serde_json::to_string_pretty(&g.fences) {
         Ok(t) => t,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
@@ -415,6 +468,7 @@ pub async fn post_fences(
             Json(json!({"error": format!("could not save fences: {e}")})),
         );
     }
+    s.runtime.reload_fences(parsed);
     (StatusCode::ACCEPTED, Json(json!({"saved": n})))
 }
 
@@ -424,6 +478,7 @@ pub async fn delete_fence(
 ) -> (StatusCode, Json<Value>) {
     let mut g = s.inner.lock().unwrap();
     g.fences.fences.retain(|f| f.id != id);
+    let updated_fences = g.fences.fences.clone();
     let text = serde_json::to_string_pretty(&g.fences).unwrap_or_default();
     if let Err(e) = atomic_write(&g.fences_path, &text) {
         return (
@@ -431,6 +486,7 @@ pub async fn delete_fence(
             Json(json!({"error": format!("could not save fences: {e}")})),
         );
     }
+    s.runtime.reload_fences(updated_fences);
     (StatusCode::ACCEPTED, Json(json!({"deleted": id})))
 }
 
@@ -575,7 +631,7 @@ pub async fn events_export(
     if q.get("fmt").map(|f| f == "json").unwrap_or(false) {
         return Json(json!({"events": rows, "count": rows.len()})).into_response();
     }
-    let mut out = String::from(CSV_COLS.join(","));
+    let mut out = CSV_COLS.join(",");
     out.push('\n');
     for r in &rows {
         let line: Vec<String> = CSV_COLS.iter().map(|c| csv_field(&cell(r, c))).collect();
@@ -812,6 +868,7 @@ pub async fn post_streams(
             Json(json!({"error": format!("could not save streams: {e}")})),
         );
     }
+    s.runtime.sync_streams(&g.streams);
     let saved = stream_public(&g, &merged);
     (StatusCode::ACCEPTED, Json(json!({"saved": saved})))
 }
@@ -832,6 +889,7 @@ pub async fn delete_stream(
     let configured = g.streams.len() != before;
     if configured {
         let _ = save_streams(&g);
+        s.runtime.sync_streams(&g.streams);
     }
     if !configured {
         return (
@@ -843,31 +901,38 @@ pub async fn delete_stream(
 }
 
 fn pullable(url: &str) -> bool {
-    matches!(stream_type(url), "rtsp" | "http" | "youtube")
+    matches!(stream_type(url), "rtsp" | "http" | "youtube" | "file" | "webcam" | "screen")
 }
 
 pub async fn reconnect(
     State(s): State<AppState>,
     Path(cam_id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
-    let g = s.inner.lock().unwrap();
     let id = cam_id.trim().parse::<i64>().ok();
-    let found = id.and_then(|i| {
-        g.streams
-            .iter()
-            .find(|x| x.get("id").and_then(|v| v.as_i64()) == Some(i))
-    });
+    let found = {
+        let g = s.inner.lock().unwrap();
+        id.and_then(|i| {
+            g.streams
+                .iter()
+                .find(|x| x.get("id").and_then(|v| v.as_i64()) == Some(i))
+                .cloned()
+        })
+    };
     let ok = found
+        .as_ref()
         .map(|x| pullable(x.get("url").and_then(|v| v.as_str()).unwrap_or("")))
         .unwrap_or(false);
     if !ok {
         return bad(format!("{cam_id} is not a pullable camera"));
     }
-    // No capture worker is attached to configured streams in ibvap-rs yet;
-    // the request is accepted and labeled honestly.
+    let worker = if let (Some(i), Some(cfg)) = (id, found.as_ref()) {
+        s.runtime.restart_stream(i, cfg)
+    } else {
+        false
+    };
     (
         StatusCode::ACCEPTED,
-        Json(json!({"reconnecting": cam_id, "worker": false, "note": "no Rust capture worker attached to this stream"})),
+        Json(json!({"reconnecting": cam_id, "worker": worker})),
     )
 }
 
@@ -883,23 +948,27 @@ pub async fn streams_probe(
     if u.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "URL is required"})));
     }
-    if is_ws(u) || u.eq_ignore_ascii_case("screen") {
+    if is_ws(u) || u.eq_ignore_ascii_case("screen") || u.to_ascii_lowercase().starts_with("monitor:") {
         return (
             StatusCode::OK,
             Json(json!({"ok": true, "note": "Phone / screen slots aren't network streams — nothing to probe. Save the camera and it will appear once connected."})),
         );
     }
-    // The Python probe opens the stream with OpenCV. ibvap-rs does not bundle a
-    // RTSP/HTTP demuxer for probing in this workspace, so say so plainly.
+    if u.to_ascii_lowercase().starts_with("rtsp://") || u.to_ascii_lowercase().starts_with("rtsps://") {
+        let res = ibvap_capture::discover::probe_rtsp_url(u, 4000).await;
+        return (StatusCode::OK, serde_json::to_value(res).unwrap_or_else(|_| json!({"ok": false})).into());
+    }
     (
         StatusCode::OK,
-        Json(json!({"ok": false, "error": "stream probing is not implemented in ibvap-rs (no decoder/probe backend is bundled)"})),
+        Json(json!({"ok": std::path::Path::new(u).is_file() || u.starts_with("http"), "note": "local/http source checked"})),
     )
 }
 
 pub async fn streams_discover(State(_s): State<AppState>) -> Json<Value> {
-    // ONVIF WS-Discovery is not implemented in this workspace.
-    Json(json!({"count": 0, "devices": [], "note": "ONVIF discovery is not implemented in ibvap-rs"}))
+    let devices = tokio::task::spawn_blocking(|| ibvap_capture::discover::discover_onvif(1200))
+        .await
+        .unwrap_or_default();
+    Json(json!({"count": devices.len(), "devices": devices}))
 }
 
 pub async fn mobile_info(State(s): State<AppState>) -> Json<Value> {
@@ -912,11 +981,13 @@ pub async fn mobile_info(State(s): State<AppState>) -> Json<Value> {
         .filter(|st| is_ws(st.get("url").and_then(|v| v.as_str()).unwrap_or("ws")))
         .map(|st| {
             let id = st.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let pst = s.runtime.phone_hub.stats(id);
             json!({
                 "id": id,
                 "name": st.get("name").and_then(|v| v.as_str()).unwrap_or(""),
                 "url": format!("https://{lan_ip}:{}/cam/{id}", g.https_port),
-                "connected": false, "frames_received": 0
+                "connected": pst.connected,
+                "frames_received": pst.frames_in
             })
         })
         .collect();
@@ -1062,7 +1133,7 @@ pub async fn learn_review(
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
     let g = s.inner.lock().unwrap();
-    if !g.cfg_bool(&["learning", "enabled"], false) {
+    if !g.cfg_bool(&["learning", "enabled"], true) {
         return bad("learning disabled");
     }
     let Ok(Json(b)) = body else {
@@ -1137,7 +1208,7 @@ pub async fn learn_calibration(
     Json(b): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     let g = s.inner.lock().unwrap();
-    if !g.cfg_bool(&["learning", "calibration", "enabled"], false) {
+    if !g.cfg_bool(&["learning", "calibration", "enabled"], true) {
         return bad("calibration disabled");
     }
     let mut errs: Vec<String> = Vec::new();

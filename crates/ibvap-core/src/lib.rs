@@ -167,9 +167,7 @@ pub fn validate_fences(raw: &serde_json::Value) -> Vec<String> {
         let to = str_or_empty("armed_to");
         for (name, val) in [("armed_from", &frm), ("armed_to", &to)] {
             if let Some(v) = o.get(name) {
-                if !v.is_null() && !v.is_string() {
-                    errs.push(format!("{p}: {name} must be a 24-hour HH:MM time"));
-                } else if !val.is_empty() && !is_hhmm(val) {
+                if (!v.is_null() && !v.is_string()) || (!val.is_empty() && !is_hhmm(val)) {
                     errs.push(format!("{p}: {name} must be a 24-hour HH:MM time"));
                 }
             }
@@ -239,9 +237,180 @@ impl Config {
     pub fn f64_path(&self, path: &[&str], default: f64) -> f64 {
         self.get_path(path).and_then(|v| v.as_f64()).unwrap_or(default)
     }
+    pub fn i64_path(&self, path: &[&str], default: i64) -> i64 {
+        self.get_path(path).and_then(|v| v.as_i64()).unwrap_or(default)
+    }
+    pub fn usize_path(&self, path: &[&str], default: usize) -> usize {
+        self.get_path(path)
+            .and_then(|v| v.as_u64())
+            .map(|u| u as usize)
+            .unwrap_or(default)
+    }
+    pub fn bool_path(&self, path: &[&str], default: bool) -> bool {
+        self.get_path(path).and_then(|v| v.as_bool()).unwrap_or(default)
+    }
     pub fn str_path(&self, path: &[&str], default: &str) -> String {
         self.get_path(path).and_then(|v| v.as_str()).unwrap_or(default).to_string()
     }
+    pub fn i64_list_path(&self, path: &[&str]) -> Vec<i64> {
+        self.get_path(path)
+            .and_then(|v| v.as_sequence())
+            .map(|seq| seq.iter().filter_map(|x| x.as_i64()).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// 17-keypoint COCO skeleton + per-track anomaly flags (posture.py parity).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct PostureFlags {
+    pub track_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keypoints: Option<[[f32; 3]; 17]>,
+    #[serde(default)] pub lying: bool,
+    #[serde(default)] pub crouching: bool,
+    #[serde(default)] pub vigorous: bool,
+    #[serde(default)] pub arms_up: bool,
+    #[serde(default)] pub chest_aim: bool,
+}
+
+impl PostureFlags {
+    pub fn any_anomaly(&self) -> bool {
+        self.lying || self.crouching || self.vigorous || self.arms_up || self.chest_aim
+    }
+
+    pub fn label(&self) -> String {
+        let mut tags = Vec::new();
+        if self.lying { tags.push("LYING"); }
+        if self.crouching { tags.push("CROUCH"); }
+        if self.vigorous { tags.push("SCAN"); }
+        if self.arms_up { tags.push("ARMS-UP"); }
+        if self.chest_aim { tags.push("AIM"); }
+        tags.join(" ")
+    }
+
+    pub fn risk_weight(&self) -> f32 {
+        if self.lying { 1.0 }
+        else if self.chest_aim { 0.95 }
+        else if self.arms_up { 0.9 }
+        else if self.crouching { 0.7 }
+        else if self.vigorous { 0.5 }
+        else { 0.0 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WeaponHit {
+    pub bbox: [f32; 4],
+    pub conf: f32,
+    pub cls_name: String,
+    pub person_track: i64,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlateReading {
+    pub text: String,
+    pub conf: f32,
+    pub bbox: [f32; 4],
+    pub cam_id: i64,
+    pub track_id: i64,
+    pub ts: f64,
+    pub valid: bool,
+    pub reads: usize,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FaceHit {
+    pub person_track: i64,
+    pub bbox: [f32; 4],
+    pub det_score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_name: Option<String>,
+    pub similarity: f32,
+    pub on_watchlist: bool,
+    pub trusted: bool,
+    pub source: String,
+    pub quality: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VehicleTypeResult {
+    pub label: String,
+    pub conf: f32,
+    pub fallback: bool,
+    pub ts: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchlistKind {
+    PlateBolo,
+    PlateWhitelist,
+    FaceBolo,
+    FaceVip,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchlistEntry {
+    pub id: String,
+    pub kind: WatchlistKind,
+    /// Normalized plate text (upper-case alphanumeric) or face identity id/name.
+    pub value: String,
+    #[serde(default)] pub label: String,
+    #[serde(default = "default_severity")] pub severity: String,
+    #[serde(default = "default_true")] pub enabled: bool,
+    #[serde(default)] pub notes: String,
+    #[serde(default)] pub created_at: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WatchlistFile {
+    #[serde(default)] pub entries: Vec<WatchlistEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IncidentClip {
+    pub event_id: String,
+    pub cam_id: i64,
+    pub ts: f64,
+    pub reason: String,
+    pub severity: String,
+    /// Relative path under data/clips/, e.g. "0/20261217_203000_breach_01J.mp4"
+    pub file: String,
+    pub duration_s: f64,
+    pub pre_s: f64,
+    pub post_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ev_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TrackTrail {
+    pub track_id: i64,
+    /// Ground points in normalised 0..1 coordinates, oldest -> newest.
+    pub points: Vec<[f32; 2]>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CameraHealth {
+    pub cam_id: i64,
+    pub name: String,
+    pub kind: String,
+    pub live: bool,
+    pub fps: f64,
+    pub detect_fps: f64,
+    pub frames_in: u64,
+    pub frames_decoded: u64,
+    pub decode_errors: u64,
+    pub reconnects: u64,
+    pub dropped_frames: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// Per-class confidence floors from config model section (detector.py):

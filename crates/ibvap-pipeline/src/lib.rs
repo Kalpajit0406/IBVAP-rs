@@ -4,10 +4,13 @@
 //! skipping (detector.py rate limiter + load adaptation), one batched
 //! inference call per chunk, demux to per-stream tracked results with
 //! carry-forward extrapolation between detector passes.
-use ibvap_core::{Config, Detection};
+use ibvap_core::{Config, Detection, TrackTrail};
 use ibvap_inference::Detector;
 use ibvap_tracking::Tracker;
 use std::collections::HashMap;
+
+pub mod async_runner;
+pub mod engine;
 
 // ---------- Motion gate (motion_gate.py port) ----------
 #[derive(Debug, Default, Clone, serde::Serialize)]
@@ -210,6 +213,14 @@ impl StreamMuxer {
         self.cam(cam_id).slot = Some((seq, img));
     }
     pub fn provider_name(&self) -> &'static str { self.detector.provider.name() }
+    pub fn detector_mut(&mut self) -> &mut Detector { &mut self.detector }
+    pub fn swap_detector(&mut self, detector: Detector) { self.detector = detector; }
+    pub fn trails(&self, cam_id: i64, frame_w: f32, frame_h: f32) -> Vec<TrackTrail> {
+        self.cams
+            .get(&cam_id)
+            .map(|c| c.tracker.trails(frame_w, frame_h))
+            .unwrap_or_default()
+    }
     pub fn gate_stats(&self, cam_id: i64) -> Option<GateStats> {
         self.cams.get(&cam_id).map(|c| c.gate.stats.clone())
     }

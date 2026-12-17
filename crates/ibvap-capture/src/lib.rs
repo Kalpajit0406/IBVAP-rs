@@ -104,5 +104,12 @@ mod tests {
     }
 }
 
+pub mod discover;
+pub mod hwdec;
 pub mod rtsp;
+pub mod screen;
+pub mod webcam_file;
+pub mod ws_phone;
+
+pub use hwdec::{fast_decode_jpeg, fast_encode_jpeg, H264AnnexBEncoder, H264NalPacket};
 pub use rtsp::{spawn_rtsp_source, RtspHandle, RtspStats};
