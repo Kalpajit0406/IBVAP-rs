@@ -3,17 +3,34 @@ name = "ibvap-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+[features]
+cuda = ["ibvap-inference/cuda", "ibvap-pipeline/cuda"]
+tensorrt = ["ibvap-inference/tensorrt", "ibvap-pipeline/tensorrt"]
 [dependencies]
 ibvap-core = { path = "../ibvap-core" }
 ibvap-capture = { path = "../ibvap-capture" }
+ibvap-inference = { path = "../ibvap-inference" }
 ibvap-logic = { path = "../ibvap-logic" }
-axum = "0.8"
+ibvap-pipeline = { path = "../ibvap-pipeline" }
+ibvap-tracking = { path = "../ibvap-tracking" }
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+futures = "0.3.34"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["full"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 tokio-stream = "0.1"
+tokio-rustls = "0.26"
+rustls = "0.23"
+rustls-pki-types = "1"
+rcgen = "0.13"
 getrandom = "0.2"
 image.workspace = true
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Services"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
