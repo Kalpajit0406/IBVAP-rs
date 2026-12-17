@@ -8,6 +8,7 @@ use axum::{
     http::{header, StatusCode},
     response::{IntoResponse, Json, Response},
 };
+use ibvap_capture::FrameSource;
 use ibvap_core::{validate_fences, Fence};
 use ibvap_logic::{event_payload, EventQuery};
 use serde_json::{json, Map, Value};
@@ -58,8 +59,8 @@ fn device_rows(g: &Inner) -> Vec<Value> {
         let url = s.get("url").and_then(|v| v.as_str()).unwrap_or("ws");
         let transport = s.get("transport").and_then(|v| v.as_str()).unwrap_or("tcp");
         let decode_fps = s.get("decode_fps").and_then(|v| v.as_f64()).unwrap_or(15.0);
-        // No Rust capture worker is attached to configured streams yet, so
-        // every row honestly reports offline/not-connected.
+        // Defaults for a stream before live state is filled in by `/status`
+        // and `/devices` from the capture workers.
         rows.push(json!({
             "cam_id": cam_id,
             "label": s.get("name").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| format!("CAM-{:02}", cam_id + 1)),
@@ -125,9 +126,6 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
     let pipeline_active = s.runtime.pipeline_active();
     let mut g = s.inner.lock().unwrap();
     g.frame_seq += 1;
-    // Mirror switch state from the runtime worker into the cached status fields.
-    g.switching = s.runtime.switching();
-    g.switch_error = s.runtime.switch_error();
     let mut rows = device_rows(&g);
     let mut cameras = Map::new();
     let mut live_ids = Vec::new();
@@ -168,7 +166,7 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
             live_ids.push(cid_num);
         }
         r["connected"] = json!(is_live);
-        r["socket_open"] = json!(phone_st.connected);
+        r["socket_open"] = json!(phone_st.socket_open);
         r["frames_received"] = json!(frames_rx);
         if let Some(c) = cm {
             r["delivered_fps"] = json!(round_n(c.fps, 1));
@@ -189,13 +187,11 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
         r["state"] = json!(if is_live { "live" } else { "offline" });
         cameras.insert(
             cid.clone(),
-            json!({"live": is_live, "socket_open": phone_st.connected, "frames_received": frames_rx}),
+            json!({"live": is_live, "socket_open": phone_st.socket_open, "frames_received": frames_rx}),
         );
         if let Some(lo) = live_out {
-            buffered.insert(
-                cid.clone(),
-                json!({"seq": lo.seq, "jpeg_bytes": lo.jpeg.len()}),
-            );
+            // Python parity: `{cam_id: true}` for every camera with a raw frame.
+            buffered.insert(cid.clone(), json!(true));
             meta_map.insert(cid, serde_json::to_value(lo).unwrap_or(json!({})));
         }
     }
@@ -219,23 +215,13 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
     let learning_enabled = g.cfg_bool(&["learning", "enabled"], true);
     let calibration_enabled = g.cfg_bool(&["learning", "calibration", "enabled"], true);
     let last_train = g.last_train.clone();
-    let active_model = g.active_model.clone();
+    let runtime_active_model = s.runtime.active_model();
+    let active_model = runtime_active_model.unwrap_or_else(|| g.active_model.clone());
     let switching = s.runtime.switching();
     let switch_error = s.runtime.switch_error();
     let uptime = g.started.elapsed().as_secs_f64();
     let inf_ms = metrics.as_ref().map(|m| m.tick_ms_ema).unwrap_or(0.0);
     let frames_proc = metrics.as_ref().map(|m| m.total_frames_in).unwrap_or(0);
-    let tick_ms = metrics.as_ref().map(|m| m.tick_ms_ema).unwrap_or(0.0);
-    let frame_secs = metrics
-        .as_ref()
-        .and_then(|m| {
-            if m.active_provider.is_empty() {
-                None
-            } else {
-                Some(m.total_frames_in as f64 / 1000.0)
-            }
-        })
-        .filter(|v| *v > 0.0 && tick_ms > 0.0);
     let inferred = metrics.as_ref().map(|m| m.frames_inferred).unwrap_or(0);
     let gated = metrics.as_ref().map(|m| m.frames_gated).unwrap_or(0);
     let rate_skipped = metrics.as_ref().map(|m| m.frames_rate_skipped).unwrap_or(0);
@@ -264,10 +250,22 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
                 c.insert(k.clone(), v.clone());
             }
         };
+        let grid = calib_snapshot
+            .get("grid")
+            .filter(|v| v.is_array())
+            .cloned()
+            .or_else(|| cfg_get(&g, &["learning", "calibration", "grid"]).cloned())
+            .unwrap_or_else(|| json!([32, 18]));
+        c.insert("grid".into(), grid);
         c.insert("snapshot".into(), calib_snapshot);
         Value::Object(c)
     };
     let uplink_enabled = g.lan_phone_intake;
+    let geofence_enabled = g.cfg_bool(&["geofence", "enabled"], true);
+    let pipeline_fps = metrics.as_ref().map(|m| m.fps).unwrap_or(0.0);
+    let muxer_tps = metrics.as_ref().map(|m| m.muxer_tps).unwrap_or(0.0);
+    let worker_bps = metrics.as_ref().map(|m| m.worker_bps).unwrap_or(0.0);
+    let snapshots_dropped = metrics.as_ref().map(|m| m.snapshots_dropped).unwrap_or(0);
     Json(json!({
         "device": g.cfg_str(&["display", "device"], "ibvap"),
         "engine": "ibvap-rs",
@@ -281,10 +279,11 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
         "devices": rows,
         "frames_processed": frames_proc,
         "inference_ms": (inf_ms * 100.0).round() / 100.0,
-        "fps": if inf_ms > 0.0 { ((1000.0 / inf_ms).min(30.0) * 10.0).round() / 10.0 } else { 0.0 },
+        "fps": (pipeline_fps * 10.0).round() / 10.0,
         "pipeline": {
-            "muxer_tps": if frame_secs.is_some() { ((1000.0 / tick_ms.max(1.0)) * 10.0).round() / 10.0 } else { 0.0 },
-            "worker_bps": 0.0, "snapshots_dropped": 0,
+            "muxer_tps": (muxer_tps * 10.0).round() / 10.0,
+            "worker_bps": (worker_bps * 10.0).round() / 10.0,
+            "snapshots_dropped": snapshots_dropped,
             "mean_batch": round_n(mean_batch, 2), "last_batch": last_batch,
             "detector_passes": detected_passes,
             "frames_in": frames_proc,
@@ -320,14 +319,11 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
         },
         "uplink": {"enabled": uplink_enabled},
         "alerts": [],
-        "behaviour": {"enabled": pipeline_active},
-        "face_results": {
-            "enabled": sub["face"]["enabled"].as_bool().unwrap_or(false),
-            "loaded": sub["face"]["loaded"].as_bool().unwrap_or(false)
-        },
+        "behaviour": sub["behaviour"].clone(),
+        "face_results": sub["face_results"].clone(),
         "input_mode": "all",
         "geofence": {
-            "enabled": true, "fences": geo_fences, "active": geo_count,
+            "enabled": geofence_enabled, "fences": geo_fences, "active": geo_count,
             "crossings": geo_crossings, "dwelling": geo_dwelling
         },
         "learning": {
@@ -340,7 +336,7 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
             },
             "last_train": last_train
         },
-        "snapshots": {"enabled": pipeline_active},
+        "snapshots": sub["snapshots"].clone(),
         "mosaic": mosaic
     }))
 }
@@ -355,7 +351,7 @@ pub async fn devices(State(s): State<AppState>) -> Json<Value> {
         let rtsp = s.runtime.rtsp_stats_for(cid);
         let live = live_snap.contains_key(&cid) || st.connected || rtsp.as_ref().is_some_and(|x| x.frames_decoded > 0);
         r["connected"] = json!(live);
-        r["socket_open"] = json!(st.connected);
+        r["socket_open"] = json!(st.socket_open);
         r["frames_received"] = json!(st.frames_in.max(rtsp.as_ref().map(|x| x.frames_decoded).unwrap_or(0)));
         r["state"] = json!(if live { "live" } else { "offline" });
     }
@@ -370,6 +366,29 @@ pub async fn meta(State(s): State<AppState>, Path(cam): Path<i64>) -> Json<Value
 }
 
 // ───────────────────────────── models ─────────────────────────────
+
+/// Read `base_mAP` / `ft_mAP` from either the nested Python shape
+/// (`{"mAP50_95": 0.52}`) or a flat number/alias key. Missing values stay null
+/// instead of being reported as a fake zero score.
+fn registry_metric(e: &Value, key: &str, aliases: &[&str]) -> Value {
+    if let Some(v) = e.get(key) {
+        if v.is_object() {
+            if let Some(score) = v.get("mAP50_95").filter(|m| !m.is_null()) {
+                return score.clone();
+            }
+        } else if !v.is_null() {
+            return v.clone();
+        }
+    }
+    for alias in aliases {
+        if let Some(v) = e.get(*alias) {
+            if !v.is_null() {
+                return v.clone();
+            }
+        }
+    }
+    Value::Null
+}
 
 fn registry_entries(g: &Inner) -> Map<String, Value> {
     let mut out = Map::new();
@@ -390,9 +409,8 @@ fn registry_entries(g: &Inner) -> Map<String, Value> {
                 "label": e.get("label").and_then(|v| v.as_str()).unwrap_or(name),
                 "ref": true,
                 "delta": e.get("delta").cloned().unwrap_or(Value::Null),
-                "base_mAP": e.get("base_mAP50_95").cloned().unwrap_or(Value::Null),
-                "ft_mAP": e.get("ft_mAP50_95").and_then(|v| v.as_f64())
-                    .or_else(|| e.get("mAP50_95").and_then(|v| v.as_f64())).unwrap_or(0.0),
+                "base_mAP": registry_metric(&e, "base_mAP", &["base_mAP50_95"]),
+                "ft_mAP": registry_metric(&e, "ft_mAP", &["ft_mAP50_95", "mAP50_95"]),
                 "kind": e.get("kind").and_then(|v| v.as_str()).unwrap_or("fine-tuned"),
                 "dataset": e.get("dataset").and_then(|v| v.as_str()).unwrap_or(""),
                 "created": e.get("created").cloned().unwrap_or(Value::Null),
@@ -408,21 +426,28 @@ fn resolve_model_path(g: &Inner, raw: &str) -> PathBuf {
     if p.is_absolute() {
         return p;
     }
-    let under_models = g.models_dir.join(&p);
-    if under_models.is_file() {
-        return under_models;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // Registry entries store project-relative paths such as `models/yolo.onnx`.
+    if let Ok(rest) = p.strip_prefix("models") {
+        candidates.push(g.models_dir.join(rest));
     }
-    if p.is_file() {
-        return p;
+    candidates.push(g.models_dir.join(&p));
+    candidates.push(p.clone());
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(&p));
     }
-    under_models
+    if let Some(found) = candidates.iter().find(|c| c.is_file()) {
+        return found.clone();
+    }
+    candidates.into_iter().next().unwrap_or(p)
 }
 
 pub async fn models(State(s): State<AppState>) -> Json<Value> {
-    let mut g = s.inner.lock().unwrap();
-    g.switching = s.runtime.switching();
-    g.switch_error = s.runtime.switch_error();
+    let runtime_active = s.runtime.active_model();
     let sub = s.runtime.subsystems_status();
+    let switching = s.runtime.switching();
+    let switch_error = s.runtime.switch_error();
+    let g = s.inner.lock().unwrap();
     let reg_map = registry_entries(&g);
     let mut profiles = Map::new();
     let mut configured_lower: HashSet<String> = HashSet::new();
@@ -436,10 +461,15 @@ pub async fn models(State(s): State<AppState>) -> Json<Value> {
                 "label".into(),
                 json!(v.get("label").and_then(|x| x.as_str()).unwrap_or(name.as_str())),
             );
-            p.insert(
-                "weights".into(),
-                v.get("weights").cloned().unwrap_or(Value::Null),
-            );
+            // Config profiles in the Python app use `det_weights`; older
+            // fixtures use `weights`. Expose both as `weights` for activation.
+            let weights = v
+                .get("weights")
+                .filter(|w| !w.is_null())
+                .or_else(|| v.get("det_weights"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            p.insert("weights".into(), weights);
             p.insert("configured".into(), json!(true));
             p.insert("ref".into(), json!(entry.is_some()));
             p.insert(
@@ -461,6 +491,13 @@ pub async fn models(State(s): State<AppState>) -> Json<Value> {
                     .cloned()
                     .unwrap_or_else(|| json!("configured")),
             );
+            if let Some(e) = entry {
+                for k in ["dataset", "created"] {
+                    if let Some(val) = e.get(k) {
+                        p.insert(k.into(), val.clone());
+                    }
+                }
+            }
             profiles.insert(name.clone(), Value::Object(p));
         }
     }
@@ -502,8 +539,9 @@ pub async fn models(State(s): State<AppState>) -> Json<Value> {
         }
     }
     files.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let active = runtime_active.unwrap_or_else(|| g.active_model.clone());
     Json(json!({
-        "active": g.active_model, "switching": g.switching, "switch_error": g.switch_error,
+        "active": active, "switching": switching, "switch_error": switch_error,
         "switch_target": g.switch_target,
         "profiles": profiles, "registry": registry, "weapons": weapons,
         "weapon_active": sub["weapon"].clone(), "anpr_active": sub["anpr"].clone(),
@@ -530,16 +568,12 @@ pub async fn switch_model(
         let Some(raw) = entry.get("weights").and_then(|v| v.as_str()) else {
             return bad(format!("weights_ref '{wref}' has no weights path in registry.json"));
         };
-        let label = entry["label"].as_str().unwrap_or(wref).to_string();
         let wpath = resolve_model_path(&g, raw);
         if !wpath.is_file() {
             return bad(format!("weights file not found for weights_ref '{wref}': {}", wpath.display()));
         }
-        match s.runtime.swap_detector(wpath.clone(), max_batch) {
+        match s.runtime.swap_detector(wpath.clone(), max_batch, Some(wref.to_string())) {
             Ok(()) => {
-                g.active_model = label;
-                g.switching = true;
-                g.switch_error = None;
                 g.switch_target = Some(wref.to_string());
                 (
                     StatusCode::ACCEPTED,
@@ -562,16 +596,13 @@ pub async fn switch_model(
             .and_then(|v| v.as_str())
             .unwrap_or("yolo26n-pose.pt");
         let name = b
-            .get("label")
-            .or_else(|| b.get("name"))
+            .get("name")
+            .or_else(|| b.get("label"))
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| stem(weights));
-        match s.runtime.swap_detector(wpath, max_batch) {
+        match s.runtime.swap_detector(wpath, max_batch, Some(name.clone())) {
             Ok(()) => {
-                g.active_model = name.clone();
-                g.switching = true;
-                g.switch_error = None;
                 g.switch_target = Some(weights.to_string());
                 (
                     StatusCode::ACCEPTED,
@@ -588,11 +619,21 @@ pub async fn switch_model(
             .to_lowercase();
         let mut valid: Vec<String> = Vec::new();
         let mut matched_weight: Option<String> = None;
+        let mut matched_batch: Option<usize> = None;
         if let Some(Value::Object(m)) = cfg_get(&g, &["model_profiles"]) {
             for (k, v) in m {
                 valid.push(k.clone());
                 if k.to_lowercase() == profile {
-                    matched_weight = v.get("weights").and_then(|x| x.as_str()).map(str::to_string);
+                    matched_weight = v
+                        .get("weights")
+                        .filter(|x| x.is_string())
+                        .or_else(|| v.get("det_weights"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string);
+                    matched_batch = v
+                        .get("max_batch")
+                        .and_then(|x| x.as_u64())
+                        .map(|n| n.max(1) as usize);
                 }
             }
         }
@@ -609,11 +650,8 @@ pub async fn switch_model(
         if !wpath.is_file() {
             return bad(format!("weights file not found for profile '{profile}': {}", wpath.display()));
         }
-        match s.runtime.swap_detector(wpath, max_batch) {
+        match s.runtime.swap_detector(wpath, matched_batch.unwrap_or(max_batch), Some(profile.clone())) {
             Ok(()) => {
-                g.active_model = profile.clone();
-                g.switching = true;
-                g.switch_error = None;
                 g.switch_target = Some(profile.clone());
                 (
                     StatusCode::ACCEPTED,
@@ -1148,7 +1186,12 @@ fn upsert_stream(
             Json(json!({"error": format!("could not save streams: {e}")})),
         );
     }
-    s.runtime.sync_streams(&g.streams);
+    let updated = existing.is_some();
+    if updated && merged["enabled"].as_bool().unwrap_or(true) {
+        s.runtime.restart_stream(cam_id, &merged);
+    } else {
+        s.runtime.sync_streams(&g.streams);
+    }
     let saved = stream_public(&g, &merged);
     (StatusCode::ACCEPTED, Json(json!({"saved": saved})))
 }
@@ -1216,8 +1259,40 @@ pub async fn reconnect(
     )
 }
 
+/// Decode the first frame of a file or HTTP stream with Media Foundation to
+/// measure real dimensions. Runs on a blocking worker thread.
+async fn probe_media_frames(url: String) -> Result<(u32, u32), String> {
+    #[cfg(windows)]
+    {
+        let joined = tokio::task::spawn_blocking(move || {
+            let mut src = ibvap_capture::webcam_file::MediaFoundationSource::open_file(0, &url, false);
+            match src.next_frame() {
+                Some(f) => Ok((f.image.width(), f.image.height())),
+                None => {
+                    let e = src.last_error.clone();
+                    if e.is_empty() {
+                        Err("opened source but no video frame was decoded".to_string())
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        })
+        .await;
+        match joined {
+            Ok(v) => v,
+            Err(e) => Err(format!("probe worker failed: {e}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("video probe requires Windows Media Foundation on this platform".into())
+    }
+}
+
 pub async fn streams_probe(
-    State(_s): State<AppState>,
+    State(s): State<AppState>,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
     let url = body
@@ -1250,30 +1325,129 @@ pub async fn streams_probe(
             json!({"ok": false, "codec": "", "width": 0, "height": 0, "fps": 0.0, "latency_ms": 0.0, "error": "probe serialization failed"})
         }).into());
     }
+    if media_kind(u) == "youtube" {
+        let t0 = Instant::now();
+        let timeout_s = {
+            let g = s.inner.lock().unwrap();
+            g.cfg_f64(&["youtube", "resolve_timeout_s"], 20.0).clamp(1.0, 300.0)
+        };
+        let target = u.to_string();
+        let probed = tokio::time::timeout(
+            Duration::from_secs_f64(timeout_s + 5.0),
+            tokio::task::spawn_blocking(move || {
+                ibvap_capture::webcam_file::probe_ytdlp_timeout(&target, timeout_s)
+            }),
+        )
+        .await;
+        let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+        return match probed {
+            Ok(Ok(Ok(p))) => {
+                let fps = p.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(24.0);
+                let quality = format!("{}p", p.height);
+                let title = p.title.clone().unwrap_or_default();
+                let mins = (p.duration.max(0.0) as i64) / 60;
+                let secs = (p.duration.max(0.0) as i64) % 60;
+                let note = format!(
+                    "{} - {}{}",
+                    if title.is_empty() { "YouTube" } else { title.as_str() },
+                    quality,
+                    if p.is_live {
+                        " LIVE".to_string()
+                    } else if p.duration > 0.0 {
+                        format!(" · {mins}:{secs:02}")
+                    } else {
+                        String::new()
+                    }
+                );
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true, "codec": "youtube", "width": p.width, "height": p.height,
+                        "fps": fps, "latency_ms": latency_ms, "error": "",
+                        "title": title, "is_live": p.is_live, "quality": quality,
+                        "duration_s": p.duration.round(), "note": note
+                    })),
+                )
+            }
+            Ok(Ok(Err(e))) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": false, "codec": "youtube", "width": 0, "height": 0,
+                    "fps": 0.0, "latency_ms": latency_ms, "error": e
+                })),
+            ),
+            Ok(Err(e)) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": false, "codec": "youtube", "width": 0, "height": 0,
+                    "fps": 0.0, "latency_ms": latency_ms,
+                    "error": format!("YouTube probe worker failed: {e}")
+                })),
+            ),
+            Err(_) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": false, "codec": "youtube", "width": 0, "height": 0,
+                    "fps": 0.0, "latency_ms": latency_ms,
+                    "error": format!(
+                        "YouTube did not answer within {:.0}s — check this machine's internet connection.",
+                        timeout_s + 5.0
+                    )
+                })),
+            ),
+        };
+    }
     let is_file = std::path::Path::new(u).is_file();
     if is_file {
-        let mut w = 0u32;
-        let mut h = 0u32;
         if let Ok((iw, ih)) = image::image_dimensions(u) {
-            w = iw;
-            h = ih;
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true, "codec": "file", "width": iw, "height": ih, "fps": 0.0,
+                    "latency_ms": 0.0, "error": "", "note": "local image checked"
+                })),
+            );
         }
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true, "codec": "file", "width": w, "height": h, "fps": 0.0, "latency_ms": 0.0,
-                "error": "", "note": "local file checked"
-            })),
-        );
     }
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true, "codec": "http", "width": 0, "height": 0, "fps": 0.0, "latency_ms": 0.0,
-                "error": "", "note": "URL accepted; stream metadata is resolved when the worker starts"
-            })),
-        );
+    let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+    if is_file || is_http {
+        let t0 = Instant::now();
+        let target = u.to_string();
+        let probed = tokio::time::timeout(
+            Duration::from_millis(6000),
+            probe_media_frames(target),
+        )
+        .await;
+        let codec = if is_file { "file" } else { "http" };
+        return match probed {
+            Ok(Ok((w, h))) => {
+                let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true, "codec": codec, "width": w, "height": h, "fps": 24.0,
+                        "latency_ms": latency_ms, "error": "", "note": "first video frame decoded"
+                    })),
+                )
+            }
+            Ok(Err(e)) => {
+                let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": false, "codec": codec, "width": 0, "height": 0, "fps": 0.0,
+                        "latency_ms": latency_ms, "error": e
+                    })),
+                )
+            }
+            Err(_) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": false, "codec": codec, "width": 0, "height": 0, "fps": 0.0,
+                    "latency_ms": 6000.0, "error": "probe timed out after 6.0 s"
+                })),
+            ),
+        };
     }
     (
         StatusCode::OK,
@@ -1537,24 +1711,32 @@ pub async fn learn_calibration(
     let mut errs: Vec<String> = Vec::new();
     let action = b.get("action").and_then(|v| v.as_str()).unwrap_or("");
     if !matches!(action, "reset" | "freeze" | "unfreeze" | "set") {
-        errs.push("action must be reset|freeze|unfreeze|set".into());
+        errs.push("action: reset|freeze|unfreeze|set".into());
     }
     for k in ["person_delta", "vehicle_delta"] {
         if let Some(v) = b.get(k) {
             if v.as_f64().is_none() {
-                errs.push(format!("{k} must be a number"));
+                errs.push(format!("{k}: number"));
             }
         }
     }
     if let Some(v) = b.get("cam_id") {
-        if !v.is_null() && v.as_i64().is_none() {
-            errs.push("cam_id must be an int or null".into());
+        if !v.is_null() {
+            let ok = v.as_i64().is_some()
+                || v.as_str().map(|s| s.trim().parse::<i64>().is_ok()).unwrap_or(false);
+            if !ok {
+                errs.push("cam_id: int or null".into());
+            }
         }
     }
     if !errs.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"errors": errs})));
     }
-    let cam_id = b.get("cam_id").and_then(|v| v.as_i64());
+    let cam_id = match b.get("cam_id") {
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        Some(v) => v.as_i64(),
+        None => None,
+    };
     let person_delta = b.get("person_delta").and_then(|v| v.as_f64());
     let vehicle_delta = b.get("vehicle_delta").and_then(|v| v.as_f64());
     drop(g);
@@ -1594,17 +1776,27 @@ fn retrain_script_path(g: &Inner, mode: &str) -> PathBuf {
             candidates.push(PathBuf::from("training").join(name));
         }
     }
+    let script_name = match mode {
+        "anpr" => "train_anpr.py",
+        "thermal" => "train_thermal.py",
+        "weapon" => "train_weapon.py",
+        _ => "retrain.py",
+    };
+    // Installed layout: training scripts beside the executable (or under its
+    // training/ directory). A service starts with cwd=System32, so relative
+    // paths alone are not enough.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(&configured_path));
+            candidates.push(dir.join(&train_dir).join(script_name));
+            candidates.push(dir.join("training").join(script_name));
+        }
+    }
     // Project root from the compile-time workspace layout (source tree or
     // `cargo run`): lets a dev build find `training/*.py` beside Cargo.toml.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(root) = manifest_dir.ancestors().nth(2) {
-        let file = match mode {
-            "anpr" => "train_anpr.py",
-            "thermal" => "train_thermal.py",
-            "weapon" => "train_weapon.py",
-            _ => "retrain.py",
-        };
-        candidates.push(root.join("training").join(file));
+        candidates.push(root.join("training").join(script_name));
         candidates.push(root.join(&configured_path));
     }
     if let Some(found) = candidates.iter().find(|p| p.is_file()) {
@@ -1618,11 +1810,90 @@ fn retrain_script_path(g: &Inner, mode: &str) -> PathBuf {
     }
 }
 
+/// Build the exact CLI flags each training script accepts. `retrain.py` owns
+/// its epochs/batch/freeze in config and only takes `--posture`/`--dry-run`;
+/// the three specialised scripts take `--dry-run`, `--epochs`, `--batch` and
+/// their own target/freeze switches.
+fn build_retrain_flags(
+    mode: &str,
+    dry_run: bool,
+    anpr_target: &str,
+    epochs: Option<u64>,
+    batch: Option<u64>,
+    freeze: Option<u64>,
+) -> Vec<String> {
+    let mut flags: Vec<String> = Vec::new();
+    if matches!(mode, "detector" | "posture") {
+        if mode == "posture" {
+            flags.push("--posture".into());
+        }
+        if dry_run {
+            flags.push("--dry-run".into());
+        }
+        return flags;
+    }
+    if mode == "anpr" {
+        flags.push(if anpr_target == "ocr" { "--ocr" } else { "--detector" }.into());
+    }
+    if dry_run {
+        flags.push("--dry-run".into());
+    }
+    if let Some(n) = epochs {
+        flags.push("--epochs".into());
+        flags.push(n.to_string());
+    }
+    if let Some(n) = batch {
+        flags.push("--batch".into());
+        flags.push(n.to_string());
+    }
+    if mode == "thermal" {
+        if let Some(n) = freeze {
+            flags.push("--freeze".into());
+            flags.push(n.to_string());
+        }
+    }
+    flags
+}
+
+fn push_train_tail(tail: &mut Vec<String>, line: String) {
+    tail.push(line);
+    if tail.len() > 40 {
+        let drop_n = tail.len() - 40;
+        tail.drain(0..drop_n);
+    }
+}
+
+fn parse_train_result_line(line: &str) -> Option<Value> {
+    let prefixes = [
+        "RETRAIN_RESULT ",
+        "THERMAL_RESULT ",
+        "WEAPON_RESULT ",
+        "ANPR_RESULT ",
+    ];
+    let rest = prefixes.iter().find_map(|p| line.strip_prefix(p))?;
+    serde_json::from_str::<Value>(rest.trim()).ok()
+}
+
+/// Merge parsed RESULT fields into `last_train` without overwriting fields
+/// owned by the server (state, timestamps, exit code, log tail).
+fn merge_train_result(dst: &mut Map<String, Value>, parsed: &Value) {
+    let Some(src) = parsed.as_object() else { return };
+    for (k, v) in src {
+        if !matches!(
+            k.as_str(),
+            "state" | "mode" | "script" | "flags" | "started_at" | "started"
+                | "finished" | "finished_at" | "exit_code" | "log_tail" | "result"
+        ) {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 pub async fn learn_retrain(
     State(s): State<AppState>,
     Json(b): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    let mode = b.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    let mode = b.get("mode").and_then(|v| v.as_str()).unwrap_or("detector");
     if !matches!(mode, "detector" | "posture" | "anpr" | "thermal" | "weapon") {
         return bad("mode: detector|posture|anpr|thermal|weapon");
     }
@@ -1637,6 +1908,21 @@ pub async fn learn_retrain(
             errs.push("ocr must be a boolean".into());
         }
     }
+    let mut anpr_target = if b.get("ocr").and_then(|v| v.as_bool()).unwrap_or(false) {
+        "ocr".to_string()
+    } else {
+        "detector".to_string()
+    };
+    if let Some(v) = b.get("target") {
+        if v.is_null() {
+            // keep default
+        } else {
+            match v.as_str().map(|s| s.trim().to_lowercase()) {
+                Some(t) if t == "detector" || t == "ocr" => anpr_target = t,
+                _ => errs.push("target must be detector or ocr".into()),
+            }
+        }
+    }
     let mut epochs: Option<u64> = None;
     if let Some(v) = b.get("epochs") {
         match v.as_u64() {
@@ -1649,6 +1935,15 @@ pub async fn learn_retrain(
         match v.as_u64() {
             Some(n) if n > 0 => batch = Some(n),
             _ => errs.push("batch must be a positive integer".into()),
+        }
+    }
+    let mut freeze: Option<u64> = None;
+    if let Some(v) = b.get("freeze") {
+        if !v.is_null() {
+            match v.as_u64() {
+                Some(n) => freeze = Some(n),
+                None => errs.push("freeze must be a non-negative integer".into()),
+            }
         }
     }
     if !errs.is_empty() {
@@ -1669,116 +1964,158 @@ pub async fn learn_retrain(
             Json(json!({"error": format!("training script not found: {script_path}")})),
         );
     }
-    let mut flags: Vec<String> = Vec::new();
-    if matches!(mode, "detector" | "posture") {
-        flags.push("--mode".into());
-        flags.push(mode.to_string());
-    }
-    if b.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) {
-        flags.push("--dry-run".into());
-    }
-    if let Some(n) = epochs {
-        flags.push("--epochs".into());
-        flags.push(n.to_string());
-    }
-    if let Some(n) = batch {
-        flags.push("--batch".into());
-        flags.push(n.to_string());
-    }
-    if mode == "anpr" && b.get("ocr").and_then(|v| v.as_bool()).unwrap_or(false) {
-        flags.push("--ocr".into());
-    }
+    let dry_run = b.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+    let flags = build_retrain_flags(mode, dry_run, &anpr_target, epochs, batch, freeze);
+    let script_abs = std::fs::canonicalize(&script).unwrap_or_else(|_| script.clone());
+    let workdir = script_abs
+        .parent()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("training"))
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf());
     let python = std::env::var("IBVAP_PYTHON").unwrap_or_else(|_| "python".to_string());
-    let spawned = std::process::Command::new(&python)
-        .arg(&script)
+    let mut cmd = std::process::Command::new(&python);
+    cmd.arg("-u")
+        .arg(&script_abs)
         .args(&flags)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-    match spawned {
+        .stderr(std::process::Stdio::piped());
+    if let Some(dir) = &workdir {
+        cmd.current_dir(dir);
+    }
+    match cmd.spawn() {
         Ok(mut child) => {
             use std::io::{BufRead, BufReader};
+            use std::sync::{Arc, Mutex};
             let started = now_s();
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+            let tx_out = line_tx.clone();
+            let out_thread = std::thread::Builder::new()
+                .name("ibvap-train-stdout".into())
+                .spawn(move || {
+                    if let Some(out) = stdout {
+                        for line in BufReader::new(out).lines().map_while(Result::ok) {
+                            let _ = tx_out.send(line);
+                        }
+                    }
+                });
+            let tx_err = line_tx.clone();
+            let err_thread = std::thread::Builder::new()
+                .name("ibvap-train-stderr".into())
+                .spawn(move || {
+                    if let Some(err) = stderr {
+                        for line in BufReader::new(err).lines().map_while(Result::ok) {
+                            let _ = tx_err.send(line);
+                        }
+                    }
+                });
+            drop(line_tx);
+            if let Err(e) = out_thread.and(err_thread) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let msg = format!("retrain log reader thread failed to start: {e}");
+                g.last_train = json!({
+                    "state": "failed",
+                    "mode": mode,
+                    "started_at": started,
+                    "finished_at": now_s(),
+                    "exit_code": Value::Null,
+                    "log_tail": [],
+                    "result": Value::Null,
+                    "error": msg
+                });
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": msg})),
+                );
+            }
             g.last_train = json!({
                 "state": "running",
                 "mode": mode,
                 "started_at": started,
+                "started": started,
                 "script": script_path.clone(),
                 "flags": flags.clone(),
                 "log_tail": [],
                 "result": Value::Null
             });
             drop(g);
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
-            let tx_out = line_tx.clone();
-            std::thread::spawn(move || {
-                if let Some(out) = stdout {
-                    for line in BufReader::new(out).lines().map_while(Result::ok) {
-                        let _ = tx_out.send(line);
-                    }
-                }
-            });
-            let tx_err = line_tx.clone();
-            std::thread::spawn(move || {
-                if let Some(err) = stderr {
-                    for line in BufReader::new(err).lines().map_while(Result::ok) {
-                        let _ = tx_err.send(line);
-                    }
-                }
-            });
-            drop(line_tx);
+            let child = Arc::new(Mutex::new(child));
+            let child_mon = child.clone();
             let state = s.clone();
             let mode_owned = mode.to_string();
-            std::thread::Builder::new()
+            let script_for_job = script_path.clone();
+            let flags_for_job = flags.clone();
+            let monitor = std::thread::Builder::new()
                 .name(format!("ibvap-train-{mode_owned}"))
                 .spawn(move || {
                     let mut tail: Vec<String> = Vec::new();
                     let mut parsed: Value = Value::Null;
-                    let prefixes = [
-                        "RETRAIN_RESULT ",
-                        "THERMAL_RESULT ",
-                        "WEAPON_RESULT ",
-                        "ANPR_RESULT ",
-                    ];
                     while let Ok(line) = line_rx.recv() {
-                        if let Some(rest) = prefixes.iter().find_map(|p| line.strip_prefix(p)) {
-                            if let Ok(v) = serde_json::from_str::<Value>(rest.trim()) {
-                                parsed = v;
-                            }
+                        if let Some(v) = parse_train_result_line(&line) {
+                            parsed = v;
                         }
-                        tail.push(line);
-                        if tail.len() > 40 {
-                            let drop_n = tail.len() - 40;
-                            tail.drain(0..drop_n);
-                        }
+                        push_train_tail(&mut tail, line);
                         let mut g = state.inner.lock().unwrap();
                         if let Some(obj) = g.last_train.as_object_mut() {
                             obj.insert("log_tail".into(), json!(tail));
+                            if !parsed.is_null() {
+                                merge_train_result(obj, &parsed);
+                                obj.insert("result".into(), parsed.clone());
+                            }
                         }
                     }
-                    let exit = child.wait();
+                    let exit = child_mon.lock().unwrap().wait();
                     let mut g = state.inner.lock().unwrap();
                     let (code, ok) = match exit {
                         Ok(st) => (st.code(), st.success()),
                         Err(_) => (None, false),
                     };
-                    g.last_train = json!({
-                        "state": if ok { "done" } else { "failed" },
-                        "mode": mode_owned,
-                        "started_at": started,
-                        "finished_at": now_s(),
-                        "exit_code": code,
-                        "log_tail": tail,
-                        "result": parsed
-                    });
-                })
-                .ok();
+                    let finished = now_s();
+                    let mut out = Map::new();
+                    out.insert("state".into(), json!(if ok { "done" } else { "failed" }));
+                    out.insert("mode".into(), json!(mode_owned));
+                    out.insert("script".into(), json!(script_for_job));
+                    out.insert("flags".into(), json!(flags_for_job));
+                    out.insert("started_at".into(), json!(started));
+                    out.insert("started".into(), json!(started));
+                    out.insert("finished_at".into(), json!(finished));
+                    out.insert("finished".into(), json!(finished));
+                    out.insert("exit_code".into(), json!(code));
+                    merge_train_result(&mut out, &parsed);
+                    out.insert("log_tail".into(), json!(tail));
+                    out.insert("result".into(), parsed.clone());
+                    g.last_train = Value::Object(out);
+                });
+            if let Err(e) = monitor {
+                if let Ok(mut c) = child.lock() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                let msg = format!("retrain worker thread failed to start: {e}");
+                let mut g = s.inner.lock().unwrap();
+                g.last_train = json!({
+                    "state": "failed",
+                    "mode": mode,
+                    "started_at": started,
+                    "finished_at": now_s(),
+                    "exit_code": Value::Null,
+                    "log_tail": [],
+                    "result": Value::Null,
+                    "error": msg
+                });
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": msg})),
+                );
+            }
             (
                 StatusCode::ACCEPTED,
-                Json(json!({"started": true, "script": script_path, "flags": flags})),
+                Json(json!({"started": true, "mode": mode, "script": script_path, "flags": flags})),
             )
         }
         Err(e) => (
@@ -1790,20 +2127,70 @@ pub async fn learn_retrain(
 
 #[cfg(test)]
 mod retrain_tests {
+    use super::*;
+
     #[test]
     fn result_prefix_parsing_accepts_all_modes() {
-        let prefixes = [
-            "RETRAIN_RESULT ",
-            "THERMAL_RESULT ",
-            "WEAPON_RESULT ",
-            "ANPR_RESULT ",
-        ];
-        let line = "RETRAIN_RESULT {\"mAP\": 0.71}";
-        let rest = prefixes
-            .iter()
-            .find_map(|p| line.strip_prefix(p))
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(rest.trim()).unwrap();
-        assert_eq!(v["mAP"], 0.71);
+        for (prefix, line) in [
+            ("RETRAIN_RESULT ", "RETRAIN_RESULT {\"mAP\": 0.71}"),
+            ("THERMAL_RESULT ", "THERMAL_RESULT {\"mAP\": 0.62}"),
+            ("WEAPON_RESULT ", "WEAPON_RESULT {\"mAP\": 0.55}"),
+            ("ANPR_RESULT ", "ANPR_RESULT {\"mAP\": 0.48}"),
+        ] {
+            let v = parse_train_result_line(line).unwrap_or_else(|| panic!("missing {prefix}"));
+            assert!(v["mAP"].as_f64().unwrap() > 0.0);
+        }
+        assert!(parse_train_result_line("plain log line").is_none());
+        assert!(parse_train_result_line("RETRAIN_RESULT not-json").is_none());
+    }
+
+    #[test]
+    fn retrain_flags_match_each_script_cli_surface() {
+        // training/retrain.py only accepts --posture / --dry-run.
+        assert_eq!(
+            build_retrain_flags("detector", true, "detector", Some(50), Some(8), Some(4)),
+            vec!["--dry-run"]
+        );
+        assert_eq!(
+            build_retrain_flags("posture", true, "detector", None, None, None),
+            vec!["--posture", "--dry-run"]
+        );
+        // train_anpr.py always gets --detector or --ocr plus epochs/batch.
+        assert_eq!(
+            build_retrain_flags("anpr", true, "detector", Some(30), Some(8), None),
+            vec!["--detector", "--dry-run", "--epochs", "30", "--batch", "8"]
+        );
+        assert_eq!(
+            build_retrain_flags("anpr", false, "ocr", None, None, None),
+            vec!["--ocr"]
+        );
+        // --freeze is only accepted by train_thermal.py.
+        let thermal = build_retrain_flags("thermal", false, "detector", None, None, Some(12));
+        assert_eq!(thermal, vec!["--freeze", "12"]);
+        let weapon = build_retrain_flags("weapon", true, "detector", Some(10), None, Some(12));
+        assert_eq!(weapon, vec!["--dry-run", "--epochs", "10"]);
+    }
+
+    #[test]
+    fn log_tail_keeps_last_forty_lines() {
+        let mut tail = Vec::new();
+        for i in 0..55 {
+            push_train_tail(&mut tail, format!("line {i}"));
+        }
+        assert_eq!(tail.len(), 40);
+        assert_eq!(tail.first().unwrap(), "line 15");
+        assert_eq!(tail.last().unwrap(), "line 54");
+    }
+
+    #[test]
+    fn registry_metrics_read_nested_python_shape() {
+        let e = json!({
+            "base_mAP": {"mAP50": 0.61, "mAP50_95": 0.36},
+            "ft_mAP": {"mAP50": 0.84, "mAP50_95": 0.52}
+        });
+        assert_eq!(registry_metric(&e, "base_mAP", &[]), json!(0.36));
+        assert_eq!(registry_metric(&e, "ft_mAP", &[]), json!(0.52));
+        let missing = json!({"base_mAP": {"mAP50": 0.6}});
+        assert!(registry_metric(&missing, "ft_mAP", &[]).is_null());
     }
 }
