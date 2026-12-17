@@ -551,14 +551,26 @@ impl IbvapApp {
                             if active { "PIPELINE" } else { "API ONLY" },
                             if active { theme::GREEN } else { theme::AMBER },
                         );
+                        let cams = st["cameras"].as_object();
+                        let total_cams = cams.map(|m| m.len()).unwrap_or(0);
+                        let live_cams = cams
+                            .map(|m| {
+                                m.values()
+                                    .filter(|c| c["live"].as_bool().unwrap_or(false))
+                                    .count()
+                            })
+                            .unwrap_or(0);
+                        let unacked = unacked_rows(data.events.as_ref()).len();
                         theme::small_mono(
                             ui,
                             format!(
-                                "provider={} frames={} fps={:.1} model={} uptime={:.0}s",
+                                "cams {live_cams}/{total_cams} · provider={} · model={} · fps={:.1} · infer={:.1}ms · frames={} · alarms={} · uptime={:.0}s",
                                 st["provider"].as_str().unwrap_or("none"),
-                                st["frames_processed"].as_u64().unwrap_or(0),
-                                st["fps"].as_f64().unwrap_or(0.0),
                                 st["active_model"].as_str().unwrap_or("-"),
+                                st["fps"].as_f64().unwrap_or(0.0),
+                                st["inference_ms"].as_f64().unwrap_or(0.0),
+                                st["frames_processed"].as_u64().unwrap_or(0),
+                                unacked,
                                 st["uptime_s"].as_f64().unwrap_or(0.0)
                             ),
                         );
