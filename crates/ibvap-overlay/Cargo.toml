@@ -1,0 +1,25 @@
+[package]
+name = "ibvap-overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ibvap-overlay"
+path = "src/main.rs"
+
+[dependencies]
+ibvap-core = { path = "../ibvap-core" }
+ibvap-capture = { path = "../ibvap-capture" }
+ibvap-inference = { path = "../ibvap-inference" }
+ibvap-logic = { path = "../ibvap-logic" }
+ibvap-pipeline = { path = "../ibvap-pipeline" }
+image.workspace = true
+serde_json.workspace = true
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_System_LibraryLoader",
+] }
