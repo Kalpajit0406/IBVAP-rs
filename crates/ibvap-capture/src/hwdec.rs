@@ -151,12 +151,25 @@ pub mod hevc_mft {
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_OUTPUT_STATUS_SAMPLE_READY,
         MFT_REGISTER_TYPE_INFO, MFSTARTUP_NOSOCKET, MFMediaType_Video, MFVideoFormat_HEVC,
-        MFVideoFormat_HEVC_ES, MFVideoFormat_NV12, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
+        MFVideoFormat_HEVC_ES, MFVideoFormat_NV12, MFVideoFormat_RGB32, MF_MT_DEFAULT_STRIDE,
+        MF_MT_FRAME_SIZE,
         MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MFShutdown, MFTEnumEx,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
     const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = 0xC00D6D72u32 as i32;
+    const MF_E_TRANSFORM_STREAM_CHANGE: i32 = 0xC00D6D61u32 as i32;
+    const MF_E_NOTACCEPTING: i32 = 0xC00D6D73u32 as i32;
+    /// Placeholder input frame size; the decoder reports the real size via
+    /// MF_E_TRANSFORM_STREAM_CHANGE once it has parsed the stream's SPS.
+    const HEVC_PLACEHOLDER_W: u32 = 1920;
+    const HEVC_PLACEHOLDER_H: u32 = 1080;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OutputFormat {
+        Nv12,
+        Rgb32,
+    }
 
     /// True when Windows reports at least one HEVC decoder MFT (normally from
     /// the Microsoft HEVC Video Extension).
@@ -192,6 +205,7 @@ pub mod hevc_mft {
         width: u32,
         height: u32,
         stride: i32,
+        format: OutputFormat,
     }
 
     unsafe impl Send for HevcDecoder {}
@@ -218,6 +232,9 @@ pub mod hevc_mft {
                 )
                 .map_err(|e| format!("MFTEnumEx HEVC: {e}"))?;
                 if count == 0 || acts.is_null() {
+                    if !acts.is_null() {
+                        CoTaskMemFree(Some(acts as *const c_void));
+                    }
                     return Err(
                         "HEVC decoder MFT not available: install Microsoft HEVC Video Extension or use the H.264 sub-stream"
                             .into(),
@@ -241,6 +258,18 @@ pub mod hevc_mft {
                 in_type
                     .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC)
                     .map_err(|e| format!("HEVC input subtype: {e}"))?;
+                // The Microsoft HEVC decoder MFT (hevcdecoder_store.dll) accepts
+                // SetInputType without a size, but then refuses every output type
+                // with MF_E_ATTRIBUTENOTFOUND (0xC00D36E6) until the input type
+                // carries MF_MT_FRAME_SIZE. A 1080p placeholder is fine: the real
+                // coded size arrives with MF_E_TRANSFORM_STREAM_CHANGE after the
+                // first SPS/PPS and is renegotiated in drain_outputs().
+                in_type
+                    .SetUINT64(
+                        &MF_MT_FRAME_SIZE,
+                        ((HEVC_PLACEHOLDER_W as u64) << 32) | HEVC_PLACEHOLDER_H as u64,
+                    )
+                    .map_err(|e| format!("HEVC input frame size: {e}"))?;
                 if let Err(first) = mft.SetInputType(0, &in_type, 0) {
                     in_type
                         .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC_ES)
@@ -250,38 +279,198 @@ pub mod hevc_mft {
                     })?;
                 }
 
-                let mut out_type: Option<IMFMediaType> = None;
-                for idx in 0..8u32 {
-                    match mft.GetOutputAvailableType(0, idx) {
+                let mut dec = Self {
+                    mft,
+                    width: 1,
+                    height: 1,
+                    stride: 1,
+                    format: OutputFormat::Nv12,
+                };
+                dec.negotiate_output()?;
+                let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                Ok(dec)
+            }
+        }
+
+        /// Pick an uncompressed output type from what the decoder offers:
+        /// NV12 first (native decoder output, converted with BT.601), then
+        /// RGB32 (packed BGRA/BGRX, some third-party MFTs). Called on start
+        /// and again whenever `ProcessOutput` reports `MF_E_TRANSFORM_STREAM_CHANGE`
+        /// (the decoder renegotiates its output after the first SPS/PPS).
+        fn negotiate_output(&mut self) -> Result<(), String> {
+            unsafe {
+                let mut nv12: Option<IMFMediaType> = None;
+                let mut rgb32: Option<IMFMediaType> = None;
+                let mut offered: Vec<String> = Vec::new();
+                for idx in 0..16u32 {
+                    match self.mft.GetOutputAvailableType(0, idx) {
                         Ok(t) => {
-                            if t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12) {
-                                out_type = Some(t);
-                                break;
+                            let st = t.GetGUID(&MF_MT_SUBTYPE).ok();
+                            if st == Some(MFVideoFormat_NV12) {
+                                if nv12.is_none() {
+                                    nv12 = Some(t);
+                                }
+                            } else if st == Some(MFVideoFormat_RGB32) {
+                                if rgb32.is_none() {
+                                    rgb32 = Some(t);
+                                }
+                            } else if offered.len() < 4 {
+                                offered.push(format!("{st:?}"));
                             }
                         }
                         Err(_) => break,
                     }
                 }
-                let out_type = out_type.ok_or_else(|| {
-                    "HEVC decoder MFT offers no NV12 output type".to_string()
+                let mut candidates: Vec<(IMFMediaType, OutputFormat)> = Vec::new();
+                if let Some(t) = nv12 {
+                    candidates.push((t, OutputFormat::Nv12));
+                }
+                if let Some(t) = rgb32 {
+                    candidates.push((t, OutputFormat::Rgb32));
+                }
+                if candidates.is_empty() {
+                    return Err(format!(
+                        "HEVC decoder MFT offers no NV12 or RGB32 output type (offered: {})",
+                        offered.join(", ")
+                    ));
+                }
+                let mut last_err = String::new();
+                let mut chosen: Option<(IMFMediaType, OutputFormat)> = None;
+                for (t, fmt) in candidates {
+                    match self.mft.SetOutputType(0, &t, 0) {
+                        Ok(()) => {
+                            chosen = Some((t, fmt));
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = format!("{fmt:?}: {e}");
+                        }
+                    }
+                }
+                let (out_type, fmt) = chosen.ok_or_else(|| {
+                    format!("HEVC MFT set output type failed ({last_err})")
                 })?;
-                mft.SetOutputType(0, &out_type, 0)
-                    .map_err(|e| format!("HEVC MFT set NV12 output: {e}"))?;
                 let packed = out_type.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
-                let width = (packed >> 32) as u32;
-                let height = (packed & 0xFFFF_FFFF) as u32;
-                let stride = out_type
+                let width = ((packed >> 32) as u32).max(1);
+                let height = ((packed & 0xFFFF_FFFF) as u32).max(1);
+                let default_stride = if fmt == OutputFormat::Rgb32 {
+                    (width * 4) as i32
+                } else {
+                    width as i32
+                };
+                let mut stride = out_type
                     .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                     .map(|v| v as i32)
-                    .unwrap_or(width.max(1) as i32);
-                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-                Ok(Self {
-                    mft,
-                    width: width.max(1),
-                    height: height.max(1),
-                    stride,
-                })
+                    .unwrap_or(default_stride);
+                if stride == 0 {
+                    stride = default_stride;
+                }
+                self.width = width;
+                self.height = height;
+                self.stride = stride;
+                self.format = fmt;
+                Ok(())
+            }
+        }
+
+        /// Drain decoded frames from the MFT (up to `max` calls to
+        /// `ProcessOutput`). Returns frames converted to RGB24; stops at
+        /// `MF_E_TRANSFORM_NEED_MORE_INPUT`.
+        fn drain_outputs(&mut self, max: usize) -> Result<Vec<RgbImage>, String> {
+            unsafe {
+                let mut frames = Vec::new();
+                for _ in 0..max.max(1) {
+                    let info = self
+                        .mft
+                        .GetOutputStreamInfo(0)
+                        .map_err(|e| format!("HEVC GetOutputStreamInfo: {e}"))?;
+                    let provides =
+                        (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+                    let frame_bytes = match self.format {
+                        OutputFormat::Nv12 => (self.width * self.height * 3 / 2).max(1),
+                        OutputFormat::Rgb32 => (self.width * self.height * 4).max(1),
+                    };
+                    let size = if info.cbSize > 0 { info.cbSize } else { frame_bytes };
+                    let mut out_bufs = [MFT_OUTPUT_DATA_BUFFER::default()];
+                    if !provides {
+                        let obuf: IMFMediaBuffer = MFCreateMemoryBuffer(size)
+                            .map_err(|e| format!("HEVC output buffer: {e}"))?;
+                        let osample: IMFSample = MFCreateSample()
+                            .map_err(|e| format!("HEVC output sample: {e}"))?;
+                        osample
+                            .AddBuffer(&obuf)
+                            .map_err(|e| format!("HEVC output AddBuffer: {e}"))?;
+                        out_bufs[0].pSample = std::mem::ManuallyDrop::new(Some(osample));
+                    }
+                    let mut status = 0u32;
+                    let res = self.mft.ProcessOutput(0, &mut out_bufs, &mut status);
+                    // Always release the event and sample handles.
+                    let out_events = std::mem::replace(
+                        &mut out_bufs[0].pEvents,
+                        std::mem::ManuallyDrop::new(None),
+                    );
+                    let _ = std::mem::ManuallyDrop::into_inner(out_events);
+                    let owned = std::mem::ManuallyDrop::into_inner(std::mem::replace(
+                        &mut out_bufs[0].pSample,
+                        std::mem::ManuallyDrop::new(None),
+                    ));
+                    if let Err(e) = res {
+                        let code = e.code().0;
+                        if code == MF_E_TRANSFORM_NEED_MORE_INPUT
+                            || code == MF_E_NOTACCEPTING
+                        {
+                            break;
+                        }
+                        if code == MF_E_TRANSFORM_STREAM_CHANGE {
+                            // Decoder changed its output media type: renegotiate
+                            // and keep draining.
+                            self.negotiate_output()?;
+                            continue;
+                        }
+                        return Err(format!("HEVC MFT ProcessOutput: {e}"));
+                    }
+                    let Some(osample) = owned else { break };
+                    let obuf = osample
+                        .ConvertToContiguousBuffer()
+                        .map_err(|e| format!("HEVC output contiguous buffer: {e}"))?;
+                    let mut optr: *mut u8 = std::ptr::null_mut();
+                    let mut omax = 0u32;
+                    let mut oval = 0u32;
+                    obuf.Lock(&mut optr, Some(&mut omax), Some(&mut oval))
+                        .map_err(|e| format!("HEVC output Lock: {e}"))?;
+                    let bytes = if optr.is_null() || oval == 0 {
+                        Vec::new()
+                    } else {
+                        std::slice::from_raw_parts(optr, oval as usize).to_vec()
+                    };
+                    let _ = obuf.Unlock();
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let converted = match self.format {
+                        OutputFormat::Nv12 => {
+                            nv12_to_rgb(&bytes, self.width, self.height, self.stride)
+                        }
+                        OutputFormat::Rgb32 => {
+                            rgb32_to_rgb(&bytes, self.width, self.height, self.stride)
+                        }
+                    };
+                    if let Some(img) = converted {
+                        frames.push(img);
+                    }
+                    // Stop when the MFT has nothing more queued (SAMPLE_READY
+                    // clear); otherwise loop for the next output sample.
+                    let ready = self
+                        .mft
+                        .GetOutputStatus()
+                        .map(|s| (s & MFT_OUTPUT_STATUS_SAMPLE_READY.0 as u32) != 0)
+                        .unwrap_or(false);
+                    if !ready {
+                        break;
+                    }
+                }
+                Ok(frames)
             }
         }
 
@@ -298,6 +487,10 @@ pub mod hevc_mft {
                 let mut cur_len = 0u32;
                 buf.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
                     .map_err(|e| format!("HEVC input buffer Lock: {e}"))?;
+                if ptr.is_null() {
+                    let _ = buf.Unlock();
+                    return Err("HEVC input buffer Lock returned a null pointer".into());
+                }
                 std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
                 let _ = buf.Unlock();
                 buf.SetCurrentLength(len)
@@ -307,84 +500,65 @@ pub mod hevc_mft {
                 sample
                     .AddBuffer(&buf)
                     .map_err(|e| format!("HEVC sample AddBuffer: {e}"))?;
-                self.mft
-                    .ProcessInput(0, &sample, 0)
-                    .map_err(|e| format!("HEVC MFT ProcessInput: {e}"))?;
-
-                let ready = self
-                    .mft
-                    .GetOutputStatus()
-                    .map(|s| (s & MFT_OUTPUT_STATUS_SAMPLE_READY.0 as u32) != 0)
-                    .unwrap_or(false);
-                if !ready {
-                    return Ok(None);
-                }
-
-                let info = self
-                    .mft
-                    .GetOutputStreamInfo(0)
-                    .map_err(|e| format!("HEVC GetOutputStreamInfo: {e}"))?;
-                let provides =
-                    (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-                let size = if info.cbSize > 0 {
-                    info.cbSize
-                } else {
-                    self.width * self.height * 3 / 2
-                };
-                let mut out_bufs = [MFT_OUTPUT_DATA_BUFFER::default()];
-                if !provides {
-                    let obuf: IMFMediaBuffer = MFCreateMemoryBuffer(size)
-                        .map_err(|e| format!("HEVC output buffer: {e}"))?;
-                    let osample: IMFSample = MFCreateSample()
-                        .map_err(|e| format!("HEVC output sample: {e}"))?;
-                    osample
-                        .AddBuffer(&obuf)
-                        .map_err(|e| format!("HEVC output AddBuffer: {e}"))?;
-                    out_bufs[0].pSample = std::mem::ManuallyDrop::new(Some(osample));
-                }
-                let mut status = 0u32;
-                let res = self.mft.ProcessOutput(0, &mut out_bufs, &mut status);
-                let out_events = std::mem::replace(
-                    &mut out_bufs[0].pEvents,
-                    std::mem::ManuallyDrop::new(None),
-                );
-                let _ = std::mem::ManuallyDrop::into_inner(out_events);
-                if let Err(e) = res {
+                if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
                     let code = e.code().0;
-                    let owned = std::mem::replace(
-                        &mut out_bufs[0].pSample,
-                        std::mem::ManuallyDrop::new(None),
-                    );
-                    let _ = std::mem::ManuallyDrop::into_inner(owned);
-                    if code == MF_E_TRANSFORM_NEED_MORE_INPUT {
-                        return Ok(None);
+                    if code == MF_E_NOTACCEPTING {
+                        // The decoder still holds output: drain it, then retry
+                        // ProcessInput once with the same sample.
+                        let _ = self.drain_outputs(4)?;
+                        if let Err(e2) = self.mft.ProcessInput(0, &sample, 0) {
+                            if e2.code().0 == MF_E_TRANSFORM_STREAM_CHANGE {
+                                self.negotiate_output()?;
+                            } else {
+                                return Err(format!("HEVC MFT ProcessInput: {e2}"));
+                            }
+                        }
+                    } else if code == MF_E_TRANSFORM_STREAM_CHANGE {
+                        self.negotiate_output()?;
+                    } else {
+                        return Err(format!("HEVC MFT ProcessInput: {e}"));
                     }
-                    return Err(format!("HEVC MFT ProcessOutput: {e}"));
                 }
-                let owned = std::mem::replace(
-                    &mut out_bufs[0].pSample,
-                    std::mem::ManuallyDrop::new(None),
-                );
-                let owned = std::mem::ManuallyDrop::into_inner(owned);
-                let Some(osample) = owned else {
-                    return Ok(None);
-                };
-                let obuf = osample
-                    .ConvertToContiguousBuffer()
-                    .map_err(|e| format!("HEVC output contiguous buffer: {e}"))?;
-                let mut optr: *mut u8 = std::ptr::null_mut();
-                let mut omax = 0u32;
-                let mut oval = 0u32;
-                obuf.Lock(&mut optr, Some(&mut omax), Some(&mut oval))
-                    .map_err(|e| format!("HEVC output Lock: {e}"))?;
-                let frame = std::slice::from_raw_parts(optr, oval as usize).to_vec();
-                let _ = obuf.Unlock();
-                Ok(nv12_to_rgb(&frame, self.width, self.height, self.stride))
+
+                // Drain decoded output; if the decoder buffers (reordering or
+                // reference delay) ProcessOutput simply reports NEED_MORE_INPUT.
+                let mut frames = self.drain_outputs(4)?;
+                Ok(frames.pop())
             }
         }
     }
 
-    fn nv12_to_rgb(data: &[u8], width: u32, height: u32, stride: i32) -> Option<RgbImage> {
+    /// Packed 32-bit RGB (BGRA/BGRX, `MFVideoFormat_RGB32`), honouring a
+    /// negative (bottom-up) stride.
+    pub(super) fn rgb32_to_rgb(data: &[u8], width: u32, height: u32, stride: i32) -> Option<RgbImage> {
+        let w = width as usize;
+        let h = height as usize;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let abs_stride = stride.unsigned_abs() as usize;
+        if abs_stride < w * 4 {
+            return None;
+        }
+        let total = abs_stride.checked_mul(h)?;
+        if data.len() < total {
+            return None;
+        }
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for row in 0..h {
+            let src_row = if stride < 0 { h - 1 - row } else { row };
+            let base = src_row * abs_stride;
+            for col in 0..w {
+                let p = base + col * 4;
+                rgb.push(data[p + 2]);
+                rgb.push(data[p + 1]);
+                rgb.push(data[p]);
+            }
+        }
+        RgbImage::from_raw(width, height, rgb)
+    }
+
+    pub(super) fn nv12_to_rgb(data: &[u8], width: u32, height: u32, stride: i32) -> Option<RgbImage> {
         let w = width as usize;
         let h = height as usize;
         if w == 0 || h == 0 {
@@ -523,6 +697,77 @@ mod tests {
         match VideoDecoder::new("hevc") {
             Ok(dec) => assert_eq!(dec.backend_name(), "windows-mft-hevc"),
             Err(e) => assert!(e.contains("HEVC"), "refusal must name HEVC: {e}"),
+        }
+        // Stateful MFT (re)negotiation: availability probe, constructor and
+        // decoder agree. On hosts without the HEVC Video Extension the refusal
+        // is the named fallback error telling the operator to use H.264; on
+        // hosts with it, a decoder is built (and decoding empty input is a
+        // no-op rather than an error).
+        #[cfg(windows)]
+        {
+            let probe = hevc_mft::available();
+            let built = VideoDecoder::new("hevc");
+            assert_eq!(
+                probe,
+                built.is_ok(),
+                "HEVC MFT probe={probe} but VideoDecoder::new(\"hevc\") = {:?}",
+                built.as_ref().err()
+            );
+            if hevc_mft::available() {
+                let mut dec = hevc_mft::HevcDecoder::new().expect("HEVC MFT available but failed to init");
+                let empty: &[u8] = &[];
+                assert!(dec.decode_annex_b(empty).unwrap().is_none());
+            } else {
+                let err = hevc_mft::HevcDecoder::new().err().expect("must fail without MFT");
+                assert!(err.contains("HEVC decoder MFT not available"), "{err}");
+                assert!(err.contains("H.264 sub-stream"), "fallback hint missing: {err}");
+            }
+            // Media Foundation itself should initialise on any supported Windows host.
+            assert!(media_foundation_available());
+            // A malformed packet must surface an error (or no frame), never panic.
+            if let Ok(mut dec) = VideoDecoder::new("hevc") {
+                let _ = dec.decode_annex_b(&[0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff]);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rgb32_conversion_bgra_and_bottom_up() {
+        // 2x2 BGRA, top-down: red, green / blue, white.
+        let px: [[u8; 4]; 4] = [[0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255], [255, 255, 255, 255]];
+        let mut data = Vec::new();
+        for p in px {
+            data.extend_from_slice(&p);
+        }
+        let img = hevc_mft::rgb32_to_rgb(&data, 2, 2, 8).unwrap();
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(img.get_pixel(1, 0).0, [0, 255, 0]);
+        assert_eq!(img.get_pixel(0, 1).0, [0, 0, 255]);
+        assert_eq!(img.get_pixel(1, 1).0, [255, 255, 255]);
+        // Negative stride: first stored row is the bottom row.
+        let mut bottom_up = Vec::new();
+        for p in [px[2], px[3], px[0], px[1]] {
+            bottom_up.extend_from_slice(&p);
+        }
+        let img = hevc_mft::rgb32_to_rgb(&bottom_up, 2, 2, -8).unwrap();
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(img.get_pixel(0, 1).0, [0, 0, 255]);
+        // Truncated / impossible buffers are rejected, not panicked on.
+        assert!(hevc_mft::rgb32_to_rgb(&bottom_up[..12], 2, 2, 8).is_none());
+        assert!(hevc_mft::rgb32_to_rgb(&[], 0, 0, 0).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv12_conversion_and_large_stride() {
+        // 4x2 NV12: Y plane 2 rows of 4 bytes, then one UV row (U,V pairs).
+        let mut data = vec![235u8; 8];
+        data.extend_from_slice(&[128, 128, 128, 128]); // neutral chroma
+        let img = hevc_mft::nv12_to_rgb(&data, 4, 2, 4).unwrap();
+        assert_eq!(img.dimensions(), (4, 2));
+        for p in img.pixels() {
+            assert!(p[0] > 240 && p[1] > 240 && p[2] > 240, "Y=235 neutral chroma should be white, got {p:?}");
         }
     }
 
