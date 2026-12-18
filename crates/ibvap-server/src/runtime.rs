@@ -187,6 +187,13 @@ impl RuntimeHub {
             full.set_model_name(stem);
             *self.loaded_model.lock().unwrap() = Some(stem.to_string());
         }
+        full.set_models_dir(models_dir);
+        // Thermal (IR) profile: weights filename, model.name or model.profile
+        // containing `thermal` enables the percentile contrast stretch.
+        let thermal = ibvap_inference::is_thermal_name(&weights_path.to_string_lossy())
+            || ibvap_inference::is_thermal_name(&cfg.str_path(&["model", "name"], ""))
+            || ibvap_inference::is_thermal_name(&cfg.str_path(&["model", "profile"], ""));
+        full.set_thermal(thermal);
 
         let (handle, out_rx) = AsyncPipelineHandle::spawn(full);
         *self.pipeline.lock().unwrap() = Some(handle);
@@ -452,6 +459,29 @@ impl RuntimeHub {
         if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
             p.send(PipelineCmd::ReloadFences(fences));
         }
+    }
+
+    /// Hot-reload the face gallery (`POST /api/face/enroll`,
+    /// `DELETE /api/face/gallery/{id}`). Returns false when no live pipeline
+    /// is running (API-only / `--no-pipeline` mode).
+    pub fn reload_gallery(
+        &self,
+        det_weights: PathBuf,
+        rec_weights: PathBuf,
+        gallery_path: PathBuf,
+        cfg: Option<Config>,
+        provider: Provider,
+    ) -> bool {
+        if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
+            return p.send(PipelineCmd::ReloadGallery {
+                det_weights,
+                rec_weights,
+                gallery_path,
+                cfg,
+                provider,
+            });
+        }
+        false
     }
 
     /// Ask the live pipeline to load a new detector. Returns once the command
