@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientSettings {
@@ -62,7 +62,11 @@ pub fn load_default_token() -> String {
             return t;
         }
     }
-    for candidate in ["data/api_token", "../data/api_token", "../../data/api_token"] {
+    for candidate in [
+        "data/api_token",
+        "../data/api_token",
+        "../../data/api_token",
+    ] {
         if let Ok(t) = std::fs::read_to_string(candidate) {
             let t = t.trim().to_string();
             if !t.is_empty() {
@@ -83,7 +87,8 @@ pub struct ApiClient {
 impl ApiClient {
     pub fn new(base: impl Into<String>, token: impl Into<String>) -> Self {
         let base_s = base.into().trim_end_matches('/').to_string();
-        let is_local = base_s.starts_with("http://127.0.0.1") || base_s.starts_with("http://localhost");
+        let is_local =
+            base_s.starts_with("http://127.0.0.1") || base_s.starts_with("http://localhost");
         let mut builder = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(6)))
             .http_status_as_error(false);
@@ -130,8 +135,8 @@ impl ApiClient {
             .body_mut()
             .read_to_string()
             .map_err(|e| format!("read {path}: {e}"))?;
-        let v: Value = serde_json::from_str(&txt)
-            .unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
+        let v: Value =
+            serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
         if status >= 400 {
             let msg = v
                 .get("error")
@@ -141,6 +146,15 @@ impl ApiClient {
             return Err(msg);
         }
         Ok(v)
+    }
+
+    /// `get_json` plus wall-clock round-trip latency in milliseconds
+    /// (request start to body fully read/parsed). Used for the header
+    /// LIVE-badge latency readout around the `/status` poll.
+    pub fn get_json_timed(&self, path: &str) -> Result<(Value, u64), String> {
+        let started = Instant::now();
+        let value = self.get_json(path)?;
+        Ok((value, started.elapsed().as_millis() as u64))
     }
 
     pub fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
@@ -156,12 +170,16 @@ impl ApiClient {
             .body_mut()
             .read_to_string()
             .map_err(|e| format!("read {path}: {e}"))?;
-        let v: Value = serde_json::from_str(&txt)
-            .unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
+        let v: Value =
+            serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
         if status >= 400 {
             let msg = v
                 .get("error")
-                .or_else(|| v.get("errors").and_then(|a| a.as_array()).and_then(|a| a.first()))
+                .or_else(|| {
+                    v.get("errors")
+                        .and_then(|a| a.as_array())
+                        .and_then(|a| a.first())
+                })
                 .and_then(|x| x.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("HTTP {status}"));
@@ -181,8 +199,8 @@ impl ApiClient {
             .body_mut()
             .read_to_string()
             .map_err(|e| format!("read {path}: {e}"))?;
-        let v: Value = serde_json::from_str(&txt)
-            .unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
+        let v: Value =
+            serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
         if status >= 400 {
             let msg = v
                 .get("error")
@@ -233,8 +251,10 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let Ok((mut sock, _)) = listener.accept() else { break };
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf);
                 let body = r#"{"ok":true}"#;
@@ -252,6 +272,10 @@ mod tests {
         assert!(old.differs_from(&new_base, "token-new"));
         let recreated = ApiClient::new(&new_base, "token-new");
         assert_eq!(recreated.get_json("/status").unwrap()["ok"], true);
+        let (timed, latency_ms) = recreated.get_json_timed("/status").unwrap();
+        assert_eq!(timed["ok"], true);
+        // Local stub: latency is measured, just sanity-bound it.
+        assert!(latency_ms < 5_000);
         server.join().unwrap();
     }
 }
