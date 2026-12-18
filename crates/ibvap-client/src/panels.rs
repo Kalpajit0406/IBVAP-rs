@@ -6,6 +6,7 @@ use crate::managers::{
     detect_cloudflared_path, qr_matrix, ExposeTarget, ServerManager, TunnelConfig, TunnelKind,
     TunnelManager,
 };
+use crate::icons::{self, Icon};
 use crate::theme;
 use eframe::egui::{
     self, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
@@ -441,8 +442,17 @@ pub struct UiState {
     pub preview_url: String,
     pub preview_label: String,
     pub preview_tex: Option<TextureHandle>,
-    pub monitor_tab: usize,
     pub confirm_remove: Option<i64>,
+    /// Monitor sidebar: show only non-informational alerts.
+    pub monitor_alarms_only: bool,
+    /// Monitor per-camera action menu: (camera id, screen anchor).
+    pub cam_menu: Option<(i64, Pos2)>,
+    pub cam_menu_just_opened: bool,
+    /// Monitor Streams picker popup anchor.
+    pub streams_menu: Option<Pos2>,
+    pub streams_menu_just_opened: bool,
+    /// Fence camera whose "Clear cam" confirmation is open.
+    pub confirm_clear_fences_cam: Option<i64>,
     pub thumb_cache: HashMap<String, Option<TextureHandle>>,
     pub stream_edit_id: Option<i64>,
     pub edit_stream_name: String,
@@ -577,8 +587,13 @@ impl Default for UiState {
             preview_url: String::new(),
             preview_label: String::new(),
             preview_tex: None,
-            monitor_tab: 0,
             confirm_remove: None,
+            monitor_alarms_only: false,
+            cam_menu: None,
+            cam_menu_just_opened: false,
+            streams_menu: None,
+            streams_menu_just_opened: false,
+            confirm_clear_fences_cam: None,
             thumb_cache: HashMap::new(),
             stream_edit_id: None,
             edit_stream_name: String::new(),
@@ -1550,56 +1565,68 @@ fn retrain_controls(
             );
         });
     }
-    if state.confirm_retrain {
-        let mut open = true;
-        egui::Window::new("Confirm Retraining")
-            .id(egui::Id::new("confirm_retrain_modal"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0_f32, theme::AMBER))
-                    .corner_radius(egui::CornerRadius::same(3))
-                    .inner_margin(egui::Margin::same(12)),
-            )
-            .show(ui.ctx(), |ui| {
-                ui.label(format!(
-                    "Start {} retraining{}? This can load the GPU for a long time.",
-                    state.retrain_mode,
-                    if state.retrain_dry_run {
-                        " (dry run)"
-                    } else {
-                        ""
-                    }
-                ));
-                theme::small_mono(ui, retrain_body(state).to_string());
-                ui.horizontal(|ui| {
-                    if ui.button("Start Training").clicked() {
-                        match api.post_json("/api/learn/retrain", &retrain_body(state)) {
-                            Ok(v) => {
-                                ok_toast(
-                                    state,
-                                    format!(
-                                        "Retrain started: {}",
-                                        v.get("script").and_then(|s| s.as_str()).unwrap_or("?")
-                                    ),
-                                );
-                                refresh = true;
-                            }
-                            Err(e) => err_toast(state, e),
+    refresh |= retrain_confirm_window(ui.ctx(), api, state);
+    refresh
+}
+
+/// Amber confirmation window for `POST /api/learn/retrain`; shared by the
+/// retrain forms and the Monitor sidebar's Build set / Retrain buttons.
+fn retrain_confirm_window(ctx: &egui::Context, api: &ApiClient, state: &mut UiState) -> bool {
+    let mut refresh = false;
+    if !state.confirm_retrain {
+        return false;
+    }
+    let mut open = true;
+    egui::Window::new("Confirm Retraining")
+        .id(egui::Id::new("confirm_retrain_modal"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .stroke(Stroke::new(1.0_f32, theme::AMBER))
+                .corner_radius(egui::CornerRadius::same(3))
+                .inner_margin(egui::Margin::same(12)),
+        )
+        .show(ctx, |ui| {
+            let what = if state.retrain_dry_run {
+                format!(
+                    "Build the {} training set (dry run)? Nothing is trained.",
+                    state.retrain_mode
+                )
+            } else {
+                format!(
+                    "Start {} retraining? This can load the GPU for a long time.",
+                    state.retrain_mode
+                )
+            };
+            ui.label(what);
+            theme::small_mono(ui, retrain_body(state).to_string());
+            ui.horizontal(|ui| {
+                if ui.button("Run").clicked() {
+                    match api.post_json("/api/learn/retrain", &retrain_body(state)) {
+                        Ok(v) => {
+                            ok_toast(
+                                state,
+                                format!(
+                                    "Retrain started: {}",
+                                    v.get("script").and_then(|s| s.as_str()).unwrap_or("?")
+                                ),
+                            );
+                            refresh = true;
                         }
-                        state.confirm_retrain = false;
+                        Err(e) => err_toast(state, format!("Retrain failed: {e}")),
                     }
-                    if ui.button("Cancel").clicked() {
-                        state.confirm_retrain = false;
-                    }
-                });
+                    state.confirm_retrain = false;
+                }
+                if ui.button("Cancel").clicked() {
+                    state.confirm_retrain = false;
+                }
             });
-        if !open {
-            state.confirm_retrain = false;
-        }
+        });
+    if !open {
+        state.confirm_retrain = false;
     }
     refresh
 }
@@ -1774,6 +1801,13 @@ fn draw_camera_tile(
         });
     });
     let (rect, resp) = ui.allocate_exact_size(tile_size, Sense::click());
+    if resp.secondary_clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            state.streams_menu = None;
+            state.cam_menu = Some((cam_id, pos));
+            state.cam_menu_just_opened = true;
+        }
+    }
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, egui::CornerRadius::same(3), theme::SURFACE);
     painter.rect_stroke(
@@ -1982,9 +2016,794 @@ fn load_fence_into_draft(state: &mut UiState, f: &Fence) {
                 .collect()
         })
         .unwrap_or_default();
-    d.active = false;
+    d.active = true;
     state.editing_fence_id = Some(f.id.clone());
     state.selected_fence_id = Some(f.id.clone());
+}
+
+// ── Monitor / Overview presentation helpers ───────────────────────────────
+
+/// Local `HH:MM:SS` for a Unix timestamp (`--:--:--` when absent).
+fn hms(ts: f64) -> String {
+    let secs = ts as i64;
+    if secs > 0 {
+        crate::format_clock(secs, crate::local_offset_secs()).0
+    } else {
+        "--:--:--".to_string()
+    }
+}
+
+/// Alert row title: category mapped to the reference's short operator label.
+fn alert_title(ev: &Value) -> String {
+    let category = ev["category"].as_str().unwrap_or("").to_ascii_lowercase();
+    let severity = ev["severity"].as_str().unwrap_or("Normal");
+    match category.as_str() {
+        "intrusion" | "breach" => "BREACH".into(),
+        "close_following" => "CLOSE FOLLOWING".into(),
+        "weapon" | "weapon_seen" => "WEAPON".into(),
+        "posture" | "aim" => "AIM POSTURE".into(),
+        "criminal" | "criminal_match" => "CRIMINAL SPOTTED".into(),
+        "plate" | "plate_bolo" | "anpr" => "PLATE".into(),
+        "risk" => {
+            let lvl = ev["details"]["level"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(severity);
+            lvl.to_uppercase()
+        }
+        "" => severity.to_uppercase(),
+        other => other.replace('_', " ").to_uppercase(),
+    }
+}
+
+/// One-line readable detail for an alert row, lifted from `details`.
+fn alert_detail(ev: &Value) -> String {
+    let d = &ev["details"];
+    let mut parts: Vec<String> = Vec::new();
+    for (key, label) in [
+        ("detail", ""),
+        ("fence_label", "fence"),
+        ("label", "label"),
+        ("plate", "plate"),
+        ("name", "name"),
+        ("class_name", "class"),
+        ("cls_name", "class"),
+        ("zone", "zone"),
+        ("kind", "kind"),
+        ("type", "type"),
+        ("event", "event"),
+        ("direction", "dir"),
+    ] {
+        if let Some(s) = d
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if label.is_empty() {
+                parts.push(s.to_string());
+            } else {
+                parts.push(format!("{label} {s}"));
+            }
+        }
+        if parts.len() >= 3 {
+            break;
+        }
+    }
+    if let Some(x) = d["elapsed_s"].as_f64() {
+        if x > 0.0 {
+            parts.push(format!("{x:.1}s"));
+        }
+    }
+    if parts.is_empty() {
+        format!("score {:.2}", ev["score"].as_f64().unwrap_or(0.0))
+    } else {
+        parts.join(" \u{00B7} ")
+    }
+}
+
+fn alert_icon(category: &str) -> Icon {
+    match category.to_ascii_lowercase().as_str() {
+        "intrusion" | "breach" | "close_following" => Icon::Fence,
+        "weapon" | "weapon_seen" | "posture" | "aim" => Icon::Target,
+        "plate" | "plate_bolo" | "anpr" => Icon::Car,
+        "criminal" | "criminal_match" | "face" => Icon::Face,
+        "risk" => Icon::Warn,
+        _ => Icon::Bell,
+    }
+}
+
+fn setting_num(x: f64) -> String {
+    if (x - x.round()).abs() < 1e-9 {
+        format!("{}", x.round() as i64)
+    } else {
+        format!("{x}")
+    }
+}
+
+/// Non-default fence behaviour summary shown in the fence list row.
+fn fence_settings_summary(f: &Fence) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if f.severity != "Critical" {
+        parts.push(f.severity.clone());
+    }
+    if f.loiter_after_s > 0.0 {
+        parts.push(format!("loiter {}s", setting_num(f.loiter_after_s)));
+    }
+    if !f.armed_from.is_empty() {
+        parts.push(format!("armed {}\u{2013}{}", f.armed_from, f.armed_to));
+    }
+    match f.inbound.as_str() {
+        "a2b" => parts.push("inbound A\u{2192}B".into()),
+        "b2a" => parts.push("inbound B\u{2192}A".into()),
+        _ => {}
+    }
+    if f.follow_window_s > 0.0 {
+        parts.push(format!("follow {}s", setting_num(f.follow_window_s)));
+    }
+    parts.join(" \u{00B7} ")
+}
+
+/// `CAM-xx` plus the device label when it adds information.
+fn cam_display_name(status: Option<&Value>, id: i64) -> String {
+    if let Some(devs) = status.and_then(|s| s.get("devices")).and_then(|d| d.as_array()) {
+        for d in devs {
+            let did = d["cam_id"].as_i64().or_else(|| d["id"].as_i64());
+            if did == Some(id) {
+                let n = d["label"]
+                    .as_str()
+                    .or_else(|| d["name"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !n.is_empty() && n != crate::cam_label(id) && n != format!("CAM-{id:02}") {
+                    return format!("{} \u{00B7} {n}", crate::cam_label(id));
+                }
+            }
+        }
+    }
+    crate::cam_label(id)
+}
+
+/// Whether `/status` reports an active breach on `cam` (per-camera map shape
+/// or the `meta[cam].breach` flag; the server has shipped both).
+fn status_cam_breaching(status: &Value, cam: i64) -> bool {
+    let key = cam.to_string();
+    if let Some(v) = status
+        .get("geofence")
+        .and_then(|g| g.get("active"))
+        .and_then(|a| a.get(&key))
+    {
+        match v {
+            Value::Object(m) => {
+                if m.values().any(|x| x.as_bool() == Some(true)) {
+                    return true;
+                }
+            }
+            Value::Bool(true) => return true,
+            _ => {}
+        }
+    }
+    status
+        .get("meta")
+        .and_then(|m| m.get(&key))
+        .and_then(|m| m.get("breach"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Reference `LearningSection._trainMsg`.
+fn train_message(lt: &Value) -> String {
+    let st = lt["state"].as_str().unwrap_or("idle");
+    match st {
+        "running" => {
+            let tail = lt["log_tail"]
+                .as_array()
+                .and_then(|a| a.last())
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            format!(
+                "training ({})\u{2026}  {tail}",
+                lt["mode"].as_str().unwrap_or("-")
+            )
+        }
+        "done" => {
+            if let Some(delta) = lt["delta"].as_f64() {
+                let d = delta * 100.0;
+                let name = lt["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| lt["mode"].as_str())
+                    .unwrap_or("?");
+                format!(
+                    "last: {name}  \u{0394} {}{:.1} mAP \u{2014} switch from Overview",
+                    if d >= 0.0 { "+" } else { "" },
+                    d
+                )
+            } else {
+                format!("last: {} done", lt["mode"].as_str().unwrap_or("-"))
+            }
+        }
+        "failed" => format!(
+            "last: {} failed ({})",
+            lt["mode"].as_str().unwrap_or("-"),
+            lt["reason"]
+                .as_str()
+                .or_else(|| lt["error"].as_str())
+                .unwrap_or("?")
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Popup menu row used by the Monitor camera and Streams menus: 16px glyph,
+/// 10px gap, 13px label, full-width click target with a light hover tint.
+fn monitor_menu_row(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    icon_color: Color32,
+    label: &str,
+    text_color: Color32,
+) -> egui::Response {
+    let row = egui::Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+        .inner_margin(egui::Margin {
+            left: 8,
+            right: 8,
+            top: 4,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.set_min_width(w);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                icons::icon(ui, icon, 16.0, icon_color);
+                ui.label(RichText::new(label).size(13.0).color(text_color));
+            });
+        })
+        .response;
+    let resp = row
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            resp.rect,
+            egui::CornerRadius::same(theme::RADIUS as u8),
+            theme::tint(Color32::WHITE, 0.05),
+        );
+    }
+    resp
+}
+
+/// Compact per-camera condition chip for the Monitor layout bar.
+#[allow(clippy::too_many_arguments)]
+fn cam_readout_chip(
+    ui: &mut egui::Ui,
+    cam_id: i64,
+    level: &str,
+    weapon: bool,
+    breach: bool,
+    persons: i64,
+    vehicles: i64,
+) -> egui::Response {
+    let c = if weapon || breach || level == "Critical" {
+        theme::RED
+    } else if level == "High" {
+        theme::AMBER
+    } else {
+        theme::GREEN
+    };
+    let tip = format!(
+        "{} \u{00B7} {}{}{} \u{00B7} P:{persons} V:{vehicles}\nClick for camera actions",
+        crate::cam_label(cam_id),
+        level.to_uppercase(),
+        if weapon { " \u{00B7} WEAPON" } else { "" },
+        if breach { " \u{00B7} BREACH" } else { "" },
+    );
+    let resp = egui::Frame::new()
+        .fill(theme::tint(c, if c == theme::GREEN { 0.08 } else { 0.20 }))
+        .stroke(Stroke::new(1.0_f32, theme::tint(c, 0.70)))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+        .inner_margin(egui::Margin {
+            left: 6,
+            right: 6,
+            top: 3,
+            bottom: 3,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label(theme::data_bold(format!("{:02}", cam_id + 1), 10.5, c));
+                if weapon {
+                    ui.add_space(3.0);
+                    icons::icon(ui, Icon::Target, 11.0, c);
+                }
+                if breach {
+                    ui.add_space(3.0);
+                    icons::icon(ui, Icon::Fence, 11.0, c);
+                }
+            });
+        })
+        .response;
+    resp.interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+}
+
+fn info_text(v: &Value) -> String {
+    match v {
+        Value::Null => "\u{2014}".into(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+// ── Monitor / Overview ────────────────────────────────────────────────────
+
+/// `HH:MM` (24-hour) validation for fence arming times.
+fn hhmm_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 5 || b[2] != b':' {
+        return false;
+    }
+    if !(b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[3].is_ascii_digit() && b[4].is_ascii_digit()) {
+        return false;
+    }
+    let hh = (b[0] - b'0') * 10 + (b[1] - b'0');
+    let mm = (b[3] - b'0') * 10 + (b[4] - b'0');
+    hh <= 23 && mm <= 59
+}
+
+/// Reference `FenceEditor.settingsError`: arming times must be set as a pair,
+/// each 24-hour `HH:MM`.
+fn fence_settings_error(d: &FenceDraft) -> Option<String> {
+    let from = d.armed_from.trim();
+    let to = d.armed_to.trim();
+    if from.is_empty() != to.is_empty() {
+        return Some("Set both arming times, or neither".into());
+    }
+    if !from.is_empty() && (!hhmm_ok(from) || !hhmm_ok(to)) {
+        return Some("Arming times must be 24-hour HH:MM".into());
+    }
+    None
+}
+
+/// Reference `FenceEditor._resetSettings`: back to the default fence settings.
+fn fence_reset_settings(state: &mut UiState) {
+    let d = &mut state.draft;
+    d.label = String::new();
+    d.severity = "Critical".into();
+    d.loiter_after_s = 0.0;
+    d.follow_window_s = 0.0;
+    d.armed_from = String::new();
+    d.armed_to = String::new();
+    d.inbound = String::new();
+}
+
+/// Seconds since midnight (UTC) parsed out of an ISO-8601 timestamp string.
+fn hms_from_iso(s: &str) -> Option<i64> {
+    let t = s.get(11..19)?;
+    let b = t.as_bytes();
+    if b.len() != 8 || b[2] != b':' || b[5] != b':' {
+        return None;
+    }
+    if !(b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[7].is_ascii_digit())
+    {
+        return None;
+    }
+    let hh: i64 = t[0..2].parse().ok()?;
+    let mm: i64 = t[3..5].parse().ok()?;
+    let ss: i64 = t[6..8].parse().ok()?;
+    Some(hh * 3600 + mm * 60 + ss)
+}
+
+/// Event time as Unix seconds (`ts`, else the clock part of `ts_utc`).
+fn event_time_secs(ev: &Value) -> f64 {
+    if let Some(t) = ev.get("ts").and_then(|v| v.as_f64()) {
+        if t > 0.0 {
+            return t;
+        }
+    }
+    ev.get("ts_utc")
+        .and_then(|v| v.as_str())
+        .and_then(hms_from_iso)
+        .map(|s| s as f64)
+        .unwrap_or(0.0)
+}
+
+/// `acked_at` as Unix seconds (or UTC seconds-of-day when only ISO is known).
+fn event_acked_at_secs(ev: &Value) -> Option<f64> {
+    let v = ev.get("acked_at")?;
+    if v.is_null() {
+        return None;
+    }
+    if let Some(t) = v.as_f64() {
+        return if t > 0.0 { Some(t) } else { None };
+    }
+    let s = v.as_str()?;
+    if s.trim().is_empty() {
+        return None;
+    }
+    Some(hms_from_iso(s).map(|x| x as f64).unwrap_or(0.0))
+}
+
+fn event_acknowledged(ev: &Value) -> bool {
+    ev.get("acked_by")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+}
+
+fn event_pending(ev: &Value) -> bool {
+    !event_acknowledged(ev)
+}
+
+/// Row accent colour for the Monitor alert log (reference `AlertKind` hues).
+fn alert_color(ev: &Value) -> Color32 {
+    let cat = ev["category"].as_str().unwrap_or("").to_ascii_lowercase();
+    let critical = ev["severity"]
+        .as_str()
+        .map(|s| s.eq_ignore_ascii_case("critical"))
+        .unwrap_or(false);
+    match cat.as_str() {
+        "intrusion" | "breach" | "weapon" | "weapon_seen" => theme::RED,
+        "posture" | "aim" => theme::AMBER,
+        "plate" | "anpr" | "plate_bolo" => theme::PLATE,
+        "face" | "criminal" | "criminal_match" => {
+            if critical {
+                theme::RED
+            } else {
+                theme::CYAN
+            }
+        }
+        "risk" => {
+            if critical {
+                theme::RED
+            } else {
+                theme::AMBER
+            }
+        }
+        _ => theme::CYAN,
+    }
+}
+
+/// Acknowledge every unacknowledged event (`POST /api/events/{id}/ack`).
+fn ack_pending_rows(api: &ApiClient, state: &mut UiState, events: Option<&Value>) -> bool {
+    let rows: Vec<Value> = events
+        .and_then(|v| v.get("events"))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter(|r| event_pending(r)).cloned().collect())
+        .unwrap_or_default();
+    let mut any = false;
+    let mut first_err: Option<String> = None;
+    for r in &rows {
+        let Some(id) = r
+            .get("event_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        match api.post_json(
+            &format!("/api/events/{id}/ack"),
+            &json!({ "operator": state.ack_operator, "note": state.ack_note }),
+        ) {
+            Ok(_) => any = true,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(e) => err_toast(state, e),
+        None if any => ok_toast(state, "Event acknowledged"),
+        None => {}
+    }
+    any
+}
+
+/// Small filled red `ACK` pill on a pending alert row.
+fn alert_ack_pill(ui: &mut egui::Ui) -> egui::Response {
+    let resp = egui::Frame::new()
+        .fill(theme::RED)
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+        .inner_margin(egui::Margin {
+            left: 6,
+            right: 6,
+            top: 1,
+            bottom: 1,
+        })
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(
+                RichText::new(theme::tracked("Ack"))
+                    .family(theme::bold_family())
+                    .size(9.0)
+                    .color(Color32::WHITE),
+            );
+        })
+        .response;
+    resp.interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// `ALL` / `ALARMS` filter pill on the alert-log bar.
+fn alert_filter_toggle(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
+    let text = RichText::new(theme::tracked(label))
+        .family(theme::bold_family())
+        .size(9.5)
+        .color(if on { theme::GREEN } else { theme::MUTED });
+    let btn = egui::Button::new(text)
+        .fill(if on {
+            theme::tint(theme::GREEN, 0.16)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(if on {
+            Stroke::new(1.0_f32, theme::GREEN)
+        } else {
+            Stroke::new(1.0_f32, theme::BORDER)
+        })
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Full-width 30px outlined sidebar button (`OutlinedButton` with expand).
+fn side_outline_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    accent: bool,
+) -> egui::Response {
+    let w = ui.available_width();
+    let (stroke_c, text_c) = if !enabled {
+        (theme::BORDER, theme::MUTED)
+    } else if accent {
+        (theme::AMBER, theme::AMBER)
+    } else {
+        (theme::BORDER, theme::TEXT)
+    };
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(w, 30.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let hovered = enabled && resp.hovered();
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        egui::CornerRadius::same(theme::RADIUS as u8),
+        if accent && enabled {
+            theme::tint(theme::AMBER, 0.12)
+        } else if hovered {
+            theme::tint(Color32::WHITE, 0.05)
+        } else {
+            Color32::TRANSPARENT
+        },
+    );
+    p.rect_stroke(
+        rect,
+        egui::CornerRadius::same(theme::RADIUS as u8),
+        Stroke::new(1.0_f32, stroke_c),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        egui::FontId::new(11.0, theme::bold_family()),
+        text_c,
+    );
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Equal-width segmented `Zone` / `Line` pill in the fence form.
+fn fence_kind_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    on: bool,
+    enabled: bool,
+    width: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(width, 30.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let p = ui.painter();
+    let fill = if on {
+        theme::GREEN
+    } else if enabled && resp.hovered() {
+        theme::RAISED
+    } else {
+        theme::SURFACE_ALT
+    };
+    p.rect(
+        rect,
+        egui::CornerRadius::same(theme::RADIUS as u8),
+        fill,
+        Stroke::new(1.0_f32, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        egui::FontId::new(11.0, theme::bold_family()),
+        if on { Color32::BLACK } else { theme::MUTED },
+    );
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Tiny keep / drop / background review button under a learning candidate.
+fn review_mini_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(29.0, 20.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        egui::CornerRadius::same(theme::RADIUS as u8),
+        if resp.hovered() {
+            theme::tint(color, 0.22)
+        } else {
+            Color32::TRANSPARENT
+        },
+    );
+    p.rect_stroke(
+        rect,
+        egui::CornerRadius::same(theme::RADIUS as u8),
+        Stroke::new(1.0_f32, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        egui::FontId::new(9.0, theme::bold_family()),
+        color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Model switcher chip used over the mosaic and on the Overview panel.
+fn model_chip_button(ui: &mut egui::Ui, chip: &ModelChip, switching: bool) -> egui::Response {
+    let (fill, stroke, fg) = if chip.active {
+        let c = if switching { theme::AMBER } else { theme::GREEN };
+        (c, Stroke::NONE, Color32::BLACK)
+    } else {
+        (
+            Color32::TRANSPARENT,
+            Stroke::new(1.0_f32, theme::BORDER),
+            theme::MUTED,
+        )
+    };
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 10,
+            top: 4,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(
+                    RichText::new(&chip.label)
+                        .family(theme::bold_family())
+                        .size(11.0)
+                        .color(fg),
+                );
+                if let Some(d) = chip.delta {
+                    let sign = if d >= 0.0 { "+" } else { "" };
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(0x22, 0xC5, 0x5E, 0x33))
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+                        .inner_margin(egui::Margin {
+                            left: 5,
+                            right: 5,
+                            top: 1,
+                            bottom: 1,
+                        })
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(
+                                RichText::new(format!("{sign}{:.1} mAP", d * 100.0))
+                                    .family(theme::bold_family())
+                                    .size(8.0)
+                                    .color(theme::GREEN),
+                            );
+                        });
+                }
+            });
+        })
+        .response;
+    let resp = resp
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !chip.active && resp.hovered() {
+        ui.painter().rect_filled(
+            resp.rect,
+            egui::CornerRadius::same(theme::RADIUS as u8),
+            theme::tint(Color32::WHITE, 0.06),
+        );
+    }
+    resp
+}
+
+/// Text action in the draw bar (`UNDO PT` / `SAVE` / `CANCEL`).
+fn draw_bar_action(ui: &mut egui::Ui, label: &str, enabled: bool, color: Color32) -> egui::Response {
+    let text = RichText::new(theme::tracked(label))
+        .family(theme::bold_family())
+        .size(10.0)
+        .color(if enabled { color } else { theme::FAINT });
+    if enabled {
+        ui.add(egui::Label::new(text).sense(Sense::click()))
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        ui.add(egui::Label::new(text))
+    }
+}
+
+/// Single-line truncated, letter-spaced alert title galley.
+fn alert_title_job(text: String, max_w: f32, color: Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text,
+        egui::FontId::new(10.0, theme::bold_family()),
+        color,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+    job
+}
+
+/// Up to two lines of alert detail, elided with an ellipsis.
+fn alert_detail_job(text: String, max_w: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple(
+        text,
+        egui::FontId::new(11.0, egui::FontFamily::Proportional),
+        theme::MUTED,
+        max_w,
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w,
+        max_rows: 2,
+        break_anywhere: true,
+        overflow_character: Some('\u{2026}'),
+    };
+    job
+}
+
+fn fallback_model_chips(status: Option<&Value>) -> Vec<ModelChip> {
+    let active = status
+        .and_then(|s| s.get("active_model"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    ["nano", "medium", "thermal"]
+        .iter()
+        .map(|n| ModelChip {
+            name: n.to_string(),
+            label: n.to_string(),
+            active: active.to_lowercase().contains(n),
+            delta: None,
+            is_ref: false,
+            body: json!({ "profile": n }),
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2000,36 +2819,44 @@ pub fn show_monitor(
     status: Option<&Value>,
     events: Option<&Value>,
     learn_pool: Option<&Value>,
+    error: Option<&str>,
 ) -> bool {
     let mut refresh_needed = false;
     if let Some(st) = status {
         set_active_breaches(state, st);
     }
+
+    // Inline "Remove stream?" confirmation (reference confirmAction dialog).
     if let Some(cid) = state.confirm_remove {
         theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "Remove CAM-{:02}? This deletes its stream configuration.",
-                        cid + 1
+                        "Remove {}? This deletes its stream configuration.",
+                        crate::cam_label(cid)
                     ))
-                    .color(theme::AMBER),
+                    .color(theme::AMBER)
+                    .size(12.0),
                 );
-                if ui.button("Confirm Remove").clicked() {
+                if theme::outline_button(ui, "Confirm Remove").clicked() {
                     match api.delete_json(&format!("/api/streams/{cid}")) {
                         Ok(_) => {
-                            ok_toast(state, format!("Removed CAM-{:02}", cid + 1));
+                            ok_toast(state, format!("{} removed.", crate::cam_label(cid)));
                             state.confirm_remove = None;
                             refresh_needed = true;
                         }
-                        Err(e) => err_toast(state, e),
+                        Err(e) => err_toast(
+                            state,
+                            format!("Could not remove {}: {e}", crate::cam_label(cid)),
+                        ),
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if theme::link_button(ui, "Cancel", theme::MUTED).clicked() {
                     state.confirm_remove = None;
                 }
             });
         });
+        ui.add_space(6.0);
     }
 
     let mosaic = status.and_then(|s| s.get("mosaic"));
@@ -2041,800 +2868,2397 @@ pub fn show_monitor(
         .and_then(|m| m["mains"].as_array())
         .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
         .unwrap_or_default();
+    let mut cam_ids: Vec<i64> = status
+        .and_then(|s| s.pointer("/mosaic/ids"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    if cam_ids.is_empty() {
+        cam_ids = feeds.keys().copied().collect();
+        cam_ids.sort_unstable();
+    }
 
-    // Right sidebar: Alerts, Fences, Quick Learning.
-    egui::SidePanel::right("monitor_sidebar")
-        .resizable(true)
-        .default_width(325.0)
-        .min_width(280.0)
+    // Right sidebar: Alert log, Virtual fences, Continuous learning.
+    let side = egui::SidePanel::right("monitor_sidebar")
+        .exact_width(344.0)
+        .resizable(false)
         .frame(
             egui::Frame::new()
                 .fill(theme::SURFACE)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                .inner_margin(egui::Margin::same(8)),
+                .inner_margin(egui::Margin::ZERO),
         )
         .show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (idx, label) in ["Alerts", "Fences", "Learning"].iter().enumerate() {
-                    if ui
-                        .selectable_label(state.monitor_tab == idx, *label)
-                        .clicked()
-                    {
-                        state.monitor_tab = idx;
-                    }
-                }
-            });
-            ui.separator();
             egui::ScrollArea::vertical()
                 .id_salt("monitor_side_scroll")
-                .show(ui, |ui| match state.monitor_tab {
-                    0 => {
-                        theme::section_header(ui, "Recent Alerts");
-                        if let Some(rows) = events.and_then(|v| v["events"].as_array()) {
-                            let unacked = rows
-                                .iter()
-                                .filter(|r| {
-                                    r["acked_by"].as_str().map(|s| s.is_empty()).unwrap_or(true)
-                                })
-                                .count();
-                            theme::small_mono(ui, format!("{unacked} unacknowledged"));
-                            for r in rows.iter().take(14) {
-                                let sev = r["severity"].as_str().unwrap_or("Normal");
-                                let id = r["event_id"].as_str().unwrap_or("");
-                                let acked = r["acked_by"]
-                                    .as_str()
-                                    .map(|s| !s.is_empty())
-                                    .unwrap_or(false);
-                                theme::card(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        theme::status_badge(ui, sev, theme::severity_color(sev));
-                                        ui.label(
-                                            RichText::new(
-                                                r["category"].as_str().unwrap_or("event"),
-                                            )
-                                            .strong()
-                                            .color(theme::TEXT),
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                theme::small_mono(
-                                                    ui,
-                                                    format!("cam {}", r["cam_id"]),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    ui.horizontal(|ui| {
-                                        if let Some(op) = r["acked_by"].as_str() {
-                                            if !op.is_empty() {
-                                                theme::small_mono(ui, format!("ACK {op}"));
-                                            }
-                                        }
-                                        if !acked && ui.small_button("Ack").clicked() {
-                                            match api.post_json(
-                                                &format!("/api/events/{id}/ack"),
-                                                &json!({
-                                                    "operator": state.ack_operator,
-                                                    "note": state.ack_note
-                                                }),
-                                            ) {
-                                                Ok(_) => {
-                                                    ok_toast(state, "Event acknowledged");
-                                                    refresh_needed = true;
-                                                }
-                                                Err(e) => err_toast(state, e),
-                                            }
-                                        }
-                                    });
-                                });
-                            }
-                        } else {
-                            theme::empty_state(ui, "No alerts yet");
-                        }
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    theme::section_header(ui, "Alert log");
+                    theme::divider(ui);
+                    refresh_needed |= monitor_alerts(ui, ctx, api, state, events);
+                    theme::divider(ui);
+                    theme::section_header(ui, "Virtual fences");
+                    theme::divider(ui);
+                    refresh_needed |= monitor_fences(ui, api, state, fences, &cam_ids, status);
+                    theme::divider(ui);
+                    theme::section_header(ui, "Continuous learning");
+                    theme::divider(ui);
+                    refresh_needed |= monitor_learning(ui, ctx, api, state, status, learn_pool);
+                });
+        });
+    let side_rect = side.response.rect;
+    ui.painter().vline(
+        side_rect.left(),
+        side_rect.y_range(),
+        Stroke::new(1.0_f32, theme::BORDER),
+    );
+
+    if status.is_none() {
+        refresh_needed |= crate::offline_card(ui, error);
+        return refresh_needed;
+    }
+
+    refresh_needed |= monitor_layout_bar(
+        ui,
+        api,
+        state,
+        feeds,
+        status,
+        &cam_ids,
+        &layout_mode,
+        &mains,
+    );
+    ui.add_space(6.0);
+    refresh_needed |= monitor_toolbar(ui, api, state, settings, status, &mains);
+    refresh_needed |= monitor_stage(
+        ui,
+        ctx,
+        api,
+        state,
+        feeds,
+        textures,
+        fences,
+        settings,
+        &cam_ids,
+        &layout_mode,
+        &mains,
+    );
+    if state.draft.active {
+        refresh_needed |= monitor_draw_bar(ui, api, state, fences);
+    }
+    refresh_needed |= monitor_popups(ctx, api, state, status, &cam_ids, &layout_mode, &mains);
+    refresh_needed
+}
+
+/// Alert-log section: ALL/ALARMS filter bar, ACK ALL, and the fixed-height
+/// scrolling list of event rows.
+fn monitor_alerts(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    api: &ApiClient,
+    state: &mut UiState,
+    events: Option<&Value>,
+) -> bool {
+    let mut refresh = false;
+    let all: Vec<Value> = events
+        .and_then(|v| v.get("events"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let pending_n = all.iter().filter(|e| event_pending(e)).count();
+
+    egui::Frame::new()
+        .fill(theme::SURFACE_ALT)
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 8,
+            top: 6,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if alert_filter_toggle(ui, "All", !state.monitor_alarms_only).clicked() {
+                    state.monitor_alarms_only = false;
+                }
+                if alert_filter_toggle(ui, "Alarms", state.monitor_alarms_only).clicked() {
+                    state.monitor_alarms_only = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pending_n > 0
+                        && theme::link_button(ui, &format!("Ack all ({pending_n})"), theme::RED)
+                            .clicked()
+                    {
+                        refresh |= ack_pending_rows(api, state, events);
                     }
-                    1 => {
-                        theme::section_header(ui, "Virtual Fences");
-                        ui.horizontal_wrapped(|ui| {
-                            let label = if state.draft.active {
-                                "Drawing: ON"
-                            } else {
-                                "Draw on tile"
-                            };
-                            if ui.selectable_label(state.draft.active, label).clicked() {
-                                state.draft.active = !state.draft.active;
-                                if !state.draft.active {
-                                    state.draft.points.clear();
-                                }
-                            }
-                            ui.label("Cam");
-                            ui.add(egui::DragValue::new(&mut state.draft.cam_id).range(0..=63));
-                            egui::ComboBox::from_id_salt("fence_kind")
-                                .selected_text(&state.draft.kind)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut state.draft.kind,
-                                        "polygon".into(),
-                                        "polygon",
-                                    );
-                                    ui.selectable_value(
-                                        &mut state.draft.kind,
-                                        "line".into(),
-                                        "line",
-                                    );
-                                });
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            theme::field_label(ui, "label");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.draft.label)
-                                    .desired_width(110.0),
-                            );
-                            egui::ComboBox::from_id_salt("fence_sev")
-                                .selected_text(&state.draft.severity)
-                                .show_ui(ui, |ui| {
-                                    for s in ["Info", "Low", "Medium", "High", "Critical"] {
-                                        ui.selectable_value(&mut state.draft.severity, s.into(), s);
-                                    }
-                                });
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            theme::field_label(ui, "direction");
-                            egui::ComboBox::from_id_salt("fence_dir")
-                                .selected_text(&state.draft.direction)
-                                .show_ui(ui, |ui| {
-                                    for d in ["a2b", "b2a", "both"] {
-                                        ui.selectable_value(
-                                            &mut state.draft.direction,
-                                            d.into(),
-                                            d,
-                                        );
-                                    }
-                                });
-                            theme::field_label(ui, "inbound");
-                            egui::ComboBox::from_id_salt("fence_inbound")
-                                .selected_text(if state.draft.inbound.is_empty() {
-                                    "(unset)"
+                });
+            });
+        });
+
+    let rows: Vec<Value> = all
+        .iter()
+        .filter(|e| {
+            !state.monitor_alarms_only
+                || !e["severity"]
+                    .as_str()
+                    .map(|s| s.eq_ignore_ascii_case("info"))
+                    .unwrap_or(false)
+        })
+        .take(14)
+        .cloned()
+        .collect();
+
+    let avail_w = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(avail_w, 280.0),
+        Layout::top_down(Align::Min),
+        |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("monitor_alerts_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if rows.is_empty() {
+                        ui.add_space(30.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(if state.monitor_alarms_only {
+                                    "No alarms."
                                 } else {
-                                    &state.draft.inbound
+                                    "No alerts yet."
                                 })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut state.draft.inbound,
-                                        String::new(),
-                                        "(unset)",
-                                    );
-                                    for d in ["a2b", "b2a"] {
-                                        ui.selectable_value(&mut state.draft.inbound, d.into(), d);
-                                    }
-                                });
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            theme::field_label(ui, "targets");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.draft.targets)
-                                    .hint_text("any | person,vehicle")
-                                    .desired_width(140.0),
+                                .size(12.0)
+                                .color(theme::MUTED),
                             );
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            theme::field_label(ui, "loiter s");
-                            ui.add(
-                                egui::DragValue::new(&mut state.draft.loiter_after_s)
-                                    .range(0.0..=86400.0),
-                            );
-                            theme::field_label(ui, "follow s");
-                            ui.add(
-                                egui::DragValue::new(&mut state.draft.follow_window_s)
-                                    .range(0.0..=600.0),
-                            );
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            theme::field_label(ui, "armed from");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.draft.armed_from)
-                                    .hint_text("HH:MM")
-                                    .desired_width(56.0),
-                            );
-                            theme::field_label(ui, "to");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.draft.armed_to)
-                                    .hint_text("HH:MM")
-                                    .desired_width(56.0),
-                            );
-                        });
-                        if let Some(eid) = &state.editing_fence_id {
-                            theme::status_badge(
-                                ui,
-                                &format!("EDITING {eid}"),
-                                theme::AMBER,
-                            );
+                    }
+                    for (i, ev) in rows.iter().enumerate() {
+                        if i > 0 {
+                            theme::divider(ui);
                         }
-                        ui.horizontal_wrapped(|ui| {
-                            theme::small_mono(
-                                ui,
-                                format!("{} points", state.draft.points.len()),
-                            );
-                            if ui
-                                .add_enabled(
-                                    !state.draft.points.is_empty(),
-                                    egui::Button::new("Undo Last Point").small(),
-                                )
-                                .clicked()
-                            {
-                                state.draft.points.pop();
-                            }
-                            if ui.small_button("Clear points").clicked() {
-                                state.draft.points.clear();
-                            }
-                            if ui.small_button("Cancel Draft").clicked() {
-                                state.draft.points.clear();
-                                state.draft.active = false;
-                                state.editing_fence_id = None;
-                            }
-                            let min_pts = if state.draft.kind == "line" { 2 } else { 3 };
-                            if ui
-                                .add_enabled(
-                                    state.draft.points.len() >= min_pts,
-                                    egui::Button::new("Save Fence"),
-                                )
-                                .clicked()
-                            {
-                                refresh_needed |= save_fences(api, fences, state);
-                            }
-                        });
-                        ui.separator();
-                        theme::field_label(ui, "configured fences");
-                        if fences.is_empty() {
-                            theme::empty_state(ui, "No fences configured");
-                        }
-                        for f in fences {
-                            let selected = state.selected_fence_id.as_deref() == Some(f.id.as_str());
-                            theme::card(ui, |ui| {
+                        let pending = event_pending(ev);
+                        let acked = event_acknowledged(ev);
+                        let col = alert_color(ev);
+                        let sev = ev["severity"].as_str().unwrap_or("");
+                        let bar_col = if sev.is_empty()
+                            || sev.eq_ignore_ascii_case("info")
+                            || sev.eq_ignore_ascii_case("normal")
+                        {
+                            Color32::TRANSPARENT
+                        } else {
+                            col
+                        };
+                        let icon_col = if sev.is_empty() { theme::MUTED } else { col };
+                        let ev_id = ev["event_id"].as_str().unwrap_or("").to_string();
+                        let acked_at = event_acked_at_secs(ev);
+                        let cam = ev["cam_id"].as_i64().unwrap_or(0);
+                        let title = alert_title(ev);
+                        let detail = alert_detail(ev);
+                        let time = hms(event_time_secs(ev));
+                        let snap = crate::snapshot_url_for_event(ev);
+                        let cat = ev["category"].as_str().unwrap_or("").to_string();
+                        let fill = if pending {
+                            theme::tint(theme::RED, 0.10)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let row = egui::Frame::new()
+                            .fill(fill)
+                            .inner_margin(egui::Margin {
+                                left: 10,
+                                right: 10,
+                                top: 7,
+                                bottom: 7,
+                            })
+                            .show(ui, |ui| {
+                                let inner_w = ui.available_width();
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    icons::icon(ui, alert_icon(&cat), 13.0, icon_col);
+                                    ui.add_space(6.0);
+                                    let cam_txt = crate::cam_label(cam);
+                                    let cam_w = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            cam_txt.clone(),
+                                            egui::FontId::new(11.0, theme::mono_bold_family()),
+                                            theme::TEXT,
+                                        )
+                                        .size()
+                                        .x;
                                     ui.label(
-                                        RichText::new(format!("[CAM-{:02}] {}", f.cam_id + 1, f.label))
-                                            .strong()
+                                        RichText::new(cam_txt)
+                                            .family(theme::mono_bold_family())
+                                            .size(11.0)
                                             .color(theme::TEXT),
                                     );
-                                    theme::status_badge(
-                                        ui,
-                                        &f.severity,
-                                        theme::severity_color(&f.severity),
+                                    ui.add_space(7.0);
+                                    let right_w = 50.0 + 6.0 + if pending { 42.0 } else { 22.0 };
+                                    let title_max =
+                                        (inner_w - 13.0 - 6.0 - cam_w - 7.0 - right_w).max(24.0);
+                                    let (t_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(title_max, 16.0),
+                                        Sense::hover(),
                                     );
-                                    if state.active_breaches.get(&f.id).copied().unwrap_or(false) {
-                                        theme::status_badge(ui, "BREACH", theme::RED);
-                                    }
-                                    if !f.enabled {
-                                        theme::status_badge(ui, "DISABLED", theme::MUTED);
-                                    }
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if ui.small_button("Delete").clicked() {
-                                                match api
-                                                    .delete_json(&format!("/api/fences/{}", f.id))
-                                                {
+                                    let galley = ui.painter().layout_job(alert_title_job(
+                                        theme::tracked(&title),
+                                        title_max,
+                                        col,
+                                    ));
+                                    let ty = t_rect.center().y - galley.size().y * 0.5;
+                                    ui.painter().galley(
+                                        egui::pos2(t_rect.left(), ty),
+                                        galley,
+                                        col,
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.add_space(8.0);
+                                        if pending {
+                                            if alert_ack_pill(ui).clicked() {
+                                                match api.post_json(
+                                                    &format!("/api/events/{ev_id}/ack"),
+                                                    &json!({
+                                                        "operator": state.ack_operator,
+                                                        "note": state.ack_note
+                                                    }),
+                                                ) {
                                                     Ok(_) => {
-                                                        ok_toast(state, "Fence deleted");
-                                                        if state.editing_fence_id.as_deref()
-                                                            == Some(f.id.as_str())
-                                                        {
-                                                            state.editing_fence_id = None;
-                                                        }
-                                                        refresh_needed = true;
+                                                        ok_toast(state, "Event acknowledged");
+                                                        refresh = true;
                                                     }
                                                     Err(e) => err_toast(state, e),
                                                 }
                                             }
-                                            if ui.small_button("Edit").clicked() {
-                                                load_fence_into_draft(state, f);
-                                                ok_toast(
-                                                    state,
-                                                    "Fence loaded into editor — Save Fence writes it back",
-                                                );
+                                            ui.add_space(6.0);
+                                        } else if acked {
+                                            let ic = icons::icon(ui, Icon::Check, 12.0, theme::FAINT);
+                                            if let Some(t) = acked_at {
+                                                ic.on_hover_text(format!(
+                                                    "Acknowledged {}",
+                                                    hms(t)
+                                                ));
                                             }
-                                            if ui
-                                                .selectable_label(selected, "Inspect")
-                                                .clicked()
-                                            {
-                                                state.selected_fence_id = if selected {
-                                                    None
-                                                } else {
-                                                    Some(f.id.clone())
-                                                };
-                                            }
-                                        },
-                                    );
+                                            ui.add_space(6.0);
+                                        }
+                                        ui.label(theme::data(time, 10.0, theme::MUTED));
+                                    });
                                 });
-                                ui.horizontal_wrapped(|ui| {
-                                    let mut enabled = f.enabled;
-                                    if ui.checkbox(&mut enabled, "enabled").changed() {
-                                        let payload = fence_toggle_payload(
-                                            &fence_values(fences),
-                                            &f.id,
-                                            enabled,
-                                        );
-                                        refresh_needed |= post_fences(
-                                            api,
-                                            state,
-                                            &payload,
-                                            if enabled {
-                                                "Fence enabled"
-                                            } else {
-                                                "Fence disabled"
-                                            },
-                                        );
-                                    }
-                                    theme::small_mono(
-                                        ui,
-                                        format!(
-                                            "{} | {} | {} targets | {} pts",
-                                            f.kind,
-                                            f.direction,
-                                            f.targets.join("+"),
-                                            f.points.len()
-                                        ),
+                                if !detail.is_empty() {
+                                    ui.add_space(2.0);
+                                    let dw = (inner_w - 19.0).max(40.0);
+                                    let galley = ui
+                                        .painter()
+                                        .layout_job(alert_detail_job(detail, dw));
+                                    let h = galley.size().y;
+                                    let (drect, _) = ui
+                                        .allocate_exact_size(egui::vec2(inner_w, h), Sense::hover());
+                                    ui.painter().galley(
+                                        egui::pos2(drect.left() + 19.0, drect.top()),
+                                        galley,
+                                        theme::MUTED,
                                     );
-                                });
-                                if selected {
-                                    let pretty = serde_json::to_value(f)
-                                        .ok()
-                                        .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                                        .unwrap_or_default();
-                                    egui::ScrollArea::vertical()
-                                        .id_salt(format!("fence_inspect_{}", f.id))
-                                        .max_height(170.0)
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(pretty)
-                                                    .monospace()
-                                                    .size(10.5)
-                                                    .color(theme::MUTED),
-                                            );
-                                        });
                                 }
-                            });
-                        }
-                    }
-                    _ => {
-                        theme::section_header(ui, "Quick Learning");
-                        refresh_needed |= calibration_controls(ui, api, state);
-                        ui.separator();
-                        refresh_needed |= retrain_controls(ui, api, state, true);
-                        ui.separator();
-                        show_train_status(ui, status);
-                        if let Some(pool) = learn_pool {
-                            ui.separator();
-                            let n = pool["items"].as_array().map(|a| a.len()).unwrap_or(0);
-                            let pending = pool["counts"]["pending"].as_u64().unwrap_or(0);
-                            theme::small_mono(
-                                ui,
-                                format!("Review pool: {n} items ({pending} pending)"),
+                                if let Some(url) = snap.as_deref() {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(19.0);
+                                        let r =
+                                            thumb(ui, ctx, api, state, url, egui::vec2(156.0, 88.0));
+                                        if r.clicked() {
+                                            open_preview(
+                                                ctx,
+                                                api,
+                                                state,
+                                                url,
+                                                url.rsplit('/').next().unwrap_or("snapshot"),
+                                            );
+                                        }
+                                    });
+                                }
+                            })
+                            .response;
+                        if bar_col != Color32::TRANSPARENT {
+                            let r = egui::Rect::from_min_size(
+                                row.rect.min,
+                                egui::vec2(3.0, row.rect.height()),
                             );
-                            if let Some(st) = status {
-                                let kept = st
-                                    .pointer("/learning/harvester/kept")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                let pend = st
-                                    .pointer("/learning/harvester/pending")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                theme::small_mono(
-                                    ui,
-                                    format!("Harvester kept={kept} pending={pend}"),
-                                );
-                            }
-                            theme::small_mono(ui, "Open Settings for box review.");
+                            ui.painter().rect_filled(r, 0.0, bar_col);
                         }
                     }
                 });
-        });
+        },
+    );
+    refresh
+}
 
-    // Stage header.
-    ui.horizontal_wrapped(|ui| {
-        theme::section_header(ui, "Live Mosaic");
-        if ui.selectable_label(layout_mode == "grid", "Grid").clicked() {
-            refresh_needed |= apply_layout(api, state, "grid", &mains);
-        }
-        if ui
-            .selectable_label(layout_mode == "focus", "Focus")
-            .clicked()
-        {
-            refresh_needed |= apply_layout(api, state, "focus", &mains);
-        }
-        theme::small_mono(ui, format!("pinned {}/4", mains.len()));
-        ui.separator();
-        ui.checkbox(&mut settings.show_fences, "Fences");
-        ui.checkbox(&mut settings.show_trails, "Trails");
-        ui.checkbox(&mut settings.show_skeletons, "Skeletons");
-        if ui
-            .selectable_label(state.draft.active, "Draw Fence")
-            .clicked()
-        {
-            state.draft.active = !state.draft.active;
-            if !state.draft.active {
-                state.draft.points.clear();
-            }
-            if state.draft.active {
-                state.monitor_tab = 1;
-            }
-        }
-    });
-    // Inline model switcher chips above the mosaic.
-    if status.is_some() {
-        refresh_cached_models(api, state);
-    }
-    let chips: Vec<ModelChip> = match &state.cached_models {
-        Some(m) => model_chips(m),
-        None => {
-            let active = status
-                .and_then(|s| s.get("active_model"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            ["nano", "medium", "thermal"]
-                .iter()
-                .map(|n| ModelChip {
-                    name: n.to_string(),
-                    label: n.to_string(),
-                    active: active.to_lowercase().contains(n),
-                    delta: None,
-                    is_ref: false,
-                    body: json!({ "profile": n }),
-                })
-                .collect()
-        }
-    };
-    if !chips.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            theme::field_label(ui, "model");
-            for chip in &chips {
-                let mut text = chip.label.clone();
-                if let Some(d) = chip.delta {
-                    text.push_str(&format!(" ({d:+.3} mAP)"));
-                }
-                if chip.active {
-                    theme::status_badge(ui, &format!("● {text}"), theme::GREEN);
-                } else if ui.selectable_label(false, text).clicked() {
-                    match api.post_json("/api/switch-model", &chip.body) {
-                        Ok(_) => {
-                            ok_toast(state, format!("Switching model to {}", chip.name));
-                            state.cached_models_at = None;
-                            refresh_needed = true;
-                        }
-                        Err(e) => err_toast(state, e),
-                    }
-                }
-            }
-        });
-    }
-    if state.draft.active {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Fence drawing active for CAM-{:02} — click target tile to add vertices ({} pts).",
-                    state.draft.cam_id + 1,
-                    state.draft.points.len()
-                ))
-                .color(theme::AMBER)
-                .size(11.5),
-            );
-            if ui
-                .add_enabled(
-                    !state.draft.points.is_empty(),
-                    egui::Button::new("Undo Last Point").small(),
-                )
-                .clicked()
-            {
-                state.draft.points.pop();
-            }
-            if ui.small_button("Cancel Draft").clicked() {
-                state.draft.points.clear();
-                state.draft.active = false;
-                state.editing_fence_id = None;
-            }
-        });
-    }
-    ui.separator();
-    if feeds.is_empty() {
-        theme::empty_state(
-            ui,
-            "Waiting for live frames on /ws/live — configure streams in Cameras or start the server.",
+/// Streams picker, per-camera action menu and their outside-click / Escape
+/// dismissal (mirrors the header backend menu pattern).
+fn monitor_popups(
+    ctx: &egui::Context,
+    api: &ApiClient,
+    state: &mut UiState,
+    status: Option<&Value>,
+    cam_ids: &[i64],
+    layout_mode: &str,
+    mains: &[i64],
+) -> bool {
+    let mut refresh = false;
+    let screen = ctx.screen_rect();
+
+    // ── Streams picker ────────────────────────────────────────────────
+    if let Some(pos) = state.streams_menu {
+        let just_opened = state.streams_menu_just_opened;
+        state.streams_menu_just_opened = false;
+        let p = egui::pos2(
+            pos.x.clamp(8.0, (screen.right() - 232.0).max(8.0)),
+            pos.y.min((screen.bottom() - 340.0).max(8.0)),
         );
-        return refresh_needed;
-    }
-    let mut cam_ids: Vec<i64> = feeds.keys().copied().collect();
-    cam_ids.sort();
-    let avail = ui.available_size();
-    egui::ScrollArea::vertical()
-        .id_salt("mosaic_stage_scroll")
-        .show(ui, |ui| {
-            if layout_mode == "focus" && !mains.is_empty() {
-                let main_ids: Vec<i64> = mains
-                    .iter()
-                    .copied()
-                    .filter(|c| feeds.contains_key(c))
-                    .collect();
-                let rest_ids: Vec<i64> = cam_ids
-                    .iter()
-                    .copied()
-                    .filter(|c| !main_ids.contains(c))
-                    .collect();
-                let strip_w = if rest_ids.is_empty() { 0.0 } else { 190.0 };
-                let main_w = (ui.available_width() - strip_w - 12.0).max(260.0);
-                let mcols = if main_ids.len() <= 1 { 1 } else { 2 };
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_max_width(main_w);
-                        egui::Grid::new("focus_mains_grid")
-                            .spacing([6.0, 6.0])
-                            .show(ui, |ui| {
-                                for (i, cid) in main_ids.iter().enumerate() {
-                                    let tw = (main_w - if mcols == 2 { 6.0 } else { 0.0 })
-                                        / mcols as f32;
-                                    let th = (tw * 9.0 / 16.0).max(150.0);
-                                    let feed = feeds.get(cid);
-                                    let cell_w = ui.available_width().min(tw);
-                                    refresh_needed |= draw_camera_tile(
-                                        ui,
-                                        ctx,
-                                        *cid,
-                                        feed,
-                                        fences,
-                                        settings,
-                                        state,
-                                        api,
-                                        textures,
-                                        Vec2::new(cell_w, cell_w * 9.0 / 16.0),
-                                        &layout_mode,
-                                        &mains,
-                                    );
-                                    let _ = th;
-                                    if (i + 1) % mcols == 0 {
-                                        ui.end_row();
-                                    }
-                                }
-                            });
+        let area = egui::Area::new(egui::Id::new("monitor_streams_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(p)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x1E, 0x29, 0x3B))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+                    .inner_margin(egui::Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.set_min_width(214.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new(theme::tracked("Choose a camera"))
+                                .family(theme::bold_family())
+                                .size(10.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(2.0);
+                        for &id in cam_ids {
+                            let name = cam_display_name(status, id);
+                            if monitor_menu_row(ui, Icon::Camera, theme::MUTED, &name, theme::TEXT)
+                                .clicked()
+                            {
+                                state.streams_menu = None;
+                                state.cam_menu = Some((id, p));
+                                state.cam_menu_just_opened = true;
+                            }
+                        }
                     });
-                    if !rest_ids.is_empty() {
-                        ui.vertical(|ui| {
-                            ui.set_width(strip_w.min(ui.available_width()).max(130.0));
-                            for cid in &rest_ids {
-                                let feed = feeds.get(cid);
-                                let sw = ui.available_width().min(strip_w.max(130.0));
-                                refresh_needed |= draw_camera_tile(
+            });
+        if state.streams_menu.is_some() {
+            let pointer = ctx.input(|i| i.pointer.interact_pos());
+            let over = pointer
+                .map(|q| area.response.rect.contains(q))
+                .unwrap_or(false);
+            let pressed = ctx.input(|i| i.pointer.any_pressed());
+            let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if escaped || (!just_opened && pressed && !over) {
+                state.streams_menu = None;
+            }
+        }
+    }
+
+    // ── Per-camera action menu ─────────────────────────────────────────
+    if let Some((id, pos)) = state.cam_menu {
+        if !cam_ids.contains(&id) {
+            state.cam_menu = None;
+        } else {
+            let just_opened = state.cam_menu_just_opened;
+            state.cam_menu_just_opened = false;
+            let p = egui::pos2(
+                pos.x.clamp(8.0, (screen.right() - 232.0).max(8.0)),
+                pos.y.min((screen.bottom() - 240.0).max(8.0)),
+            );
+            let mut action: Option<&'static str> = None;
+            let area = egui::Area::new(egui::Id::new("monitor_cam_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(p)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0x1E, 0x29, 0x3B))
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+                        .inner_margin(egui::Margin::same(4))
+                        .show(ui, |ui| {
+                            ui.set_min_width(214.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let head = cam_display_name(status, id);
+                            ui.label(
+                                RichText::new(theme::tracked(&head))
+                                    .family(theme::bold_family())
+                                    .size(10.0)
+                                    .color(theme::MUTED),
+                            );
+                            ui.add_space(2.0);
+                            if layout_mode == "focus" {
+                                let pin_label = if mains.contains(&id) {
+                                    "Remove from mains"
+                                } else {
+                                    "Show as main"
+                                };
+                                if monitor_menu_row(
                                     ui,
-                                    ctx,
-                                    *cid,
-                                    feed,
-                                    fences,
-                                    settings,
-                                    state,
-                                    api,
-                                    textures,
-                                    Vec2::new(sw, sw * 9.0 / 16.0),
-                                    &layout_mode,
-                                    &mains,
-                                );
+                                    Icon::Target,
+                                    theme::MUTED,
+                                    pin_label,
+                                    theme::TEXT,
+                                )
+                                .clicked()
+                                {
+                                    action = Some("pin");
+                                }
+                                if monitor_menu_row(
+                                    ui,
+                                    Icon::Sync,
+                                    theme::MUTED,
+                                    "Reconnect",
+                                    theme::TEXT,
+                                )
+                                .clicked()
+                                {
+                                    action = Some("reconnect");
+                                }
+                                ui.add_space(2.0);
+                                theme::divider(ui);
+                                ui.add_space(2.0);
+                            }
+                            if monitor_menu_row(
+                                ui,
+                                Icon::Trash,
+                                theme::RED,
+                                "Remove stream\u{2026}",
+                                theme::RED,
+                            )
+                            .clicked()
+                            {
+                                action = Some("remove");
                             }
                         });
+                });
+            match action {
+                Some("pin") => {
+                    refresh |= toggle_pin(api, state, "focus", mains, id);
+                    state.cam_menu = None;
+                }
+                Some("reconnect") => {
+                    match api.post_json(&format!("/api/reconnect/{id}"), &json!({})) {
+                        Ok(_) => {
+                            ok_toast(state, format!("{} reconnect requested.", crate::cam_label(id)));
+                            refresh = true;
+                        }
+                        Err(e) => err_toast(state, format!("Reconnect failed: {e}")),
+                    }
+                    state.cam_menu = None;
+                }
+                Some("remove") => {
+                    state.confirm_remove = Some(id);
+                    state.cam_menu = None;
+                }
+                _ => {
+                    let pointer = ctx.input(|i| i.pointer.interact_pos());
+                    let over = pointer
+                        .map(|q| area.response.rect.contains(q))
+                        .unwrap_or(false);
+                    let pressed = ctx.input(|i| i.pointer.any_pressed());
+                    let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    if escaped || (!just_opened && pressed && !over) {
+                        state.cam_menu = None;
+                    }
+                }
+            }
+        }
+    }
+    refresh
+}
+
+/// Full-width single-line text field at 12px proportional.
+fn full_text_edit(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Response {
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, 24.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .font(egui::FontId::new(12.0, egui::FontFamily::Proportional))
+                    .hint_text(hint)
+                    .desired_width(w),
+            )
+        },
+    )
+    .inner
+}
+
+fn target_label(t: &str) -> String {
+    match t.trim().to_ascii_lowercase().as_str() {
+        "" | "any" => "Any target".into(),
+        "person" => "Person only".into(),
+        "vehicle" => "Vehicle only".into(),
+        other => other.to_string(),
+    }
+}
+
+/// 30px outlined button placed in an equal-width split row.
+fn side_button_in_row(
+    ui: &mut egui::Ui,
+    w: f32,
+    label: &str,
+    enabled: bool,
+    accent: bool,
+) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, 30.0),
+        Layout::left_to_right(Align::Center),
+        |ui| side_outline_button(ui, label, enabled, accent),
+    )
+    .inner
+}
+
+fn push_job_section(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+) {
+    let start = job.text.len();
+    job.text.push_str(text);
+    let end = job.text.len();
+    job.sections.push(egui::text::LayoutSection {
+        leading_space: 0.0,
+        byte_range: start..end,
+        format: egui::text::TextFormat::simple(font, color),
+    });
+}
+
+/// One-line rich label for a fence list row: `CAM-xx · label  zone  summary`.
+fn fence_row_job(f: &Fence, summary: &str, max_w: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    push_job_section(
+        &mut job,
+        &format!("{} ", crate::cam_label(f.cam_id)),
+        egui::FontId::new(11.0, theme::mono_bold_family()),
+        Color32::from_rgb(0x94, 0xA3, 0xB8),
+    );
+    let label = f.label.trim();
+    if !label.is_empty() {
+        push_job_section(
+            &mut job,
+            &format!("\u{00B7} {label} "),
+            egui::FontId::new(11.0, egui::FontFamily::Proportional),
+            theme::TEXT,
+        );
+    }
+    let kind_txt = if f.kind == "line" {
+        if f.points.len() > 2 {
+            format!("line \u{00B7} {} seg", f.points.len() - 1)
+        } else {
+            "line".to_string()
+        }
+    } else {
+        "zone".to_string()
+    };
+    push_job_section(
+        &mut job,
+        &kind_txt,
+        egui::FontId::new(9.0, theme::bold_family()),
+        theme::CYAN,
+    );
+    if !summary.is_empty() {
+        push_job_section(
+            &mut job,
+            &format!("  {summary}"),
+            egui::FontId::new(9.0, egui::FontFamily::Proportional),
+            theme::MUTED,
+        );
+    }
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+    job
+}
+
+/// Virtual-fences sidebar section: draw/edit form, save / clear controls and
+/// the configured-fence list.
+fn monitor_fences(
+    ui: &mut egui::Ui,
+    api: &ApiClient,
+    state: &mut UiState,
+    fences: &[Fence],
+    cam_ids: &[i64],
+    status: Option<&Value>,
+) -> bool {
+    let _ = status;
+    let mut refresh = false;
+    let mut cams: Vec<i64> = cam_ids.to_vec();
+    if cams.is_empty() {
+        cams.push(state.draft.cam_id);
+    }
+    if !cams.contains(&state.draft.cam_id) {
+        state.draft.cam_id = cams[0];
+    }
+
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 10,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            // ── camera picker ─────────────────────────────────────────
+            let cam_txt = crate::cam_label(state.draft.cam_id);
+            ui.add_enabled_ui(!state.draft.active, |ui| {
+                egui::ComboBox::from_id_salt("fence_cam")
+                    .width(ui.available_width())
+                    .selected_text(&cam_txt)
+                    .show_ui(ui, |ui| {
+                        for &c in &cams {
+                            ui.selectable_value(
+                                &mut state.draft.cam_id,
+                                c,
+                                crate::cam_label(c),
+                            );
+                        }
+                    });
+            });
+
+            // ── zone / line kind pills ────────────────────────────────
+            ui.add_space(8.0);
+            let enabled_form = !state.draft.active;
+            let half = ((ui.available_width() - 4.0) / 2.0).max(40.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let is_line = state.draft.kind == "line";
+                if fence_kind_pill(ui, "Zone", !is_line, enabled_form, half).clicked()
+                    && enabled_form
+                {
+                    state.draft.kind = "polygon".into();
+                }
+                if fence_kind_pill(ui, "Line", is_line, enabled_form, half).clicked()
+                    && enabled_form
+                {
+                    state.draft.kind = "line".into();
+                }
+            });
+
+            // ── targets ───────────────────────────────────────────────
+            ui.add_space(8.0);
+            theme::field_label(ui, "Targets");
+            ui.add_space(3.0);
+            let targets_txt = target_label(&state.draft.targets);
+            egui::ComboBox::from_id_salt("fence_targets")
+                .width(ui.available_width())
+                .selected_text(targets_txt)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.draft.targets, "any".into(), "Any target");
+                    ui.selectable_value(
+                        &mut state.draft.targets,
+                        "person".into(),
+                        "Person only",
+                    );
+                    ui.selectable_value(
+                        &mut state.draft.targets,
+                        "vehicle".into(),
+                        "Vehicle only",
+                    );
+                });
+
+            // ── line-only direction ───────────────────────────────────
+            let is_line = state.draft.kind == "line";
+            if is_line {
+                ui.add_space(8.0);
+                theme::field_label(ui, "Direction");
+                ui.add_space(3.0);
+                let dir_txt = match state.draft.direction.as_str() {
+                    "a2b" => "Cross A \u{2192} B",
+                    "b2a" => "Cross B \u{2192} A",
+                    _ => "Cross either way",
+                };
+                egui::ComboBox::from_id_salt("fence_dir2")
+                    .width(ui.available_width())
+                    .selected_text(dir_txt)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.draft.direction,
+                            "both".into(),
+                            "Cross either way",
+                        );
+                        ui.selectable_value(
+                            &mut state.draft.direction,
+                            "a2b".into(),
+                            "Cross A \u{2192} B",
+                        );
+                        ui.selectable_value(
+                            &mut state.draft.direction,
+                            "b2a".into(),
+                            "Cross B \u{2192} A",
+                        );
+                    });
+            }
+
+            // ── label + severity ──────────────────────────────────────
+            ui.add_space(8.0);
+            theme::field_label(ui, "Label");
+            ui.add_space(3.0);
+            full_text_edit(ui, &mut state.draft.label, "label (optional)");
+            ui.add_space(8.0);
+            const SEVS: [&str; 5] = ["Info", "Low", "Medium", "High", "Critical"];
+            if let Some(c) = SEVS
+                .iter()
+                .find(|s| s.eq_ignore_ascii_case(state.draft.severity.trim()))
+            {
+                state.draft.severity = (*c).to_string();
+            } else {
+                state.draft.severity = "Critical".into();
+            }
+            theme::field_label(ui, "Severity");
+            ui.add_space(3.0);
+            let sev_txt = format!("{} alert", state.draft.severity);
+            egui::ComboBox::from_id_salt("fence_sev2")
+                .width(ui.available_width())
+                .selected_text(sev_txt)
+                .show_ui(ui, |ui| {
+                    for s in SEVS {
+                        ui.selectable_value(
+                            &mut state.draft.severity,
+                            s.to_string(),
+                            format!("{s} alert"),
+                        );
                     }
                 });
-            } else {
-                let cols = if cam_ids.len() <= 1 {
-                    1
-                } else if cam_ids.len() <= 4 {
-                    2
-                } else if cam_ids.len() <= 9 {
-                    3
-                } else {
-                    4
+
+            // ── loiter (zone) / inbound + follow (line) ───────────────
+            if is_line {
+                ui.add_space(8.0);
+                theme::field_label(ui, "Inbound");
+                ui.add_space(3.0);
+                let inb_txt = match state.draft.inbound.as_str() {
+                    "a2b" => "Inbound = A \u{2192} B",
+                    "b2a" => "Inbound = B \u{2192} A",
+                    _ => "Inbound: not set",
                 };
-                let tile_w =
-                    ((avail.x - 16.0 - (cols as f32 - 1.0) * 6.0) / cols as f32).max(180.0);
-                let tile_h = (tile_w * 9.0 / 16.0).max(120.0);
-                egui::Grid::new("live_mosaic_grid")
-                    .spacing([6.0, 6.0])
-                    .show(ui, |ui| {
-                        for (idx, cam_id) in cam_ids.iter().enumerate() {
-                            let feed = feeds.get(cam_id);
-                            refresh_needed |= draw_camera_tile(
-                                ui,
-                                ctx,
-                                *cam_id,
-                                feed,
-                                fences,
-                                settings,
-                                state,
-                                api,
-                                textures,
-                                Vec2::new(tile_w, tile_h),
-                                &layout_mode,
-                                &mains,
+                egui::ComboBox::from_id_salt("fence_inbound2")
+                    .width(ui.available_width())
+                    .selected_text(inb_txt)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.draft.inbound,
+                            String::new(),
+                            "Inbound: not set",
+                        );
+                        ui.selectable_value(
+                            &mut state.draft.inbound,
+                            "a2b".into(),
+                            "Inbound = A \u{2192} B",
+                        );
+                        ui.selectable_value(
+                            &mut state.draft.inbound,
+                            "b2a".into(),
+                            "Inbound = B \u{2192} A",
+                        );
+                    });
+                ui.add_space(8.0);
+                theme::field_label(ui, "Flag close-following within (seconds)");
+                ui.add_space(3.0);
+                ui.add(
+                    egui::DragValue::new(&mut state.draft.follow_window_s)
+                        .range(0.0..=600.0)
+                        .speed(0.5),
+                );
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(
+                        "Flags a second crosser right behind the first. It reports a pattern, \
+                         not a verdict \u{2014} expect it to fire where people legitimately pass in pairs.",
+                    )
+                    .size(9.0)
+                    .color(theme::MUTED),
+                );
+            } else {
+                ui.add_space(8.0);
+                theme::field_label(ui, "Loiter alert after (seconds)");
+                ui.add_space(3.0);
+                ui.add(
+                    egui::DragValue::new(&mut state.draft.loiter_after_s)
+                        .range(0.0..=86400.0)
+                        .speed(1.0),
+                );
+            }
+
+            // ── arming window ─────────────────────────────────────────
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let gap = 6.0;
+                let half = ((ui.available_width() - gap) / 2.0).max(40.0);
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    theme::field_label(ui, "Armed from");
+                    ui.add_space(3.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(half, 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.draft.armed_from)
+                                    .font(egui::FontId::new(12.0, egui::FontFamily::Proportional))
+                                    .hint_text("HH:MM")
+                                    .desired_width(half)
+                                    .char_limit(5),
                             );
-                            if (idx + 1) % cols == 0 {
-                                ui.end_row();
+                        },
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    theme::field_label(ui, "Armed to");
+                    ui.add_space(3.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(half, 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.draft.armed_to)
+                                    .font(egui::FontId::new(12.0, egui::FontFamily::Proportional))
+                                    .hint_text("HH:MM")
+                                    .desired_width(half)
+                                    .char_limit(5),
+                            );
+                        },
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new("Leave both blank to keep the fence armed always.")
+                    .size(9.0)
+                    .color(theme::MUTED),
+            );
+            if let Some(err) = fence_settings_error(&state.draft) {
+                ui.add_space(3.0);
+                ui.label(RichText::new(err).size(10.0).color(theme::RED));
+            }
+
+            // ── draw / clear row ──────────────────────────────────────
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let half = ((ui.available_width() - 5.0) / 2.0).max(40.0);
+                let active_now = state.draft.active;
+                let draw_label = if active_now { "Drawing\u{2026}" } else { "Draw" };
+                if !active_now && side_button_in_row(ui, half, draw_label, true, false).clicked()
+                {
+                    state.draft.active = true;
+                    state.editing_fence_id = None;
+                    state.draft.points.clear();
+                }
+                if active_now {
+                    side_button_in_row(ui, half, draw_label, false, true);
+                } else if side_button_in_row(ui, half, "Clear cam", true, false).clicked() {
+                    state.confirm_clear_fences_cam = Some(state.draft.cam_id);
+                }
+            });
+
+            // ── clear-cam confirmation ────────────────────────────────
+            if let Some(cam) = state.confirm_clear_fences_cam {
+                let any_on_cam = fences.iter().any(|f| f.cam_id == cam);
+                if !any_on_cam {
+                    state.confirm_clear_fences_cam = None;
+                } else {
+                    ui.add_space(8.0);
+                    theme::card(ui, |ui| {
+                        ui.label(
+                            RichText::new(theme::tracked("Clear fences"))
+                                .family(theme::bold_family())
+                                .size(10.0)
+                                .color(theme::TEXT),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Remove all fences on {}?",
+                                crate::cam_label(cam)
+                            ))
+                            .size(11.5)
+                            .color(theme::TEXT),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            if theme::link_button(ui, "Cancel", theme::MUTED).clicked() {
+                                state.confirm_clear_fences_cam = None;
+                            }
+                            if theme::link_button(ui, "Clear", theme::RED).clicked() {
+                                let kept: Vec<Value> = fence_values(fences)
+                                    .into_iter()
+                                    .filter(|v| {
+                                        v.get("cam_id").and_then(|c| c.as_i64()) != Some(cam)
+                                    })
+                                    .collect();
+                                if post_fences(
+                                    api,
+                                    state,
+                                    &json!({ "fences": kept }),
+                                    "Fences cleared",
+                                ) {
+                                    refresh = true;
+                                }
+                                let removed: Vec<String> = fences
+                                    .iter()
+                                    .filter(|f| f.cam_id == cam)
+                                    .map(|f| f.id.clone())
+                                    .collect();
+                                if let Some(e) = &state.editing_fence_id {
+                                    if removed.contains(e) {
+                                        state.editing_fence_id = None;
+                                    }
+                                }
+                                if let Some(s) = &state.selected_fence_id {
+                                    if removed.contains(s) {
+                                        state.selected_fence_id = None;
+                                    }
+                                }
+                                state.confirm_clear_fences_cam = None;
+                            }
+                        });
+                    });
+                }
+            }
+
+            // ── save / cancel row while armed ─────────────────────────
+            if state.draft.active {
+                ui.add_space(6.0);
+                let need = if is_line { 2 } else { 3 };
+                let can_save = state.draft.points.len() >= need
+                    && fence_settings_error(&state.draft).is_none();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let half = ((ui.available_width() - 5.0) / 2.0).max(40.0);
+                    let save_label = if state.editing_fence_id.is_some() {
+                        "Save edit"
+                    } else {
+                        "Save"
+                    };
+                    if side_button_in_row(
+                        ui,
+                        half,
+                        save_label,
+                        can_save,
+                        state.editing_fence_id.is_some(),
+                    )
+                    .clicked()
+                        && can_save
+                    {
+                        refresh |= save_fences(api, fences, state);
+                    }
+                    if side_button_in_row(ui, half, "Cancel", true, false).clicked() {
+                        state.draft.points.clear();
+                        state.draft.active = false;
+                        state.editing_fence_id = None;
+                        state.selected_fence_id = None;
+                        fence_reset_settings(state);
+                    }
+                });
+            }
+            if let Some(eid) = &state.editing_fence_id {
+                ui.add_space(6.0);
+                theme::status_badge(ui, &format!("EDITING {eid}"), theme::AMBER);
+            }
+
+            // ── configured fence list ─────────────────────────────────
+            ui.add_space(10.0);
+            if fences.is_empty() {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("No fences yet.")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(10.0);
+            }
+            for f in fences {
+                let breaching = state.active_breaches.get(&f.id).copied().unwrap_or(false);
+                let row_fill = if breaching {
+                    Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 0x22)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let selected = state.selected_fence_id.as_deref() == Some(f.id.as_str());
+                let summary = fence_settings_summary(f);
+                egui::Frame::new()
+                    .fill(row_fill)
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 0,
+                        top: 4,
+                        bottom: 4,
+                    })
+                    .show(ui, |ui| {
+                        let inner_w = ui.available_width();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let mut enabled = f.enabled;
+                            if ui.add(egui::Checkbox::without_text(&mut enabled)).changed() {
+                                let payload =
+                                    fence_toggle_payload(&fence_values(fences), &f.id, enabled);
+                                if post_fences(
+                                    api,
+                                    state,
+                                    &payload,
+                                    if enabled {
+                                        "Fence enabled"
+                                    } else {
+                                        "Fence disabled"
+                                    },
+                                ) {
+                                    refresh = true;
+                                }
+                            }
+                            ui.add_space(2.0);
+                            let right_w = 26.0 + 6.0 + 52.0;
+                            let label_w = (inner_w - 26.0 - 2.0 - right_w).max(40.0);
+                            let job = fence_row_job(f, &summary, label_w);
+                            let (lrect, lresp) = ui.allocate_exact_size(
+                                egui::vec2(label_w, 18.0),
+                                if state.draft.active {
+                                    Sense::hover()
+                                } else {
+                                    Sense::click()
+                                },
+                            );
+                            let galley = ui.painter().layout_job(job);
+                            let ly = lrect.center().y - galley.size().y * 0.5;
+                            ui.painter()
+                                .galley(egui::pos2(lrect.left(), ly), galley, theme::TEXT);
+                            let lresp = if state.draft.active {
+                                lresp
+                            } else {
+                                lresp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Load into editor")
+                            };
+                            if !state.draft.active && lresp.clicked() {
+                                load_fence_into_draft(state, f);
+                                ok_toast(
+                                    state,
+                                    "Fence loaded into editor \u{2014} Save Fence writes it back",
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                if theme::icon_button(
+                                    ui,
+                                    Icon::Close,
+                                    14.0,
+                                    theme::MUTED,
+                                    "Delete",
+                                )
+                                .clicked()
+                                {
+                                    match api.delete_json(&format!("/api/fences/{}", f.id)) {
+                                        Ok(_) => {
+                                            ok_toast(state, "Fence deleted");
+                                            if state.editing_fence_id.as_deref()
+                                                == Some(f.id.as_str())
+                                            {
+                                                state.editing_fence_id = None;
+                                            }
+                                            if state.selected_fence_id.as_deref()
+                                                == Some(f.id.as_str())
+                                            {
+                                                state.selected_fence_id = None;
+                                            }
+                                            refresh = true;
+                                        }
+                                        Err(e) => err_toast(state, e),
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                if theme::link_button(
+                                    ui,
+                                    if selected { "Hide" } else { "Inspect" },
+                                    theme::MUTED,
+                                )
+                                .clicked()
+                                {
+                                    state.selected_fence_id = if selected {
+                                        None
+                                    } else {
+                                        Some(f.id.clone())
+                                    };
+                                }
+                            });
+                        });
+                    });
+                theme::divider(ui);
+                if selected {
+                    let pretty = serde_json::to_value(f)
+                        .ok()
+                        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                        .unwrap_or_default();
+                    egui::ScrollArea::vertical()
+                        .id_salt(format!("fence_inspect_{}", f.id))
+                        .max_height(170.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(pretty)
+                                    .family(egui::FontFamily::Monospace)
+                                    .size(10.5)
+                                    .color(theme::MUTED),
+                            );
+                        });
+                    theme::divider(ui);
+                }
+            }
+        });
+    refresh
+}
+
+/// `POST /api/learn/review` for one candidate; errors are toasted, not
+/// optimistically removed (the next poll drops it once the server agrees).
+fn review_candidate(api: &ApiClient, state: &mut UiState, id: &str, verdict: &str) -> bool {
+    match api.post_json("/api/learn/review", &json!({ "id": id, "verdict": verdict })) {
+        Ok(_) => true,
+        Err(e) => {
+            err_toast(state, format!("Review not saved: {e}"));
+            false
+        }
+    }
+}
+
+/// Continuous-learning sidebar section: harvester stats, candidate strip with
+/// keep / drop / background review, retrain triggers, calibration and status.
+fn monitor_learning(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    api: &ApiClient,
+    state: &mut UiState,
+    status: Option<&Value>,
+    learn_pool: Option<&Value>,
+) -> bool {
+    let mut refresh = false;
+    if status
+        .and_then(|s| s.pointer("/learning/enabled"))
+        .and_then(|v| v.as_bool())
+        == Some(false)
+    {
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new("Continuous learning is disabled on the server.")
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
+        });
+        ui.add_space(12.0);
+        return false;
+    }
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 14,
+            right: 12,
+            top: 8,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            let harv = status.and_then(|s| s.pointer("/learning/harvester"));
+            let last = status.and_then(|s| s.pointer("/learning/last_train")).filter(|v| v.is_object());
+            let running = last
+                .and_then(|l| l.get("state"))
+                .and_then(|v| v.as_str())
+                == Some("running");
+            let counts = learn_pool.and_then(|p| p.get("counts"));
+            let harvested = harv
+                .and_then(|h| h.get("harvested"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    counts
+                        .and_then(|c| c.get("pending"))
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(0);
+            let pending = counts
+                .and_then(|c| c.get("pending"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    harv.and_then(|h| h.get("pending"))
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(0);
+            let kept = harv
+                .and_then(|h| h.get("kept"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    counts
+                        .and_then(|c| c.get("keep"))
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(0);
+            let dropped = counts
+                .and_then(|c| c.get("drop"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let mut stats = format!(
+                "harvested {harvested} \u{00B7} pending {pending} \u{00B7} kept {kept} \u{00B7} dropped {dropped}"
+            );
+            if let Some(rate) = status
+                .and_then(|s| s.pointer("/learning/rate_per_min"))
+                .and_then(|v| v.as_f64())
+            {
+                stats.push_str(&format!(" \u{00B7} {rate:.0}/min"));
+            }
+            ui.label(
+                RichText::new(stats)
+                    .family(egui::FontFamily::Monospace)
+                    .size(10.5)
+                    .color(theme::MUTED),
+            );
+
+            // ── candidate strip ───────────────────────────────────────
+            ui.add_space(8.0);
+            let candidates: Vec<Value> = learn_pool
+                .and_then(|p| p.get("items"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|it| {
+                            let v = it
+                                .get("verdict")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("pending");
+                            v.is_empty() || v == "pending"
+                        })
+                        .take(20)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if learn_pool.is_none() {
+                ui.label(
+                    RichText::new("loading candidates\u{2026}")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+            } else if candidates.is_empty() {
+                ui.label(
+                    RichText::new("No candidates to review.")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+            } else {
+                let avail_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(avail_w, 92.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("learn_strip")
+                            .scroll_bar_visibility(
+                                egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for it in &candidates {
+                                        let id = it
+                                            .get("id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        if id.is_empty() {
+                                            continue;
+                                        }
+                                        let url = format!("/learn/thumb/{id}");
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            let r = thumb(
+                                                ui,
+                                                ctx,
+                                                api,
+                                                state,
+                                                &url,
+                                                egui::vec2(92.0, 58.0),
+                                            );
+                                            if r.clicked() {
+                                                open_preview(ctx, api, state, &url, &id);
+                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.5;
+                                                if review_mini_button(ui, "K", theme::GREEN)
+                                                    .clicked()
+                                                {
+                                                    refresh |= review_candidate(
+                                                        api, state, &id, "keep",
+                                                    );
+                                                }
+                                                if review_mini_button(ui, "D", theme::RED)
+                                                    .clicked()
+                                                {
+                                                    refresh |= review_candidate(
+                                                        api, state, &id, "drop",
+                                                    );
+                                                }
+                                                if review_mini_button(ui, "B", theme::CYAN)
+                                                    .clicked()
+                                                {
+                                                    refresh |= review_candidate(
+                                                        api,
+                                                        state,
+                                                        &id,
+                                                        "background",
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                            });
+                    },
+                );
+            }
+
+            // ── build set / retrain ───────────────────────────────────
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let half = ((ui.available_width() - 5.0) / 2.0).max(40.0);
+                if side_button_in_row(ui, half, "Build set (dry-run)", !running, false).clicked()
+                    && !running
+                {
+                    state.retrain_mode = "detector".into();
+                    state.retrain_dry_run = true;
+                    state.confirm_retrain = true;
+                }
+                if side_button_in_row(ui, half, "Retrain", !running, false).clicked() && !running {
+                    state.retrain_mode = "detector".into();
+                    state.retrain_dry_run = false;
+                    state.confirm_retrain = true;
+                }
+            });
+            if let Some(lt) = last {
+                let msg = train_message(lt);
+                if !msg.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .family(egui::FontFamily::Monospace)
+                            .size(10.0)
+                            .color(theme::MUTED),
+                    );
+                }
+            }
+
+            // ── adaptive calibration + training status ────────────────
+            ui.add_space(8.0);
+            theme::divider(ui);
+            ui.add_space(8.0);
+            theme::field_label(ui, "Adaptive calibration");
+            ui.add_space(4.0);
+            refresh |= calibration_controls(ui, api, state);
+            ui.add_space(8.0);
+            theme::divider(ui);
+            ui.add_space(8.0);
+            theme::field_label(ui, "Training");
+            ui.add_space(4.0);
+            show_train_status(ui, status);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Open Settings for box review.")
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
+        });
+    refresh |= retrain_confirm_window(ctx, api, state);
+    refresh
+}
+
+/// Per-camera condition readout: prefers the live WebSocket meta, falls back
+/// to the `/status.meta[cam]` JSON snapshot.
+fn cam_condition(
+    status: &Value,
+    feeds: &HashMap<i64, CameraFeed>,
+    id: i64,
+) -> (String, bool, bool, i64, i64) {
+    let breach = status_cam_breaching(status, id);
+    if let Some(meta) = feeds.get(&id).and_then(|f| f.meta.as_ref()) {
+        let level = if meta.risk.level.is_empty() {
+            "Normal".to_string()
+        } else {
+            meta.risk.level.clone()
+        };
+        let weapon = !meta.weapons.is_empty() || meta.risk.weapon;
+        let persons = meta
+            .detections
+            .iter()
+            .filter(|d| d.class_id == 0)
+            .count() as i64;
+        let vehicles = meta
+            .detections
+            .iter()
+            .filter(|d| matches!(d.class_id, 2 | 3 | 5 | 7))
+            .count() as i64;
+        return (level, weapon, breach, persons, vehicles);
+    }
+    if let Some(m) = status.get("meta").and_then(|mm| mm.get(id.to_string())) {
+        let level = m
+            .pointer("/risk/level")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| m.get("level").and_then(|v| v.as_str()))
+            .unwrap_or("Normal")
+            .to_string();
+        let weapon = m
+            .pointer("/risk/weapon")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || m.pointer("/risk/armed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || m.get("weapons")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+            || m.get("weapon").and_then(|v| v.as_bool()).unwrap_or(false)
+            || m.get("armed").and_then(|v| v.as_bool()).unwrap_or(false);
+        let persons = m.get("persons").and_then(|v| v.as_i64()).unwrap_or(0);
+        let vehicles = m.get("vehicles").and_then(|v| v.as_i64()).unwrap_or(0);
+        return (level, weapon, breach, persons, vehicles);
+    }
+    ("Normal".into(), false, breach, 0, 0)
+}
+
+/// Bordered `Streams` button at the end of the Monitor layout bar.
+fn streams_button(ui: &mut egui::Ui) -> egui::Response {
+    let resp = egui::Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 10,
+            top: 3,
+            bottom: 3,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                icons::icon(ui, Icon::Camera, 15.0, theme::MUTED);
+                ui.label(RichText::new("Streams").size(11.0).color(theme::MUTED));
+            });
+        })
+        .response;
+    let resp = resp
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Stream actions (or right-click a camera tile)");
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            resp.rect,
+            egui::CornerRadius::same(theme::RADIUS as u8),
+            theme::tint(Color32::WHITE, 0.06),
+        );
+    }
+    resp
+}
+
+/// 42px layout bar above the mosaic: LAYOUT label, Grid/Focus, mains strip
+/// (focus mode), Streams button and per-camera condition readouts.
+#[allow(clippy::too_many_arguments)]
+fn monitor_layout_bar(
+    ui: &mut egui::Ui,
+    api: &ApiClient,
+    state: &mut UiState,
+    feeds: &HashMap<i64, CameraFeed>,
+    status: &Value,
+    cam_ids: &[i64],
+    layout_mode: &str,
+    mains: &[i64],
+) -> bool {
+    let mut refresh = false;
+    let w = ui.available_width();
+    let frame = egui::Frame::new()
+        .fill(theme::SURFACE)
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(w);
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, 42.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(theme::tracked("Layout"))
+                            .family(theme::bold_family())
+                            .size(9.0)
+                            .color(theme::FAINT),
+                    );
+                    ui.add_space(8.0);
+                    if theme::seg(ui, "Grid", layout_mode == "grid", theme::GREEN).clicked() {
+                        refresh |= apply_layout(api, state, "grid", &[]);
+                    }
+                    ui.add_space(4.0);
+                    let focus_mains: Vec<i64> = if mains.is_empty() {
+                        cam_ids.iter().copied().take(4).collect()
+                    } else {
+                        mains.to_vec()
+                    };
+                    if theme::seg(ui, "Focus", layout_mode == "focus", theme::GREEN).clicked() {
+                        refresh |= apply_layout(api, state, "focus", &focus_mains);
+                    }
+                    if layout_mode == "focus" {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("mains").size(10.0).color(theme::MUTED));
+                        ui.add_space(6.0);
+                        let strip_w = (ui.available_width() - 160.0).clamp(0.0, 230.0);
+                        let m = mains.to_vec();
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(strip_w, 26.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("mains_strip")
+                                    .scroll_bar_visibility(
+                                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                    )
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            for &id in cam_ids {
+                                                if theme::seg(
+                                                    ui,
+                                                    &crate::cam_label(id),
+                                                    m.contains(&id),
+                                                    theme::CYAN,
+                                                )
+                                                .clicked()
+                                                {
+                                                    refresh |=
+                                                        toggle_pin(api, state, "focus", &m, id);
+                                                }
+                                            }
+                                        });
+                                    });
+                            },
+                        );
+                    }
+                    // Right group: Streams button then condition chips.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if !cam_ids.is_empty() {
+                            let btn = streams_button(ui);
+                            if btn.clicked() {
+                                state.cam_menu = None;
+                                state.streams_menu = Some(btn.rect.right_bottom());
+                                state.streams_menu_just_opened = true;
+                            }
+                            let mut budget = ui.available_width() - 8.0;
+                            for &id in cam_ids.iter().take(12).rev() {
+                                if budget < 44.0 {
+                                    break;
+                                }
+                                ui.add_space(4.0);
+                                let (level, weapon, breach, persons, vehicles) =
+                                    cam_condition(status, feeds, id);
+                                let resp = cam_readout_chip(
+                                    ui, id, &level, weapon, breach, persons, vehicles,
+                                );
+                                budget -= 46.0;
+                                if resp.clicked() || resp.secondary_clicked() {
+                                    let pos = resp
+                                        .interact_pointer_pos()
+                                        .unwrap_or(resp.rect.left_bottom());
+                                    state.streams_menu = None;
+                                    state.cam_menu = Some((id, pos));
+                                    state.cam_menu_just_opened = true;
+                                }
                             }
                         }
                     });
+                },
+            );
+        });
+    let r = frame.response.rect;
+    ui.painter()
+        .hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, theme::BORDER));
+    refresh
+}
+
+/// Slim toolbar under the layout bar: overlay/layer toggles, Draw Fence and
+/// the inline model switcher chips.
+fn monitor_toolbar(
+    ui: &mut egui::Ui,
+    api: &ApiClient,
+    state: &mut UiState,
+    settings: &mut ClientSettings,
+    status: &Value,
+    mains: &[i64],
+) -> bool {
+    let mut refresh = false;
+    egui::Frame::new()
+        .fill(theme::BG)
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 0,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.checkbox(&mut settings.show_fences, "Fences");
+                ui.checkbox(&mut settings.show_trails, "Trails");
+                ui.checkbox(&mut settings.show_skeletons, "Skeletons");
+                if theme::seg(ui, "Draw Fence", state.draft.active, theme::AMBER).clicked() {
+                    state.draft.active = !state.draft.active;
+                    if !state.draft.active {
+                        state.draft.points.clear();
+                        state.editing_fence_id = None;
+                    }
+                }
+                ui.label(
+                    RichText::new(format!("pinned {}/4", mains.len()))
+                        .family(egui::FontFamily::Monospace)
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+            });
+            ui.add_space(2.0);
+            refresh_cached_models(api, state);
+            let mut chips = match &state.cached_models {
+                Some(m) => model_chips(m),
+                None => Vec::new(),
+            };
+            if chips.is_empty() {
+                chips = fallback_model_chips(Some(status));
+            }
+            let switching = state
+                .cached_models
+                .as_ref()
+                .and_then(|m| m.get("switching"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || status
+                    .get("switching")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            if !chips.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(theme::tracked("Model"))
+                            .family(theme::bold_family())
+                            .size(9.0)
+                            .color(theme::MUTED),
+                    );
+                    for chip in &chips {
+                        if model_chip_button(ui, chip, switching).clicked() && !chip.active {
+                            match api.post_json("/api/switch-model", &chip.body) {
+                                Ok(_) => {
+                                    state.cached_models_at = None;
+                                    refresh = true;
+                                }
+                                Err(e) => err_toast(state, format!("Switch failed: {e}")),
+                            }
+                        }
+                    }
+                });
             }
         });
+    refresh
+}
+
+/// Mosaic stage: dark canvas with the per-tile focus/grid layout.
+#[allow(clippy::too_many_arguments)]
+fn monitor_stage(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    api: &ApiClient,
+    state: &mut UiState,
+    feeds: &HashMap<i64, CameraFeed>,
+    textures: &mut HashMap<i64, TextureHandle>,
+    fences: &[Fence],
+    settings: &mut ClientSettings,
+    cam_ids: &[i64],
+    layout_mode: &str,
+    mains: &[i64],
+) -> bool {
+    let mut refresh_needed = false;
+    let bar_h = if state.draft.active { 46.0 } else { 0.0 };
+    let stage_w = ui.available_width();
+    let stage_h = (ui.available_height() - bar_h).max(120.0);
+    let tiles_present = cam_ids.iter().any(|c| feeds.contains_key(c));
+    ui.allocate_ui_with_layout(
+        egui::vec2(stage_w, stage_h),
+        Layout::top_down(Align::Min),
+        |ui| {
+            egui::Frame::new()
+                .fill(theme::STAGE_BG)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    if feeds.is_empty() || !tiles_present {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((ui.available_height() * 0.5 - 70.0).max(24.0));
+                            icons::icon(ui, Icon::CameraOff, 34.0, theme::MUTED);
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("No cameras streaming yet.")
+                                    .size(13.0)
+                                    .color(theme::MUTED),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Start the IBVAP server, then a phone or replay feed.",
+                                )
+                                .size(11.0)
+                                .color(theme::MUTED),
+                            );
+                        });
+                        return;
+                    }
+                    let avail = ui.available_size();
+                    egui::ScrollArea::vertical()
+                        .id_salt("mosaic_stage_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let focus_ids: Vec<i64> = mains
+                                .iter()
+                                .copied()
+                                .filter(|c| feeds.contains_key(c))
+                                .collect();
+                            if layout_mode == "focus" && !focus_ids.is_empty() {
+                                let main_ids = focus_ids;
+                                let rest_ids: Vec<i64> = cam_ids
+                                    .iter()
+                                    .copied()
+                                    .filter(|c| feeds.contains_key(c) && !main_ids.contains(c))
+                                    .collect();
+                                let strip_w = if rest_ids.is_empty() { 0.0 } else { 190.0 };
+                                let main_w =
+                                    (ui.available_width() - strip_w - 12.0).max(260.0);
+                                let mcols = if main_ids.len() <= 1 { 1 } else { 2 };
+                                ui.horizontal_top(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(main_w);
+                                        egui::Grid::new("focus_mains_grid")
+                                            .spacing([6.0, 6.0])
+                                            .show(ui, |ui| {
+                                                for (i, cid) in main_ids.iter().enumerate() {
+                                                    let tw = (main_w
+                                                        - if mcols == 2 { 6.0 } else { 0.0 })
+                                                        / mcols as f32;
+                                                    let feed = feeds.get(cid);
+                                                    let cell_w =
+                                                        ui.available_width().min(tw);
+                                                    refresh_needed |= draw_camera_tile(
+                                                        ui,
+                                                        ctx,
+                                                        *cid,
+                                                        feed,
+                                                        fences,
+                                                        settings,
+                                                        state,
+                                                        api,
+                                                        textures,
+                                                        Vec2::new(
+                                                            cell_w,
+                                                            cell_w * 9.0 / 16.0,
+                                                        ),
+                                                        layout_mode,
+                                                        mains,
+                                                    );
+                                                    if (i + 1) % mcols == 0 {
+                                                        ui.end_row();
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    if !rest_ids.is_empty() {
+                                        ui.vertical(|ui| {
+                                            ui.set_width(
+                                                strip_w.min(ui.available_width()).max(130.0),
+                                            );
+                                            for cid in &rest_ids {
+                                                let feed = feeds.get(cid);
+                                                let sw = ui
+                                                    .available_width()
+                                                    .min(strip_w.max(130.0));
+                                                refresh_needed |= draw_camera_tile(
+                                                    ui,
+                                                    ctx,
+                                                    *cid,
+                                                    feed,
+                                                    fences,
+                                                    settings,
+                                                    state,
+                                                    api,
+                                                    textures,
+                                                    Vec2::new(sw, sw * 9.0 / 16.0),
+                                                    layout_mode,
+                                                    mains,
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                            } else {
+                                let tile_ids: Vec<i64> = cam_ids
+                                    .iter()
+                                    .copied()
+                                    .filter(|c| feeds.contains_key(c))
+                                    .collect();
+                                let cols = if tile_ids.len() <= 1 {
+                                    1
+                                } else if tile_ids.len() <= 4 {
+                                    2
+                                } else if tile_ids.len() <= 9 {
+                                    3
+                                } else {
+                                    4
+                                };
+                                let tile_w = ((avail.x - 16.0 - (cols as f32 - 1.0) * 6.0)
+                                    / cols as f32)
+                                    .max(180.0);
+                                let tile_h = (tile_w * 9.0 / 16.0).max(120.0);
+                                egui::Grid::new("live_mosaic_grid")
+                                    .spacing([6.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for (idx, cam_id) in tile_ids.iter().enumerate() {
+                                            let feed = feeds.get(cam_id);
+                                            refresh_needed |= draw_camera_tile(
+                                                ui,
+                                                ctx,
+                                                *cam_id,
+                                                feed,
+                                                fences,
+                                                settings,
+                                                state,
+                                                api,
+                                                textures,
+                                                Vec2::new(tile_w, tile_h),
+                                                layout_mode,
+                                                mains,
+                                            );
+                                            if (idx + 1) % cols == 0 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                });
+        },
+    );
     refresh_needed
 }
 
-pub fn show_overview(ui: &mut egui::Ui, status: &Value, health: Option<&Value>) {
+/// Draw-mode bar under the stage: what is being drawn and the
+/// UNDO PT / SAVE / CANCEL actions.
+fn monitor_draw_bar(
+    ui: &mut egui::Ui,
+    api: &ApiClient,
+    state: &mut UiState,
+    fences: &[Fence],
+) -> bool {
+    let mut refresh = false;
+    egui::Frame::new()
+        .fill(theme::DRAW_BAR)
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 5,
+            bottom: 5,
+        })
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, 34.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    icons::icon(ui, Icon::Edit, 16.0, theme::AMBER);
+                    ui.add_space(8.0);
+                    let is_line = state.draft.kind == "line";
+                    let kind = if is_line { "line" } else { "zone" };
+                    let need = if is_line { 2 } else { 3 };
+                    let n = state.draft.points.len();
+                    let verb = if state.editing_fence_id.is_some() {
+                        "Editing"
+                    } else {
+                        "Drawing"
+                    };
+                    let mut msg = format!(
+                        "{verb} {kind} on {} \u{00B7} {n} pt{}",
+                        crate::cam_label(state.draft.cam_id),
+                        if n == 1 { "" } else { "s" }
+                    );
+                    if n < need {
+                        msg.push_str(&format!("  ({} more needed)", need - n));
+                    }
+                    ui.label(RichText::new(msg).size(12.0).color(theme::TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if draw_bar_action(ui, "Cancel", true, theme::MUTED).clicked() {
+                            state.draft.points.clear();
+                            state.draft.active = false;
+                            state.editing_fence_id = None;
+                            state.selected_fence_id = None;
+                            fence_reset_settings(state);
+                        }
+                        ui.add_space(14.0);
+                        let can_save = n >= need
+                            && fence_settings_error(&state.draft).is_none();
+                        if draw_bar_action(ui, "Save", can_save, theme::GREEN).clicked()
+                            && can_save
+                        {
+                            refresh |= save_fences(api, fences, state);
+                        }
+                        ui.add_space(14.0);
+                        if draw_bar_action(ui, "Undo pt", n > 0, theme::AMBER).clicked()
+                            && n > 0
+                        {
+                            state.draft.points.pop();
+                        }
+                    });
+                },
+            );
+        });
+    refresh
+}
+
+/// Overview destination: Model switcher, Pipeline tiles, Cameras list and
+/// Subsystem flags. Returns `true` when a poll refresh should be triggered.
+pub fn show_overview(
+    ui: &mut egui::Ui,
+    api: &ApiClient,
+    status: &Value,
+    state: &mut UiState,
+    health: Option<&Value>,
+) -> bool {
+    let mut refresh = false;
     egui::ScrollArea::vertical()
         .id_salt("overview_scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            theme::section_header(ui, "Pipeline Health");
-            let inf = status["inference_ms"].as_f64().unwrap_or(0.0);
-            let fps = status["fps"].as_f64().unwrap_or(0.0);
-            let frames = status["frames_processed"].as_u64().unwrap_or(0);
-            let uptime = status["uptime_s"].as_f64().unwrap_or(0.0);
-            ui.horizontal_wrapped(|ui| {
-                let cards: Vec<(&str, String)> = vec![
-                    (
-                        "Engine",
-                        status["engine"].as_str().unwrap_or("ibvap-rs").into(),
-                    ),
-                    (
-                        "Provider",
-                        status["provider"].as_str().unwrap_or("none").into(),
-                    ),
-                    (
-                        "Active Model",
-                        status["active_model"].as_str().unwrap_or("?").into(),
-                    ),
-                    ("Inference EMA", format!("{inf:.2} ms")),
-                    ("FPS", format!("{fps:.1}")),
-                    ("Frames In", frames.to_string()),
-                    ("Uptime", format!("{uptime:.0} s")),
-                    (
-                        "Unsynced Events",
-                        health
-                            .and_then(|h| h["unsynced_events"].as_i64())
-                            .unwrap_or(0)
-                            .to_string(),
-                    ),
-                ];
-                for (k, v) in cards {
-                    theme::card(ui, |ui| {
-                        ui.set_min_width(132.0);
-                        theme::field_label(ui, k);
-                        ui.label(RichText::new(v).monospace().size(14.0).color(theme::TEXT));
-                    });
-                }
-            });
-
-            ui.add_space(6.0);
-            let p = &status["pipeline"];
-            theme::section_header(ui, "Detector Pipeline");
-            theme::card(ui, |ui| {
-                let items: Vec<(&str, String)> = vec![
-                    ("detector passes", p["detector_passes"].to_string()),
-                    ("mean batch", p["mean_batch"].to_string()),
-                    ("last batch", p["last_batch"].to_string()),
-                    ("frames inferred", p["frames_inferred"].to_string()),
-                    ("frames gated", p["frames_gated"].to_string()),
-                    ("rate skipped", p["frames_rate_skipped"].to_string()),
-                    ("gpu saving", format!("{} %", p["gpu_saving_pct"])),
-                    ("last infer ms", p["last_infer_ms"].to_string()),
-                    ("muxer tps", p["muxer_tps"].to_string()),
-                ];
-                ui.horizontal_wrapped(|ui| {
-                    for (k, v) in items {
-                        ui.vertical(|ui| {
-                            theme::field_label(ui, k);
-                            theme::mono(ui, v);
-                        });
-                        ui.add_space(10.0);
+            // ── Model ─────────────────────────────────────────────────
+            refresh_cached_models(api, state);
+            let models = state.cached_models.clone().unwrap_or(Value::Null);
+            let active_fallback = models
+                .get("active")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| status.get("active_model").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            let switching = models
+                .get("switching")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || status
+                    .get("switching")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            let mut chips = model_chips(&models);
+            if !chips.iter().any(|c| c.active) && !active_fallback.is_empty() {
+                let want = active_fallback.to_lowercase();
+                for c in chips.iter_mut() {
+                    if c.name == active_fallback || want.contains(&c.name.to_lowercase()) {
+                        c.active = true;
                     }
-                });
-            });
-
-            ui.add_space(6.0);
-            theme::section_header(ui, "Subsystems");
-            ui.horizontal_wrapped(|ui| {
-                for (key, label) in [
-                    ("anpr", "ANPR"),
-                    ("vehicle_type", "Vehicle Type"),
-                    ("weapon", "Weapon"),
-                    ("face", "Face"),
-                    ("behaviour", "Behaviour"),
-                    ("uplink", "Uplink"),
-                    ("snapshots", "Snapshots"),
-                ] {
-                    let enabled = status[key]["enabled"].as_bool().unwrap_or(false);
-                    let loaded = status[key]["loaded"].as_bool().unwrap_or(false);
-                    theme::card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(label).strong().color(theme::TEXT));
-                            if loaded {
-                                theme::status_badge(ui, "LOADED", theme::CYAN);
-                            }
-                            theme::status_badge(
-                                ui,
-                                if enabled { "ON" } else { "OFF" },
-                                if enabled { theme::GREEN } else { theme::MUTED },
-                            );
-                        });
-                    });
                 }
-            });
-
-            ui.add_space(6.0);
-            theme::section_header(ui, "Geofence & Learning");
-            theme::card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (k, v) in [
-                        ("active fences", status["geofence"]["active"].to_string()),
-                        ("crossings", status["geofence"]["crossings"].to_string()),
-                        ("dwelling", status["geofence"]["dwelling"].to_string()),
-                        (
-                            "harvested",
-                            status["learning"]["harvester"]["harvested"].to_string(),
-                        ),
-                        ("kept", status["learning"]["harvester"]["kept"].to_string()),
-                        (
-                            "pending",
-                            status["learning"]["harvester"]["pending"].to_string(),
-                        ),
-                        ("anpr confirmed", status["anpr"]["confirmed"].to_string()),
-                    ] {
-                        ui.vertical(|ui| {
-                            theme::field_label(ui, k);
-                            theme::mono(ui, v);
-                        });
-                        ui.add_space(12.0);
-                    }
-                });
-            });
-
-            ui.add_space(6.0);
-            theme::section_header(ui, "Devices");
-            theme::card(ui, |ui| {
-                if let Some(devs) = status["devices"].as_array() {
-                    egui::Grid::new("overview_dev_grid")
-                        .striped(true)
-                        .spacing([14.0, 4.0])
-                        .show(ui, |ui| {
-                            for h in [
-                                "CAM", "NAME", "KIND", "STATE", "FPS", "RX", "INFER", "GATED",
-                                "SKIP %",
-                            ] {
-                                theme::field_label(ui, h);
-                            }
-                            ui.end_row();
-                            for d in devs {
-                                theme::mono(ui, format!("{:02}", d["cam_id"]));
-                                ui.label(d["label"].as_str().unwrap_or("?"));
-                                theme::small_mono(ui, d["kind"].as_str().unwrap_or("?"));
-                                let live = d["connected"].as_bool().unwrap_or(false);
-                                theme::status_badge(
-                                    ui,
-                                    d["state"].as_str().unwrap_or("offline"),
-                                    if live { theme::GREEN } else { theme::MUTED },
-                                );
-                                theme::mono(
-                                    ui,
-                                    format!("{:.1}", d["delivered_fps"].as_f64().unwrap_or(0.0)),
-                                );
-                                theme::mono(ui, d["frames_received"].to_string());
-                                theme::mono(ui, d["infer_count"].to_string());
-                                theme::mono(ui, d["gated_count"].to_string());
-                                theme::mono(
-                                    ui,
-                                    format!("{:.1}", d["gate_skip_pct"].as_f64().unwrap_or(0.0)),
-                                );
-                                ui.end_row();
-                            }
-                        });
+            }
+            theme::panel(ui, "Model", None, |ui| {
+                if chips.is_empty() {
+                    ui.label(
+                        RichText::new("models: \u{2014}")
+                            .size(11.0)
+                            .color(theme::MUTED),
+                    );
                 } else {
-                    theme::empty_state(ui, "No devices reported");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new(theme::tracked("Model"))
+                                .family(theme::bold_family())
+                                .size(9.0)
+                                .color(theme::MUTED),
+                        );
+                        for chip in &chips {
+                            if model_chip_button(ui, chip, switching).clicked() && !chip.active {
+                                match api.post_json("/api/switch-model", &chip.body) {
+                                    Ok(_) => {
+                                        state.cached_models_at = None;
+                                        refresh = true;
+                                    }
+                                    Err(e) => err_toast(state, format!("Switch failed: {e}")),
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            ui.add_space(12.0);
+
+            // ── Pipeline ──────────────────────────────────────────────
+            theme::panel(ui, "Pipeline", None, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(28.0, 18.0);
+                    let provider = status["provider"].as_str().unwrap_or("none");
+                    let pl = provider.to_ascii_lowercase();
+                    let on_gpu = !pl.is_empty() && pl != "none" && pl != "cpu";
+                    let device = status["device"].as_str().unwrap_or("ibvap").to_uppercase();
+                    theme::stat_tile(
+                        ui,
+                        "device",
+                        if on_gpu { "CUDA" } else { device.as_str() },
+                        Some(if on_gpu {
+                            theme::GREEN
+                        } else {
+                            theme::AMBER
+                        }),
+                    );
+                    let model = status["active_model"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("?");
+                    theme::stat_tile(
+                        ui,
+                        "model",
+                        model,
+                        Some(if switching {
+                            theme::AMBER
+                        } else {
+                            theme::TEXT
+                        }),
+                    );
+                    theme::stat_tile(
+                        ui,
+                        "fps in",
+                        &format!("{:.0}", status["fps"].as_f64().unwrap_or(0.0)),
+                        None,
+                    );
+                    theme::stat_tile(
+                        ui,
+                        "batch",
+                        &format!(
+                            "{:.1}",
+                            status
+                                .pointer("/pipeline/mean_batch")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0)
+                        ),
+                        None,
+                    );
+                    theme::stat_tile(
+                        ui,
+                        "ms / frame",
+                        &format!("{:.1}", status["inference_ms"].as_f64().unwrap_or(0.0)),
+                        None,
+                    );
+                    theme::stat_tile(
+                        ui,
+                        "gpu saved",
+                        &format!(
+                            "{:.0}%",
+                            status
+                                .pointer("/pipeline/gpu_saving_pct")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0)
+                        ),
+                        Some(theme::AMBER),
+                    );
+                    theme::stat_tile(
+                        ui,
+                        "mux tps",
+                        &format!(
+                            "{:.1}",
+                            status
+                                .pointer("/pipeline/muxer_tps")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0)
+                        ),
+                        None,
+                    );
+                    theme::stat_tile(
+                        ui,
+                        "dropped",
+                        &format!(
+                            "{}",
+                            status
+                                .pointer("/pipeline/snapshots_dropped")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                        ),
+                        None,
+                    );
+                    theme::stat_tile(
+                        ui,
+                        "frames",
+                        &format!("{}", status["frames_processed"].as_u64().unwrap_or(0)),
+                        None,
+                    );
+                    theme::stat_tile(
+                        ui,
+                        "input",
+                        status["input_mode"].as_str().unwrap_or("\u{2014}"),
+                        None,
+                    );
+                });
+            });
+            ui.add_space(12.0);
+
+            // ── Cameras ───────────────────────────────────────────────
+            let devices: Vec<Value> = status
+                .get("devices")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let live_n = devices
+                .iter()
+                .filter(|d| d["state"].as_str() == Some("live"))
+                .count();
+            theme::panel(
+                ui,
+                &format!("Cameras  ({live_n}/{} live)", devices.len()),
+                None,
+                |ui| {
+                    if devices.is_empty() {
+                        ui.label(
+                            RichText::new("No cameras connected.")
+                                .size(12.0)
+                                .color(theme::MUTED),
+                        );
+                    }
+                    for d in &devices {
+                        let cam_id = d["cam_id"]
+                            .as_i64()
+                            .or_else(|| d["id"].as_i64())
+                            .unwrap_or(0);
+                        let st = d["state"].as_str().unwrap_or("offline");
+                        let dot = if st == "live" {
+                            theme::GREEN
+                        } else if st == "idle" {
+                            theme::AMBER
+                        } else {
+                            theme::RED
+                        };
+                        let label = d["label"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| crate::cam_label(cam_id));
+                        let breaching = status_cam_breaching(status, cam_id);
+                        let delivered = d["delivered_fps"].as_f64().unwrap_or(0.0);
+                        let gate = d["gate_skip_pct"].as_f64().unwrap_or(0.0);
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin {
+                                left: 0,
+                                right: 0,
+                                top: 5,
+                                bottom: 5,
+                            })
+                            .show(ui, |ui| {
+                                let w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(w, 24.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        let (drect, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(drect.center(), 4.0, dot);
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(label)
+                                                .family(theme::bold_family())
+                                                .size(12.0)
+                                                .color(theme::TEXT),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(crate::cam_label(cam_id))
+                                                .family(egui::FontFamily::Monospace)
+                                                .size(11.0)
+                                                .color(theme::MUTED),
+                                        );
+                                        if breaching {
+                                            ui.add_space(8.0);
+                                            ui.label(
+                                                RichText::new(theme::tracked("Breach"))
+                                                    .family(theme::bold_family())
+                                                    .size(9.0)
+                                                    .color(theme::RED),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                if theme::icon_button(
+                                                    ui,
+                                                    Icon::Sync,
+                                                    15.0,
+                                                    theme::MUTED,
+                                                    "Reconnect (RTSP)",
+                                                )
+                                                .clicked()
+                                                {
+                                                    match api.post_json(
+                                                        &format!("/api/reconnect/{cam_id}"),
+                                                        &json!({}),
+                                                    ) {
+                                                        Ok(_) => {
+                                                            ok_toast(
+                                                                state,
+                                                                format!(
+                                                                    "CAM-{cam_id} reconnect requested"
+                                                                ),
+                                                            );
+                                                            refresh = true;
+                                                        }
+                                                        Err(e) => err_toast(
+                                                            state,
+                                                            format!("Reconnect failed: {e}"),
+                                                        ),
+                                                    }
+                                                }
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new(theme::tracked(st))
+                                                        .family(theme::bold_family())
+                                                        .size(9.0)
+                                                        .color(dot),
+                                                );
+                                                ui.add_space(8.0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{delivered:.0} fps \u{00B7} gate {gate:.0}%"
+                                                    ))
+                                                    .family(egui::FontFamily::Monospace)
+                                                    .size(11.0)
+                                                    .color(theme::MUTED),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        if !std::ptr::eq(d, devices.last().unwrap()) {
+                            theme::divider(ui);
+                        }
+                    }
+                },
+            );
+            ui.add_space(12.0);
+
+            // ── Subsystems ────────────────────────────────────────────
+            theme::panel(ui, "Subsystems", None, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(28.0, 18.0);
+                    let fence_count: usize = match status.pointer("/geofence/fences") {
+                        Some(Value::Object(m)) => m
+                            .values()
+                            .map(|v| v.as_array().map(|a| a.len()).unwrap_or(0))
+                            .sum(),
+                        Some(Value::Array(a)) => a
+                            .iter()
+                            .map(|v| v.as_array().map(|x| x.len()).unwrap_or(1))
+                            .sum(),
+                        _ => 0,
+                    };
+                    theme::stat_tile(ui, "fences", &format!("{fence_count}"), None);
+                    let written = status
+                        .pointer("/snapshots/written")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    theme::stat_tile(ui, "snapshots", &format!("{written}"), None);
+                    let on_off = |key: &str| -> (&'static str, Option<Color32>) {
+                        if status
+                            .get(key)
+                            .and_then(|v| v.get("enabled"))
+                            .and_then(|v| v.as_bool())
+                            == Some(true)
+                        {
+                            ("on", Some(theme::GREEN))
+                        } else {
+                            ("off", Some(theme::MUTED))
+                        }
+                    };
+                    for key in ["anpr", "weapon", "geofence", "learning"] {
+                        let (val, col) = on_off(key);
+                        theme::stat_tile(ui, key, val, col);
+                    }
+                });
+                let mut extras: Vec<String> = Vec::new();
+                if let Some(v) = health
+                    .and_then(|h| h.get("unsynced_events"))
+                    .and_then(|v| v.as_u64())
+                {
+                    extras.push(format!("unsynced events {v}"));
+                }
+                if let Some(v) = status
+                    .pointer("/geofence/crossings")
+                    .and_then(|v| v.as_u64())
+                {
+                    extras.push(format!("crossings {v}"));
+                }
+                if let Some(v) = status
+                    .pointer("/geofence/dwelling")
+                    .and_then(|v| v.as_u64())
+                {
+                    extras.push(format!("dwelling {v}"));
+                }
+                if let Some(v) = status.pointer("/anpr/confirmed").and_then(|v| v.as_u64()) {
+                    extras.push(format!("anpr confirmed {v}"));
+                }
+                if let Some(v) = status
+                    .pointer("/learning/harvester/harvested")
+                    .and_then(|v| v.as_u64())
+                {
+                    extras.push(format!("harvested {v}"));
+                }
+                if let Some(v) = status
+                    .pointer("/learning/harvester/kept")
+                    .and_then(|v| v.as_u64())
+                {
+                    extras.push(format!("kept {v}"));
+                }
+                if let Some(v) = status
+                    .pointer("/learning/harvester/pending")
+                    .and_then(|v| v.as_u64())
+                {
+                    extras.push(format!("pending {v}"));
+                }
+                if let Some(v) = status
+                    .pointer("/pipeline/frames_inferred")
+                    .and_then(|v| v.as_u64())
+                {
+                    extras.push(format!("frames inferred {v}"));
+                }
+                if let Some(v) = status
+                    .pointer("/pipeline/frames_gated")
+                    .and_then(|v| v.as_u64())
+                {
+                    extras.push(format!("gated {v}"));
+                }
+                if let Some(v) = status
+                    .pointer("/pipeline/frames_rate_skipped")
+                    .and_then(|v| v.as_u64())
+                {
+                    extras.push(format!("rate-skipped {v}"));
+                }
+                if !extras.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(extras.join(" \u{00B7} "))
+                            .size(11.0)
+                            .color(theme::MUTED),
+                    );
                 }
             });
         });
+    refresh
 }
 
 fn stream_delete_or_toast(api: &ApiClient, state: &mut UiState, cid: i64) -> bool {
@@ -3029,7 +5453,7 @@ pub fn show_cameras(
     egui::ScrollArea::vertical()
         .id_salt("cameras_scroll")
         .show(ui, |ui| {
-            theme::section_header(ui, "Camera Streams");
+            theme::panel(ui, "Camera Streams & Ingestion Management", None, |ui| {
             if let Some(cid) = state.confirm_remove {
                 theme::card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -3452,7 +5876,9 @@ pub fn show_cameras(
             } else {
                 theme::empty_state(ui, "Loading streams...");
             }
-        });
+        
+            });
+});
     show_connect_mobile_dialog(ctx, mobile_info, state);
     refresh
 }
@@ -3621,15 +6047,15 @@ pub fn show_models(
     if models.is_some() {
         refresh_cached_status(api, state);
     }
+    let Some(m) = models else {
+        theme::empty_state(ui, "Loading models...");
+        return false;
+    };
     let status = state.cached_status.clone();
     egui::ScrollArea::vertical()
         .id_salt("models_scroll")
         .show(ui, |ui| {
-            theme::section_header(ui, "Model Profiles & Registry");
-            let Some(m) = models else {
-                theme::empty_state(ui, "Loading models...");
-                return;
-            };
+            theme::panel(ui, "Active Surveillance Model", None, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!("Active: {}", m["active"].as_str().unwrap_or("?")))
@@ -3725,7 +6151,9 @@ pub fn show_models(
             }
 
             ui.add_space(6.0);
-            theme::section_header(ui, "Specialist Models");
+            
+            });
+theme::panel(ui, "Specialized Sub-Models (Weapons, ANPR, Posture)", None, |ui| {
             ui.horizontal_wrapped(|ui| {
                 model_subcard(
                     ui,
@@ -3755,7 +6183,9 @@ pub fn show_models(
             });
 
             ui.add_space(6.0);
-            theme::section_header(ui, "Offline Retraining");
+            
+            });
+theme::panel(ui, "Model Training & Fine-Tuning Studio", None, |ui| {
             theme::card(ui, |ui| {
                 refresh |= retrain_controls(ui, api, state, false);
                 ui.add_space(4.0);
@@ -3763,7 +6193,9 @@ pub fn show_models(
             });
 
             ui.add_space(6.0);
-            theme::section_header(ui, "Weights Files");
+            
+            });
+theme::panel(ui, &format!("All Model Files & Future Weights Scanner ({} files in models/)", m["files"].as_array().map(|a| a.len()).unwrap_or(0)), None, |ui| {
             if let Some(files) = m["files"].as_array() {
                 if files.is_empty() {
                     theme::empty_state(ui, "No weight files found in models directory");
@@ -3796,7 +6228,9 @@ pub fn show_models(
                     });
                 }
             }
-        });
+        
+            });
+});
     refresh
 }
 
@@ -3849,7 +6283,21 @@ pub fn show_clips_snaps(
     evidence: Option<&Value>,
     state: &mut UiState,
 ) -> bool {
-    theme::section_header(ui, "Clips & Snapshots");
+    theme::panel(
+        ui,
+        &format!(
+            "Snapshots & Incident Clips ({} clips · {} snapshots)",
+            clips
+                .and_then(|v| v["clips"].as_array())
+                .map(|a| a.len())
+                .unwrap_or(0),
+            snapshots
+                .and_then(|v| v["snapshots"].as_array())
+                .map(|a| a.len())
+                .unwrap_or(0)
+        ),
+        None,
+        |ui| {
     ui.horizontal_wrapped(|ui| {
         if let Some(ev) = evidence {
             let ok = ev["ok"].as_bool().unwrap_or(false);
@@ -4045,6 +6493,8 @@ pub fn show_clips_snaps(
             cols[1].label("Loading snapshots...");
         }
     });
+        },
+    );
     false
 }
 
@@ -4171,7 +6621,7 @@ pub fn show_anpr(
     egui::ScrollArea::vertical()
         .id_salt("anpr_scroll")
         .show(ui, |ui| {
-            theme::section_header(ui, "Plate Watchlists & BOLO");
+            theme::panel(ui, "Plate Watchlists & BOLO", None, |ui| {
             refresh |= watchlist_editor(
                 ui,
                 api,
@@ -4180,7 +6630,9 @@ pub fn show_anpr(
                 &["plate_bolo", "plate_whitelist"],
             );
             ui.add_space(6.0);
-            theme::section_header(ui, "Recent ANPR Reads");
+            
+            });
+theme::panel(ui, "Recent ANPR Reads", None, |ui| {
             if let Some(arr) = anpr.and_then(|v| v["results"].as_array()) {
                 if arr.is_empty() {
                     theme::empty_state(ui, "No plate reads yet");
@@ -4228,7 +6680,9 @@ pub fn show_anpr(
             } else {
                 theme::empty_state(ui, "Loading ANPR results...");
             }
-        });
+        
+            });
+});
     refresh
 }
 
@@ -4245,7 +6699,7 @@ pub fn show_faces(
     egui::ScrollArea::vertical()
         .id_salt("faces_scroll")
         .show(ui, |ui| {
-            theme::section_header(ui, "Face Watchlists & VIP");
+            theme::panel(ui, "Face Watchlists & VIP", None, |ui| {
             refresh |= watchlist_editor(
                 ui,
                 api,
@@ -4254,7 +6708,9 @@ pub fn show_faces(
                 &["face_bolo", "face_vip"],
             );
             ui.add_space(6.0);
-            theme::section_header(ui, "Enroll Identity");
+            
+            });
+theme::panel(ui, "Enroll Identity", None, |ui| {
             theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     theme::field_label(ui, "id");
@@ -4310,7 +6766,9 @@ pub fn show_faces(
                 theme::small_mono(ui, "image is read locally and sent base64-encoded");
             });
             ui.add_space(6.0);
-            theme::section_header(ui, "Gallery Identities");
+            
+            });
+theme::panel(ui, "Face Gallery Identities", None, |ui| {
             if let Some(del_id) = state.confirm_delete_face.clone() {
                 theme::card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -4373,7 +6831,9 @@ pub fn show_faces(
                 theme::empty_state(ui, "Loading face gallery...");
             }
             ui.add_space(6.0);
-            theme::section_header(ui, "Recent Face Captures");
+            
+            });
+theme::panel(ui, "Recent Face Captures", None, |ui| {
             if let Some(arr) = faces
                 .and_then(|v| v.get("results"))
                 .and_then(|v| v.as_array())
@@ -4481,7 +6941,9 @@ pub fn show_faces(
             } else {
                 theme::empty_state(ui, "Loading face results...");
             }
-        });
+        
+            });
+});
     refresh
 }
 
@@ -4522,7 +6984,7 @@ pub fn show_events_evidence(
         .filter_map(|r| jstr(r, &["event_id", "id"]).map(str::to_string))
         .collect();
 
-    theme::section_header(ui, "Events & Tamper-Evident Chain");
+    theme::panel(ui, "Incident log & Evidence Chain", None, |ui| {
     ui.horizontal_wrapped(|ui| {
         if let Some(ev) = evidence {
             let ok = jbool(ev, &["ok", "verified"]).unwrap_or(false);
@@ -4784,6 +7246,7 @@ pub fn show_events_evidence(
                 });
         });
     }
+    });
     refresh
 }
 
@@ -5404,7 +7867,7 @@ pub fn show_settings(
     egui::ScrollArea::vertical()
         .id_salt("settings_scroll")
         .show(ui, |ui| {
-            theme::section_header(ui, "Adaptive Calibration");
+            theme::panel(ui, "Adaptive Calibration", None, |ui| {
             theme::card(ui, |ui| {
                 refresh |= calibration_controls(ui, api, state);
                 if let Some(cal) = status.and_then(|s| s.pointer("/learning/calibration")) {
@@ -5427,7 +7890,9 @@ pub fn show_settings(
             });
 
             ui.add_space(6.0);
-            theme::section_header(ui, "Offline Retraining");
+            
+            });
+theme::panel(ui, "Offline Retraining", None, |ui| {
             theme::card(ui, |ui| {
                 refresh |= retrain_controls(ui, api, state, false);
                 ui.add_space(4.0);
@@ -5435,7 +7900,9 @@ pub fn show_settings(
             });
 
             ui.add_space(6.0);
-            theme::section_header(ui, "Learning Review Pool & Box Review");
+            
+            });
+theme::panel(ui, "Learning Review Pool & Box Review", None, |ui| {
             let items: Vec<Value> = learn_pool
                 .and_then(|v| v["items"].as_array())
                 .cloned()
@@ -5571,7 +8038,9 @@ pub fn show_settings(
             });
 
             ui.add_space(8.0);
-            theme::section_header(ui, "Client Settings & Local Server");
+            
+            });
+theme::panel(ui, "Backend Process Management & Client Settings", None, |ui| {
             if !state.server_paths_synced {
                 state.server_paths_synced = true;
                 if let Some(st) = status {
@@ -5723,13 +8192,19 @@ pub fn show_settings(
             });
 
             ui.add_space(8.0);
-            theme::section_header(ui, "Remote Access");
+            
+            });
+theme::panel(ui, "Remote Access", None, |ui| {
             remote_access_panel(ui, settings, tunnel_mgr, state, status);
 
             ui.add_space(8.0);
-            theme::section_header(ui, "Pipeline Config");
+            
+            });
+theme::panel(ui, "Pipeline Config", None, |ui| {
             refresh |= pipeline_config_editor(ui, api, state);
-        });
+        
+            });
+});
     refresh
 }
 

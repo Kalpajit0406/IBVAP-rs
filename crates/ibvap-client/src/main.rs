@@ -1,12 +1,16 @@
 //! IBVAP-rs native desktop command center (`eframe` / `egui`).
 mod client;
+mod icons;
 mod live_ws;
 mod managers;
 mod panels;
 mod theme;
 
 use client::{ApiClient, ClientSettings};
-use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, TextureHandle};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Rect, RichText,
+    Sense, Stroke, TextureHandle,
+};
 use ibvap_core::Fence;
 use live_ws::LiveWsClient;
 use managers::{ServerManager, TunnelManager};
@@ -63,6 +67,8 @@ struct PolledData {
     last_top_event_id: String,
     /// Round-trip latency of the most recent successful `/status` poll.
     latency_ms: Option<u64>,
+    /// Unix seconds of the most recent successful `/status` poll (data age).
+    last_ok_unix: Option<i64>,
 }
 
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8090";
@@ -111,7 +117,7 @@ const MONTHS: [&str; 12] = [
 /// Pure clock formatting from Unix seconds: local `HH:MM:SS` at
 /// `offset_secs` east of UTC, plus the Zulu date-time group
 /// `DDHHMMZ MMM YY` (always UTC).
-fn format_clock(unix_secs: i64, offset_secs: i64) -> (String, String) {
+pub(crate) fn format_clock(unix_secs: i64, offset_secs: i64) -> (String, String) {
     let local_rem = (unix_secs + offset_secs).rem_euclid(86_400);
     let local = format!(
         "{:02}:{:02}:{:02}",
@@ -137,7 +143,7 @@ fn format_clock(unix_secs: i64, offset_secs: i64) -> (String, String) {
 /// `GetTimeZoneInformation` (same direct-FFI pattern as the alarm beep);
 /// other platforms shell out to `date +%z` once. Falls back to UTC.
 /// Note: a DST transition mid-session is picked up on next launch.
-fn local_offset_secs() -> i64 {
+pub(crate) fn local_offset_secs() -> i64 {
     use std::sync::OnceLock;
     static OFFSET: OnceLock<i64> = OnceLock::new();
     *OFFSET.get_or_init(detect_local_offset_secs)
@@ -397,11 +403,10 @@ impl ConfirmDialog {
     }
 
     fn show(&self, ctx: &egui::Context) -> Option<bool> {
-        let mut open = true;
         let mut decision = None;
         egui::Window::new(&self.title)
             .id(egui::Id::new("confirm_dialog"))
-            .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .default_width(380.0)
@@ -409,30 +414,44 @@ impl ConfirmDialog {
             .frame(
                 egui::Frame::new()
                     .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0_f32, theme::RED.gamma_multiply(0.7)))
-                    .corner_radius(egui::CornerRadius::same(3))
-                    .inner_margin(egui::Margin::same(14)),
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin {
+                        left: 20,
+                        right: 16,
+                        top: 18,
+                        bottom: 12,
+                    }),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new(&self.body).color(theme::TEXT).size(12.5));
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new(&self.title)
+                        .family(theme::bold_family())
+                        .size(15.0)
+                        .color(theme::TEXT),
+                );
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let confirm = ui.add(
-                        egui::Button::new(
-                            RichText::new(&self.action_label).color(theme::RED).strong(),
-                        )
-                        .fill(theme::RED.gamma_multiply(0.16))
-                        .stroke(Stroke::new(1.0_f32, theme::RED.gamma_multiply(0.75))),
-                    );
-                    if confirm.clicked() {
+                ui.label(RichText::new(&self.body).color(theme::MUTED).size(13.0));
+                ui.add_space(14.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::filled_button(
+                        ui,
+                        &self.action_label.to_uppercase(),
+                        theme::RED,
+                        Color32::WHITE,
+                    )
+                    .clicked()
+                    {
                         decision = Some(true);
                     }
-                    if ui.button("Cancel").clicked() {
+                    ui.add_space(6.0);
+                    if theme::link_button(ui, "CANCEL", theme::MUTED).clicked() {
                         decision = Some(false);
                     }
                 });
             });
-        if !open {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             decision = Some(false);
         }
         decision
@@ -460,7 +479,7 @@ fn is_error_log_line(line: &str) -> bool {
         || lower.contains("fatal")
 }
 
-fn snapshot_url_for_event(ev: &Value) -> Option<String> {
+pub(crate) fn snapshot_url_for_event(ev: &Value) -> Option<String> {
     let file = ev["snapshot"]
         .as_str()
         .or_else(|| ev["snap"].as_str())
@@ -477,6 +496,408 @@ fn snapshot_url_for_event(ev: &Value) -> Option<String> {
             file
         ))
     }
+}
+
+// ── command-shell presentation helpers (mirroring the Flutter chrome) ──────
+
+/// Four-state link view used by the header badge, the link-warning strip and
+/// the footer. A failed `/status` poll is offline, a live `/status` without
+/// the websocket feed is degraded, and no payload yet is still connecting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkState {
+    Online,
+    Degraded,
+    Connecting,
+    Offline,
+}
+
+fn link_style(link: LinkState) -> (Color32, &'static str) {
+    match link {
+        LinkState::Online => (theme::GREEN, "LINK UP"),
+        LinkState::Degraded => (theme::AMBER, "DEGRADED"),
+        LinkState::Connecting => (theme::AMBER, "CONNECTING"),
+        LinkState::Offline => (theme::RED, "LINK DOWN"),
+    }
+}
+
+fn link_state(data: &PolledData, ws_ok: bool) -> LinkState {
+    if data.error.is_some() {
+        LinkState::Offline
+    } else if data.status.is_none() {
+        LinkState::Connecting
+    } else if ws_ok {
+        LinkState::Online
+    } else {
+        LinkState::Degraded
+    }
+}
+
+fn color_lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// `1s`, `12s`, `3m 05s`, `2h 10m`, `<1s` - the footer / banner age format.
+fn fmt_age_secs(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 1 {
+        "<1s".to_string()
+    } else if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// Age of the displayed `/status` picture in seconds (`None` before the first
+/// good poll).
+fn data_age_secs(data: &PolledData) -> Option<i64> {
+    data.last_ok_unix.map(|t| (unix_now_secs() - t).max(0))
+}
+
+/// Host[:port] of a URL (`http://192.168.1.5:8090/` → `192.168.1.5:8090`).
+fn url_host(url: &str) -> String {
+    let u = url.trim();
+    let rest = u.split_once("://").map(|(_, r)| r).unwrap_or(u);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit('@').next().unwrap_or(host);
+    if host.is_empty() {
+        u.to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+/// `CAM-07` (ids are 1-based for display, matching the panel code).
+pub(crate) fn cam_label(cam_id: i64) -> String {
+    format!("CAM-{:02}", cam_id + 1)
+}
+
+/// Operator-readable drivers of the aggregate threat picture, most severe
+/// first: `WEAPON CAM-02`, `BREACH CAM-00`, `CRIMINAL CAM-03`, `CRITICAL …`,
+/// then `HIGH …` / `POSTURE …`. Sources are the live websocket feed metadata
+/// and `/status.meta` (the reference's `ThreatPicture.from`).
+fn threat_reasons(
+    feeds: &HashMap<i64, live_ws::CameraFeed>,
+    data: &PolledData,
+) -> Vec<String> {
+    let mut crit: Vec<String> = Vec::new();
+    let mut high: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut push = |list: &mut Vec<String>, seen: &mut Vec<String>, s: String| {
+        if !seen.contains(&s) {
+            seen.push(s.clone());
+            list.push(s);
+        }
+    };
+    let mut cams: Vec<i64> = feeds.keys().copied().collect();
+    cams.sort_unstable();
+    for cam in cams {
+        let Some(feed) = feeds.get(&cam) else { continue };
+        let Some(meta) = &feed.meta else { continue };
+        let label = cam_label(cam);
+        let level = meta.risk.level.as_str();
+        if meta.risk.weapon {
+            push(&mut crit, &mut seen, format!("WEAPON {label}"));
+        }
+        if meta.risk.criminal_match {
+            push(&mut crit, &mut seen, format!("CRIMINAL {label}"));
+        }
+        if level == "Critical" && !meta.risk.weapon {
+            push(&mut crit, &mut seen, format!("CRITICAL {label}"));
+        } else if level == "High" && !meta.risk.weapon && !meta.risk.criminal_match {
+            push(&mut high, &mut seen, format!("HIGH {label}"));
+        }
+    }
+    if let Some(meta) = data
+        .status
+        .as_ref()
+        .and_then(|s| s.get("meta"))
+        .and_then(|m| m.as_object())
+    {
+        let mut keys: Vec<i64> = meta.keys().filter_map(|k| k.parse::<i64>().ok()).collect();
+        keys.sort_unstable();
+        for id in keys {
+            let Some(m) = meta.get(&id.to_string()) else { continue };
+            let label = cam_label(id);
+            let level = m["level"].as_str().unwrap_or("Normal");
+            let weapon = m["weapon"].as_bool().unwrap_or(false) || m["armed"].as_bool().unwrap_or(false);
+            let breach = m["breach"].as_bool().unwrap_or(false);
+            let anomalies = m["anomalies"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+            if weapon {
+                push(&mut crit, &mut seen, format!("WEAPON {label}"));
+            }
+            if breach {
+                push(&mut crit, &mut seen, format!("BREACH {label}"));
+            }
+            if level == "Critical" && !weapon && !breach {
+                push(&mut crit, &mut seen, format!("CRITICAL {label}"));
+            }
+            if weapon || breach || level == "Critical" {
+                continue;
+            }
+            if level == "High" {
+                push(&mut high, &mut seen, format!("HIGH {label}"));
+            }
+            if anomalies {
+                push(&mut high, &mut seen, format!("POSTURE {label}"));
+            }
+        }
+    }
+    crit.extend(high);
+    crit
+}
+
+/// Cameras reporting into the threat picture: `/status.mosaic.ids` when the
+/// server lists them, otherwise the number of live websocket feeds.
+fn cams_reporting(feeds: &HashMap<i64, live_ws::CameraFeed>, data: &PolledData) -> usize {
+    let from_status = data
+        .status
+        .as_ref()
+        .and_then(|s| s.pointer("/mosaic/ids"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if from_status > 0 {
+        from_status
+    } else {
+        feeds.len()
+    }
+}
+
+fn alarm_title(ev: &Value) -> String {
+    ev["category"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("event")
+        .to_uppercase()
+}
+
+fn alarm_detail(ev: &Value) -> String {
+    for key in ["detail", "description", "message", "zone", "plate", "label"] {
+        if let Some(s) = ev[key].as_str().filter(|s| !s.trim().is_empty()) {
+            return s.to_string();
+        }
+    }
+    format!("score {:.2}", ev["score"].as_f64().unwrap_or(0.0))
+}
+
+fn alarm_time(ev: &Value) -> String {
+    match ev["ts"].as_i64().or_else(|| ev["timestamp"].as_i64()) {
+        Some(ts) if ts > 0 => format_clock(ts, local_offset_secs()).0,
+        _ => "--:--:--".to_string(),
+    }
+}
+
+/// 1x54 vertical rule between header sections.
+fn header_divider(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(1.0, 54.0), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, theme::BORDER);
+}
+
+/// `ConnectionBadge`: 7px status dot, tracked label and (when online) the
+/// `/status` round-trip in ms.
+fn connection_badge(ui: &mut egui::Ui, link: LinkState, latency_ms: Option<u64>) {
+    let (color, label) = link_style(link);
+    let (dot, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), Sense::hover());
+    let p = ui.painter();
+    if link == LinkState::Online {
+        p.circle_filled(dot.center(), 5.5, theme::tint(color, 0.25));
+    }
+    p.circle_filled(dot.center(), 3.5, color);
+    ui.add_space(7.0);
+    ui.label(
+        RichText::new(theme::tracked(label))
+            .family(theme::bold_family())
+            .size(10.0)
+            .color(color),
+    );
+    if link == LinkState::Online {
+        if let Some(ms) = latency_ms {
+            ui.add_space(6.0);
+            ui.label(theme::data(format!("{ms}ms"), 10.0, theme::MUTED));
+        }
+    }
+}
+
+/// `_ServerChip`: outlined host chip with a server glyph and edit hint.
+fn server_chip(ui: &mut egui::Ui, host: &str) -> egui::Response {
+    let inner = egui::Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin {
+            left: 8,
+            right: 8,
+            top: 4,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                icons::icon(ui, icons::Icon::Server, 13.0, theme::MUTED);
+                ui.add_space(6.0);
+                ui.label(theme::data(host, 11.0, theme::TEXT));
+                ui.add_space(4.0);
+                icons::icon(ui, icons::Icon::Edit, 11.0, theme::FAINT);
+            });
+        });
+    inner
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Change server")
+}
+
+/// Tinted, outlined, clickable pill whose content is laid out horizontally by
+/// `add_contents` (the backend state pill in the header).
+fn pill_button(
+    ui: &mut egui::Ui,
+    fill: Color32,
+    border: Color32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let inner = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin {
+            left: 10,
+            right: 8,
+            top: 6,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| add_contents(ui));
+        });
+    inner
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One row of the backend popup menu: 16px glyph, 8px gap, 12px label.
+fn menu_row(
+    ui: &mut egui::Ui,
+    icon: icons::Icon,
+    icon_color: Color32,
+    label: &str,
+    text_color: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(200.0), 28.0),
+        Sense::click(),
+    );
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect.shrink2(egui::vec2(2.0, 1.0)),
+            CornerRadius::same(3),
+            theme::tint(Color32::WHITE, 0.06),
+        );
+    }
+    icons::paint(
+        ui,
+        Rect::from_center_size(
+            egui::pos2(rect.left() + 16.0, rect.center().y),
+            egui::vec2(16.0, 16.0),
+        ),
+        icon,
+        icon_color,
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 32.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(12.0, FontFamily::Proportional),
+        text_color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// AlarmBanner action button: white outline, white fill when `filled`.
+fn banner_button(ui: &mut egui::Ui, label: &str, filled: bool) -> egui::Response {
+    let dark = Color32::from_rgb(0x7A, 0x14, 0x14);
+    let text = RichText::new(theme::tracked(label))
+        .family(theme::bold_family())
+        .size(10.5)
+        .color(if filled { dark } else { Color32::WHITE });
+    ui.add(
+        egui::Button::new(text)
+            .fill(if filled { Color32::WHITE } else { Color32::TRANSPARENT })
+            .stroke(Stroke::new(1.0_f32, Color32::WHITE)),
+    )
+}
+
+/// `StatusFooter._item`: 9px faint label + 5px gap + 10.5px mono value.
+fn footer_item(ui: &mut egui::Ui, key: &str, value: &str, color: Option<Color32>) {
+    ui.label(
+        RichText::new(theme::tracked(key))
+            .family(theme::bold_family())
+            .size(9.0)
+            .color(theme::FAINT),
+    );
+    ui.add_space(5.0);
+    ui.label(theme::data(
+        value,
+        10.5,
+        color.unwrap_or(theme::MUTED),
+    ));
+    ui.add_space(18.0);
+}
+
+/// Shown for the Monitor stage while no `/status` payload has arrived:
+/// `BackendOfflineCard`-style notice with a retry action.
+pub(crate) fn offline_card(ui: &mut egui::Ui, error: Option<&str>) -> bool {
+    let mut retry = false;
+    let w = (ui.available_width() - 40.0).clamp(240.0, 520.0);
+    ui.vertical_centered(|ui| {
+        ui.add_space(28.0);
+        egui::Frame::new()
+            .fill(theme::SURFACE)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_width(w);
+                ui.horizontal(|ui| {
+                    icons::icon(ui, icons::Icon::Server, 26.0, theme::MUTED);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("Server unreachable")
+                                .family(theme::bold_family())
+                                .size(14.0)
+                                .color(theme::TEXT),
+                        );
+                        ui.label(
+                            RichText::new(
+                                error.unwrap_or("No response from the IBVAP-rs server yet."),
+                            )
+                            .size(11.5)
+                            .color(theme::MUTED),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "Start the backend with \u{201c}Turn On Backend\u{201d} in the header, \
+                         or check the server address from the header chip.",
+                    )
+                    .size(11.5)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(10.0);
+                if theme::outline_button(ui, "RETRY").clicked() {
+                    retry = true;
+                }
+            });
+    });
+    retry
 }
 
 struct IbvapApp {
@@ -498,6 +919,11 @@ struct IbvapApp {
     console_errors_only: bool,
     server_dialog: Option<ServerDialog>,
     pending_confirm: Option<(ConfirmDialog, ConfirmAction)>,
+    backend_menu_open: bool,
+    backend_menu_modes: bool,
+    backend_menu_pos: egui::Pos2,
+    backend_menu_just_opened: bool,
+    toast_seen: Option<(String, f64)>,
 }
 
 impl IbvapApp {
@@ -546,6 +972,11 @@ impl IbvapApp {
             console_errors_only: false,
             server_dialog: None,
             pending_confirm: None,
+            backend_menu_open: false,
+            backend_menu_modes: false,
+            backend_menu_pos: egui::Pos2::ZERO,
+            backend_menu_just_opened: false,
+            toast_seen: None,
         }
     }
 
@@ -577,6 +1008,7 @@ impl IbvapApp {
             d.events = None;
             d.status = None;
             d.latency_ms = None;
+            d.last_ok_unix = None;
             d.last_top_event_id.clear();
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -619,6 +1051,7 @@ impl IbvapApp {
                             let mut d = polled.lock().unwrap();
                             d.status = Some(st);
                             d.latency_ms = Some(latency_ms);
+                            d.last_ok_unix = Some(unix_now_secs());
                             d.error = None;
                         }
                         Err(e) => {
@@ -744,165 +1177,417 @@ impl IbvapApp {
         feeds: &HashMap<i64, live_ws::CameraFeed>,
         ws_ok: bool,
     ) {
-        let unacked = unacked_rows(data.events.as_ref()).len();
+        let unacked_n = unacked_rows(data.events.as_ref()).len();
         let threat = threat_readout(feeds, data);
+        let link = link_state(data, ws_ok);
+        let link_up = link == LinkState::Online;
         let backend_running = self.server_mgr.is_running();
+        let backend_pid = self.server_mgr.pid();
+        let backend_managed = self.server_mgr.managed;
+        let backend_up = self.server_mgr.uptime_secs().unwrap_or(0);
         let retraining = data
             .status
             .as_ref()
             .and_then(|s| s.pointer("/learning/last_train/state"))
             .and_then(|v| v.as_str())
             == Some("running");
+        // A managed child that is alive but has not answered `/status` yet is
+        // still booting: show the orange "Starting Backend…" pill for a while.
+        let is_starting =
+            backend_running && backend_managed && !link_up && backend_up < 25;
+
+        let reasons = threat_reasons(feeds, data);
+        let (lvl_label, lvl_color): (&str, Color32) = if link_up {
+            (
+                threat.tier.label(),
+                theme::threat_color(threat.tier.label()),
+            )
+        } else {
+            ("UNKNOWN", theme::MUTED)
+        };
+        let reason_line = if reasons.is_empty() {
+            if !link_up {
+                "no live picture".to_string()
+            } else {
+                let n = cams_reporting(feeds, data);
+                format!("{n} cam{} reporting", if n == 1 { "" } else { "s" })
+            }
+        } else {
+            let head = reasons
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" \u{00B7} ");
+            if reasons.len() > 2 {
+                format!("{head}  +{}", reasons.len() - 2)
+            } else {
+                head
+            }
+        };
+        let reason_tip = format!(
+            "{}\nRISK {:.0}% \u{00B7} THREATS {} \u{00B7} BREACHES {} \u{00B7} UNACKED {}",
+            if reasons.is_empty() {
+                "Threat condition".to_string()
+            } else {
+                reasons.join("\n")
+            },
+            threat.max_risk * 100.0,
+            threat.active_threats,
+            threat.active_breaches,
+            threat.unacked
+        );
+        let host = url_host(&self.api.base);
+
         let mut toggle_alerts = false;
         let mut refresh = false;
-        let mut toggle_console = false;
         let mut open_server_dialog = false;
-        // 0 = start, 1 = restart, 2 = stop (needs confirmation).
+        let mut menu_toggle = false;
+        let mut menu_anchor: Option<egui::Pos2> = None;
+        // 0 = start, 1 = restart, 2 = stop (needs confirmation), 3 = console.
         let mut backend_action: Option<u8> = None;
+
         egui::TopBottomPanel::top("ibvap_header")
-            .exact_height(48.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .inner_margin(egui::Margin {
-                        left: 12,
-                        right: 12,
-                        top: 6,
-                        bottom: 6,
-                    }),
-            )
+            .exact_height(54.0)
+            .frame(egui::Frame::new().fill(theme::SURFACE))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("IBVAP")
-                            .size(19.0)
-                            .strong()
-                            .color(theme::TEXT),
-                    );
-                    ui.label(
-                        RichText::new("COMMAND")
-                            .size(10.0)
-                            .color(theme::CYAN)
-                            .strong(),
-                    );
-                    ui.add_space(6.0);
-                    // Aggregate threat readout beside the brand.
-                    theme::status_badge(
-                        ui,
-                        &format!(
-                            "{} · RISK {:.0}% · T{} B{} U{}",
-                            threat.tier.label(),
-                            threat.max_risk * 100.0,
-                            threat.active_threats,
-                            threat.active_breaches,
-                            threat.unacked
-                        ),
-                        theme::threat_color(threat.tier.label()),
-                    )
-                    .on_hover_text(
-                        "Threat tier from live-feed risk (score/level/weapon/criminal), \
-                         active geofence breaches (B) and unacked alerts (U). \
-                         T = feeds currently threatening.",
-                    );
-                    let latency = data
-                        .latency_ms
-                        .map(|ms| format!(" {ms}ms"))
-                        .unwrap_or_default();
-                    let (link_txt, link_col) = if data.error.is_some() {
-                        ("● OFFLINE".to_string(), theme::RED)
-                    } else if ws_ok {
-                        (format!("● LIVE{latency}"), theme::GREEN)
-                    } else {
-                        (format!("● REST{latency}"), theme::AMBER)
-                    };
-                    theme::status_badge(ui, &link_txt, link_col)
-                        .on_hover_text("Latency of the last /status poll");
-                    if theme::status_badge(ui, &self.api.base, theme::MUTED)
-                        .interact(egui::Sense::click())
-                        .on_hover_text("Click to change server")
-                        .clicked()
-                    {
-                        open_server_dialog = true;
-                    }
-                    if unacked > 0
-                        && theme::status_badge(ui, &format!("ALARMS {}", unacked), theme::RED)
-                            .interact(egui::Sense::click())
-                            .clicked()
-                    {
-                        toggle_alerts = true;
-                    }
-                    if retraining {
-                        ui.add(egui::Spinner::new().size(13.0));
-                        theme::status_badge(ui, "RETRAINING", theme::AMBER);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (local, dtg) = header_clock();
-                        ui.label(
-                            RichText::new(format!("{local} L · {dtg}"))
-                                .monospace()
-                                .size(11.5)
-                                .color(theme::MUTED),
-                        )
-                        .on_hover_text("Local time · Zulu date-time group");
-                        if ui.small_button("Refresh").clicked() {
-                            refresh = true;
-                        }
-                        if ui.selectable_label(self.show_console, "Console").clicked() {
-                            toggle_console = true;
-                        }
-                        let bell = if unacked > 0 {
-                            format!("Alerts ({unacked})")
-                        } else {
-                            "Alerts".to_string()
-                        };
-                        if ui.selectable_label(self.show_alerts, bell).clicked() {
-                            toggle_alerts = true;
-                        }
-                        // Local backend Start/Restart/Stop pill.
-                        if ui
-                            .add_enabled(backend_running, egui::Button::new("Stop").small())
-                            .on_hover_text("Stop the local backend (asks first)")
-                            .clicked()
-                        {
-                            backend_action = Some(2);
-                        }
-                        if ui
-                            .add_enabled(backend_running, egui::Button::new("Restart").small())
-                            .on_hover_text("Restart the local backend")
-                            .clicked()
-                        {
-                            backend_action = Some(1);
-                        }
-                        if ui
-                            .add_enabled(!backend_running, egui::Button::new("Start").small())
-                            .on_hover_text("Start the local backend")
-                            .clicked()
-                        {
-                            backend_action = Some(0);
-                        }
-                        theme::status_badge(
+                let row_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row_w, 54.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let full = ui.max_rect();
+                        ui.painter().hline(
+                            full.x_range(),
+                            full.bottom() - 0.5,
+                            Stroke::new(1.0_f32, theme::BORDER),
+                        );
+
+                        // ── brand ────────────────────────────────────────────
+                        ui.add_space(16.0);
+                        let (box_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(30.0, 30.0), Sense::hover());
+                        ui.painter().rect_stroke(
+                            box_rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.4_f32, theme::GREEN),
+                            egui::StrokeKind::Inside,
+                        );
+                        icons::paint(
                             ui,
-                            if backend_running {
-                                "SRV ●"
-                            } else {
-                                "SRV ○"
+                            Rect::from_center_size(box_rect.center(), egui::vec2(18.0, 18.0)),
+                            icons::Icon::Shield,
+                            theme::GREEN,
+                        );
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.label(
+                                    RichText::new("I\u{2009}B\u{2009}")
+                                        .family(theme::bold_family())
+                                        .size(15.0)
+                                        .color(theme::TEXT),
+                                );
+                                ui.label(
+                                    RichText::new("V\u{2009}A\u{2009}P")
+                                        .family(theme::bold_family())
+                                        .size(15.0)
+                                        .color(theme::GREEN),
+                                );
+                            });
+                            ui.label(
+                                RichText::new(theme::tracked("BORDER SURVEILLANCE C2"))
+                                    .family(theme::bold_family())
+                                    .size(8.5)
+                                    .color(theme::MUTED),
+                            );
+                        });
+                        ui.add_space(16.0);
+                        header_divider(ui);
+
+                        // ── threat readout (250px) ───────────────────────────
+                        let readout_bg = if link_up && lvl_color == theme::RED {
+                            theme::tint(theme::RED, 0.16)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        egui::Frame::new()
+                            .fill(readout_bg)
+                            .inner_margin(Margin {
+                                left: 14,
+                                right: 14,
+                                top: 0,
+                                bottom: 0,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(250.0 - 28.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let (bar, _) = ui.allocate_exact_size(
+                                        egui::vec2(4.0, 34.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(bar, 0.0, lvl_color);
+                                    ui.add_space(10.0);
+                                    let inner = ui
+                                        .allocate_ui_with_layout(
+                                            egui::vec2(188.0, 54.0),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.y = 0.0;
+                                                ui.add_space(5.0);
+                                                ui.label(
+                                                    RichText::new(theme::tracked(
+                                                        "THREAT CONDITION",
+                                                    ))
+                                                    .family(theme::bold_family())
+                                                    .size(8.5)
+                                                    .color(theme::MUTED),
+                                                );
+                                                ui.add_space(1.0);
+                                                ui.label(
+                                                    RichText::new(theme::tracked(lvl_label))
+                                                        .family(theme::mono_bold_family())
+                                                        .size(15.0)
+                                                        .color(lvl_color),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(reason_line.clone())
+                                                            .size(10.0)
+                                                            .color(theme::MUTED),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        )
+                                        .response;
+                                    inner.on_hover_text(reason_tip.clone());
+                                });
+                            });
+                        header_divider(ui);
+
+                        // ── middle: link badge, server chip, retraining ──────
+                        let mid_w = (ui.available_width() - 560.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(mid_w, 54.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.add_space(14.0);
+                                connection_badge(ui, link, data.latency_ms);
+                                ui.add_space(14.0);
+                                if server_chip(ui, &host).clicked() {
+                                    open_server_dialog = true;
+                                }
+                                if retraining {
+                                    ui.add_space(14.0);
+                                    ui.add(egui::Spinner::new().size(11.0).color(theme::AMBER));
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(theme::tracked("RETRAINING"))
+                                            .family(theme::bold_family())
+                                            .size(10.0)
+                                            .color(theme::AMBER),
+                                    );
+                                }
                             },
-                            if backend_running {
-                                theme::GREEN
+                        );
+
+                        // ── right cluster (laid out right to left) ───────────
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            // DtgClock: local HH:MM:SS over the Zulu DTG
+                            ui.add_space(16.0);
+                            let (local, dtg) = header_clock();
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(116.0, 54.0),
+                                Layout::top_down(Align::Max),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add_space(10.0);
+                                    ui.label(theme::data_bold(local, 15.0, theme::TEXT));
+                                    ui.label(
+                                        RichText::new(dtg)
+                                            .family(FontFamily::Monospace)
+                                            .size(9.5)
+                                            .color(theme::MUTED),
+                                    );
+                                },
+                            );
+                            ui.add_space(16.0);
+                            header_divider(ui);
+                            // Refresh now (F5)
+                            if theme::icon_button(
+                                ui,
+                                icons::Icon::Sync,
+                                18.0,
+                                theme::MUTED,
+                                "Refresh now (F5)",
+                            )
+                            .clicked()
+                            {
+                                refresh = true;
+                            }
+                            ui.add_space(6.0);
+                            // Alert log (bell with pending badge)
+                            let bell = theme::icon_button(
+                                ui,
+                                icons::Icon::Bell,
+                                16.0,
+                                if unacked_n > 0 {
+                                    theme::RED
+                                } else {
+                                    theme::MUTED
+                                },
+                                "Alert log",
+                            );
+                            if unacked_n > 0 {
+                                let br = Rect::from_min_size(
+                                    egui::pos2(bell.rect.right() - 14.0, bell.rect.top() + 2.0),
+                                    egui::vec2(14.0, 13.0),
+                                );
+                                let p = ui.painter();
+                                p.rect_filled(br, CornerRadius::same(6), theme::RED);
+                                p.text(
+                                    br.center(),
+                                    Align2::CENTER_CENTER,
+                                    unacked_n.min(99).to_string(),
+                                    FontId::new(8.0, theme::bold_family()),
+                                    Color32::WHITE,
+                                );
+                            }
+                            if bell.clicked() {
+                                toggle_alerts = true;
+                            }
+                            ui.add_space(2.0);
+                            // BackendControlButton
+                            if is_starting {
+                                let resp = pill_button(
+                                    ui,
+                                    theme::tint(theme::AMBER, 0.13),
+                                    theme::tint(theme::AMBER, 0.9),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.add(egui::Spinner::new().size(12.0).color(theme::AMBER));
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Starting Backend\u{2026}")
+                                                .family(theme::bold_family())
+                                                .size(11.0)
+                                                .color(theme::AMBER),
+                                        );
+                                    },
+                                );
+                                if resp.clicked() {
+                                    backend_action = Some(3);
+                                }
+                            } else if backend_running || link_up {
+                                let label = match backend_pid {
+                                    Some(pid) => format!("Backend (PID {pid})"),
+                                    None => "Backend Online".to_string(),
+                                };
+                                let resp = pill_button(
+                                    ui,
+                                    theme::tint(theme::GREEN, 0.12),
+                                    theme::tint(theme::GREEN, 0.45),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        let (dot, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dot.center(), 4.0, theme::GREEN);
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(label.as_str())
+                                                .family(theme::bold_family())
+                                                .size(11.0)
+                                                .color(theme::GREEN),
+                                        );
+                                        ui.add_space(4.0);
+                                        icons::icon(ui, icons::Icon::ChevronDown, 12.0, theme::GREEN);
+                                    },
+                                );
+                                let resp = resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Backend Controls");
+                                if resp.clicked() {
+                                    menu_toggle = true;
+                                    menu_anchor =
+                                        Some(egui::pos2(resp.rect.left(), resp.rect.bottom() + 2.0));
+                                }
                             } else {
-                                theme::MUTED
-                            },
-                        )
-                        .on_hover_text(format!("Local backend: {}", self.server_mgr.status));
-                    });
-                });
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(158.0, 30.0),
+                                    Sense::click(),
+                                );
+                                let fill = if resp.is_pointer_button_down_on() {
+                                    theme::GREEN.gamma_multiply(0.82)
+                                } else if resp.hovered() {
+                                    theme::GREEN.gamma_multiply(0.92)
+                                } else {
+                                    theme::GREEN
+                                };
+                                ui.painter().rect_filled(rect, CornerRadius::same(3), fill);
+                                icons::paint(
+                                    ui,
+                                    Rect::from_center_size(
+                                        egui::pos2(rect.left() + 18.0, rect.center().y),
+                                        egui::vec2(14.0, 14.0),
+                                    ),
+                                    icons::Icon::Play,
+                                    Color32::BLACK,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 30.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "Turn On Backend",
+                                    FontId::new(12.0, theme::bold_family()),
+                                    Color32::BLACK,
+                                );
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    backend_action = Some(0);
+                                }
+                                ui.add_space(4.0);
+                                let more = theme::icon_button(
+                                    ui,
+                                    icons::Icon::ChevronDown,
+                                    12.0,
+                                    theme::GREEN,
+                                    "Choose Startup Mode",
+                                );
+                                if more.clicked() {
+                                    menu_toggle = true;
+                                    menu_anchor = Some(egui::pos2(
+                                        more.rect.right() - 226.0,
+                                        more.rect.bottom() + 2.0,
+                                    ));
+                                }
+                                ui.add_space(4.0);
+                                if theme::icon_button(
+                                    ui,
+                                    icons::Icon::Terminal,
+                                    18.0,
+                                    theme::MUTED,
+                                    "Backend Console",
+                                )
+                                .clicked()
+                                {
+                                    backend_action = Some(3);
+                                }
+                            }
+                        });
+                    },
+                );
             });
+
         if toggle_alerts {
             self.show_alerts = !self.show_alerts;
-        }
-        if toggle_console {
-            self.show_console = !self.show_console;
         }
         if refresh {
             self.force_refresh.store(true, Ordering::Relaxed);
@@ -912,18 +1597,140 @@ impl IbvapApp {
                 url: self.settings.server_url.clone(),
             });
         }
+
+        // ── backend popup menu (positioned under the pill) ────────────────
+        if menu_toggle {
+            if self.backend_menu_open {
+                self.backend_menu_open = false;
+            } else {
+                self.backend_menu_open = true;
+                self.backend_menu_modes = !(backend_running || link_up);
+                let a = menu_anchor.unwrap_or(egui::pos2(900.0, 56.0));
+                let screen = ctx.screen_rect();
+                self.backend_menu_pos = egui::pos2(
+                    a.x.clamp(4.0, (screen.right() - 240.0).max(4.0)),
+                    a.y.min((screen.bottom() - 180.0).max(4.0)),
+                );
+                self.backend_menu_just_opened = true;
+            }
+        }
+        if self.backend_menu_open {
+            let just_opened = self.backend_menu_just_opened;
+            self.backend_menu_just_opened = false;
+            let modes = self.backend_menu_modes;
+            let mut chosen: Option<u8> = None;
+            let area = egui::Area::new(egui::Id::new("ibvap_backend_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(self.backend_menu_pos)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0x1E, 0x29, 0x3B))
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::same(4))
+                        .show(ui, |ui| {
+                            ui.set_min_width(214.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if modes {
+                                if menu_row(
+                                    ui,
+                                    icons::Icon::Play,
+                                    theme::GREEN,
+                                    "Start server",
+                                    theme::TEXT,
+                                )
+                                .clicked()
+                                {
+                                    chosen = Some(0);
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.add_space(28.0);
+                                    ui.label(
+                                        RichText::new("Ports 8090 / 8443 \u{00B7} config.yaml")
+                                            .size(10.0)
+                                            .color(theme::MUTED),
+                                    );
+                                });
+                                ui.add_space(2.0);
+                                if menu_row(
+                                    ui,
+                                    icons::Icon::Terminal,
+                                    theme::MUTED,
+                                    "Open backend console",
+                                    theme::TEXT,
+                                )
+                                .clicked()
+                                {
+                                    chosen = Some(3);
+                                }
+                            } else {
+                                if menu_row(
+                                    ui,
+                                    icons::Icon::Terminal,
+                                    theme::GREEN,
+                                    "View Console Logs",
+                                    theme::TEXT,
+                                )
+                                .clicked()
+                                {
+                                    chosen = Some(3);
+                                }
+                                if menu_row(
+                                    ui,
+                                    icons::Icon::Sync,
+                                    theme::AMBER,
+                                    "Restart Backend",
+                                    theme::TEXT,
+                                )
+                                .clicked()
+                                {
+                                    chosen = Some(1);
+                                }
+                                if menu_row(
+                                    ui,
+                                    icons::Icon::Stop,
+                                    theme::RED,
+                                    "Stop Backend",
+                                    theme::RED,
+                                )
+                                .clicked()
+                                {
+                                    chosen = Some(2);
+                                }
+                            }
+                        });
+                });
+            let pointer = ctx.input(|i| i.pointer.interact_pos());
+            let over = pointer
+                .map(|p| area.response.rect.contains(p))
+                .unwrap_or(false);
+            let pressed = ctx.input(|i| i.pointer.any_pressed());
+            let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if let Some(code) = chosen {
+                self.backend_menu_open = false;
+                backend_action = Some(code);
+            } else if escaped || (!just_opened && pressed && !over) {
+                self.backend_menu_open = false;
+            }
+        }
+
         match backend_action {
             Some(0) => {
+                self.backend_menu_open = false;
                 self.server_mgr
                     .start(BACKEND_PORT, BACKEND_HTTPS_PORT, BACKEND_CONFIG);
+                self.show_console = true;
             }
             Some(1) => {
+                self.backend_menu_open = false;
                 self.server_mgr.stop();
                 self.server_mgr
                     .start(BACKEND_PORT, BACKEND_HTTPS_PORT, BACKEND_CONFIG);
+                self.show_console = true;
                 self.ui_state.toast = Some(("Backend restarting".into(), false));
             }
             Some(2) => {
+                self.backend_menu_open = false;
                 self.pending_confirm = Some((
                     ConfirmDialog::new(
                         "Stop local backend?",
@@ -935,178 +1742,539 @@ impl IbvapApp {
                     ConfirmAction::StopBackend,
                 ));
             }
+            Some(3) => {
+                self.backend_menu_open = false;
+                self.show_console = true;
+            }
             _ => {}
         }
     }
 
+    /// The reference stacks two strips under the header: the pulsing
+    /// `AlarmBanner` for the newest unacknowledged alarm and the
+    /// `_LinkWarning` strip while the link is degraded or down.
     fn show_banner(&mut self, ctx: &egui::Context, data: &PolledData, ws_ok: bool) {
         let unacked = unacked_rows(data.events.as_ref());
         let top_alarm = unacked
             .iter()
             .find(|r| matches!(r["severity"].as_str(), Some("Critical") | Some("High")))
             .cloned();
-        let offline = data.error.clone();
-        if offline.is_none() && top_alarm.is_none() && (ws_ok || data.status.is_none()) {
-            return;
-        }
-        egui::TopBottomPanel::top("ibvap_banner")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .inner_margin(egui::Margin {
-                        left: 12,
-                        right: 12,
-                        top: 3,
-                        bottom: 3,
-                    }),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(ref err) = offline {
-                        ui.label(
-                            RichText::new(format!("LINK LOST — {err}"))
-                                .color(theme::RED)
-                                .size(11.5)
-                                .strong(),
-                        );
-                    } else if let Some(ev) = top_alarm {
-                        theme::status_badge(
-                            ui,
-                            ev["severity"].as_str().unwrap_or("High"),
-                            theme::severity_color(ev["severity"].as_str().unwrap_or("High")),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "ALARM: {} on CAM-{:02}",
-                                ev["category"].as_str().unwrap_or("event"),
-                                ev["cam_id"].as_i64().unwrap_or(0) + 1
-                            ))
-                            .color(theme::TEXT)
-                            .strong(),
-                        );
-                        if ui.small_button("Open alerts").clicked() {
-                            self.show_alerts = true;
-                        }
-                    }
-                    if offline.is_none() && !ws_ok && data.status.is_some() {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new("Live link stale — using REST poll")
-                                    .color(theme::AMBER)
-                                    .size(11.0),
+        let link = link_state(data, ws_ok);
+        let offline = link == LinkState::Offline;
+        let warn = offline || link == LinkState::Degraded;
+
+        if let Some(ev) = top_alarm {
+            let n = unacked.len();
+            let t = ctx.input(|i| i.time) as f32;
+            // 700 ms out, 700 ms back (repeat reverse).
+            let pulse = 0.5 - 0.5 * (t * std::f32::consts::TAU / 1.4).cos();
+            let fill = color_lerp(
+                Color32::from_rgb(0x4A, 0x0E, 0x0E),
+                Color32::from_rgb(0x7A, 0x14, 0x14),
+                pulse,
+            );
+            let pink = Color32::from_rgb(0xFF, 0xC9, 0xC9);
+            let pale = Color32::from_rgb(0xFF, 0xDA, 0xDA);
+            let dark = Color32::from_rgb(0x7A, 0x14, 0x14);
+            let mut view = false;
+            let mut ack = false;
+            let mut ack_all = false;
+            egui::TopBottomPanel::top("ibvap_alarm_banner")
+                .exact_height(38.0)
+                .frame(egui::Frame::new().fill(fill))
+                .show(ctx, |ui| {
+                    let full = ui.max_rect();
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(full.min, egui::vec2(5.0, full.height())),
+                        0.0,
+                        theme::RED,
+                    );
+                    let row_w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(row_w, 38.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(10.0);
+                            if n > 1 {
+                                let r = banner_button(ui, "ACK ALL", false)
+                                    .on_hover_text("Acknowledge all pending alarms (Ctrl+Shift+K)");
+                                if r.clicked() {
+                                    ack_all = true;
+                                }
+                                ui.add_space(6.0);
+                            }
+                            let r = banner_button(ui, "ACK", true)
+                                .on_hover_text("Acknowledge this alarm (Ctrl+K)");
+                            if r.clicked() {
+                                ack = true;
+                            }
+                            ui.add_space(6.0);
+                            if banner_button(ui, "VIEW", false).clicked() {
+                                view = true;
+                            }
+                            ui.add_space(12.0);
+                            if n > 1 {
+                                egui::Frame::new()
+                                    .fill(Color32::WHITE)
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(Margin {
+                                        left: 7,
+                                        right: 7,
+                                        top: 2,
+                                        bottom: 2,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(theme::tracked(&format!("{n} PENDING")))
+                                                .family(theme::bold_family())
+                                                .size(9.5)
+                                                .color(dark),
+                                        );
+                                    });
+                                ui.add_space(12.0);
+                            }
+                            ui.label(theme::data(alarm_time(&ev), 11.0, pink));
+                            ui.add_space(10.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(alarm_detail(&ev)).size(12.0).color(pale),
+                                )
+                                .truncate(),
                             );
-                        });
-                    }
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(theme::tracked(&alarm_title(&ev)))
+                                    .family(theme::bold_family())
+                                    .size(12.0)
+                                    .color(pink),
+                            );
+                            ui.add_space(10.0);
+                            ui.label(theme::data_bold(
+                                cam_label(ev["cam_id"].as_i64().unwrap_or(0)),
+                                12.0,
+                                Color32::WHITE,
+                            ));
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new(theme::tracked("ALARM"))
+                                    .family(theme::bold_family())
+                                    .size(11.0)
+                                    .color(Color32::WHITE),
+                            );
+                            ui.add_space(10.0);
+                            icons::icon(ui, icons::Icon::Warn, 18.0, Color32::WHITE);
+                            ui.add_space(12.0);
+                        },
+                    );
                 });
-            });
+            if view {
+                self.tab = Tab::Monitor;
+                self.show_alerts = true;
+                if let Some(url) = snapshot_url_for_event(&ev) {
+                    let name = url.rsplit('/').next().unwrap_or("snapshot").to_string();
+                    panels::open_preview(ctx, &self.api, &mut self.ui_state, &url, &name);
+                }
+            }
+            if ack {
+                self.ack_shortcut(data, false);
+            }
+            if ack_all {
+                self.ack_shortcut(data, true);
+            }
+        }
+
+        if warn {
+            let color = if offline { theme::RED } else { theme::AMBER };
+            let age = data_age_secs(data);
+            let msg = match (&data.error, age) {
+                (Some(err), Some(a)) => format!(
+                    "{err} \u{00B7} displayed data is {a}s old and may not reflect the current situation"
+                ),
+                (Some(err), None) => err.clone(),
+                (None, Some(a)) => format!(
+                    "Live link stale \u{2014} using REST poll \u{00B7} displayed data is {a}s old and may not reflect the current situation"
+                ),
+                (None, None) => "No response from server".to_string(),
+            };
+            let mut retry = false;
+            egui::TopBottomPanel::top("ibvap_link_warning")
+                .exact_height(28.0)
+                .frame(egui::Frame::new().fill(theme::tint(color, 0.12)))
+                .show(ctx, |ui| {
+                    let full = ui.max_rect();
+                    ui.painter().hline(
+                        full.x_range(),
+                        full.bottom() - 0.5,
+                        Stroke::new(1.0_f32, theme::tint(color, 0.5)),
+                    );
+                    let row_w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(row_w, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(14.0);
+                            icons::icon(
+                                ui,
+                                if offline {
+                                    icons::Icon::LinkOff
+                                } else {
+                                    icons::Icon::Network
+                                },
+                                15.0,
+                                color,
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(theme::tracked(if offline {
+                                    "LINK DOWN"
+                                } else {
+                                    "LINK DEGRADED"
+                                }))
+                                .family(theme::bold_family())
+                                .size(10.0)
+                                .color(color),
+                            );
+                            ui.add_space(10.0);
+                            let total = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                egui::vec2((total - 78.0).max(40.0), 28.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&msg).size(11.5).color(theme::TEXT),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(14.0);
+                                if theme::link_button(ui, "RETRY", theme::CYAN).clicked() {
+                                    retry = true;
+                                }
+                            });
+                        },
+                    );
+                });
+            if retry {
+                self.force_refresh.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     fn show_footer(&mut self, ctx: &egui::Context, data: &PolledData) {
+        let ws_ok = self.live_ws.connected.load(Ordering::Relaxed);
+        let link = link_state(data, ws_ok);
+        let age = data_age_secs(data);
+        let age_color = match age {
+            None => theme::MUTED,
+            Some(a) if a > 10 => theme::RED,
+            Some(_) if link != LinkState::Online => theme::AMBER,
+            Some(_) => theme::MUTED,
+        };
+        let age_txt = match age {
+            Some(a) => fmt_age_secs(a),
+            None => "\u{2014}".to_string(),
+        };
+
+        // CAMS from `/status.cameras` ({id: {live: bool}}).
+        let (cams_txt, cams_color) = match &data.status {
+            None => ("\u{2014}".to_string(), None),
+            Some(st) => match st["cameras"].as_object() {
+                Some(m) => {
+                    let total = m.len();
+                    let live = m
+                        .values()
+                        .filter(|c| c["live"].as_bool().unwrap_or(false))
+                        .count();
+                    let col = if total > 0 && live < total {
+                        Some(theme::AMBER)
+                    } else {
+                        None
+                    };
+                    (format!("{live}/{total} LIVE"), col)
+                }
+                None => ("\u{2014}".to_string(), None),
+            },
+        };
+
+        // COMPUTE from `/status.device` (falls back to `provider`).
+        let (compute_txt, compute_color) = match &data.status {
+            None => ("\u{2014}".to_string(), None),
+            Some(st) => {
+                let dev = st["device"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| st["provider"].as_str().filter(|s| !s.is_empty()))
+                    .unwrap_or("unknown");
+                let on_gpu = !dev.is_empty() && dev != "cpu" && dev != "unknown";
+                if on_gpu {
+                    (format!("GPU {dev}"), None)
+                } else {
+                    (dev.to_uppercase(), Some(theme::AMBER))
+                }
+            }
+        };
+
+        let model_txt = data
+            .status
+            .as_ref()
+            .and_then(|s| s["active_model"].as_str())
+            .unwrap_or("\u{2014}")
+            .to_string();
+        let fps_txt = match &data.status {
+            Some(st) => format!("{:.0}", st["fps"].as_f64().unwrap_or(0.0)),
+            None => "\u{2014}".to_string(),
+        };
+        let infer_txt = match &data.status {
+            Some(st) => format!("{:.1}ms", st["inference_ms"].as_f64().unwrap_or(0.0)),
+            None => "\u{2014}".to_string(),
+        };
+        let mode_txt = data
+            .status
+            .as_ref()
+            .and_then(|s| s["input_mode"].as_str())
+            .map(|s| s.to_uppercase())
+            .unwrap_or_else(|| "\u{2014}".to_string());
+
+        // BACKEND: managed child → PID + uptime; otherwise EXTERNAL / NOT RUNNING.
+        let pid = self.server_mgr.pid();
+        let up = self.server_mgr.uptime_secs();
+        let backend_txt = match pid {
+            Some(p) => match up {
+                Some(u) => format!("PID {p} \u{00B7} UP {}", fmt_age_secs(u as i64)),
+                None => format!("PID {p}"),
+            },
+            None if link == LinkState::Online => "EXTERNAL".to_string(),
+            None => "NOT RUNNING".to_string(),
+        };
+
+        // TUNNEL: public host while running, CONNECTING while busy, else OFF.
+        let tunnel_running = self.tunnel_mgr.is_running();
+        let tunnel_state = self
+            .tunnel_mgr
+            .state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let tunnel_url = self
+            .tunnel_mgr
+            .public_url
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let (tunnel_txt, tunnel_color) = if tunnel_running {
+            let host = tunnel_url
+                .as_deref()
+                .map(|u| {
+                    let h = url_host(u);
+                    h.split(':').next().unwrap_or(&h).to_string()
+                })
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| "UP".to_string());
+            (host, Some(theme::GREEN))
+        } else if matches!(
+            tunnel_state.as_str(),
+            "starting" | "verifying" | "connecting"
+        ) {
+            ("CONNECTING".to_string(), None)
+        } else {
+            ("OFF".to_string(), None)
+        };
+
+        let unacked_n = unacked_rows(data.events.as_ref()).len();
+        let alarms_txt = format!("{unacked_n} PENDING");
+        let alarms_color = if unacked_n > 0 {
+            Some(theme::RED)
+        } else {
+            None
+        };
+
         egui::TopBottomPanel::bottom("ibvap_footer")
             .exact_height(24.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .inner_margin(egui::Margin {
-                        left: 10,
-                        right: 10,
-                        top: 2,
-                        bottom: 2,
-                    }),
-            )
+            .frame(egui::Frame::new().fill(theme::SURFACE))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    theme::small_mono(ui, "ibvap-rs command center");
-                    if let Some(st) = &data.status {
-                        let active = st["pipeline_active"].as_bool().unwrap_or(false);
-                        theme::status_badge(
-                            ui,
-                            if active { "PIPELINE" } else { "API ONLY" },
-                            if active { theme::GREEN } else { theme::AMBER },
-                        );
-                        let cams = st["cameras"].as_object();
-                        let total_cams = cams.map(|m| m.len()).unwrap_or(0);
-                        let live_cams = cams
-                            .map(|m| {
-                                m.values()
-                                    .filter(|c| c["live"].as_bool().unwrap_or(false))
-                                    .count()
-                            })
-                            .unwrap_or(0);
-                        let unacked = unacked_rows(data.events.as_ref()).len();
-                        theme::small_mono(
-                            ui,
-                            format!(
-                                "cams {live_cams}/{total_cams} · provider={} · model={} · fps={:.1} · infer={:.1}ms · frames={} · alarms={} · uptime={:.0}s",
-                                st["provider"].as_str().unwrap_or("none"),
-                                st["active_model"].as_str().unwrap_or("-"),
-                                st["fps"].as_f64().unwrap_or(0.0),
-                                st["inference_ms"].as_f64().unwrap_or(0.0),
-                                st["frames_processed"].as_u64().unwrap_or(0),
-                                unacked,
-                                st["uptime_s"].as_f64().unwrap_or(0.0)
-                            ),
-                        );
-                    } else {
-                        theme::small_mono(ui, "connecting...");
-                    }
-                    if let Some((msg, is_err)) = &self.ui_state.toast {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let col = if *is_err { theme::RED } else { theme::GREEN };
-                            ui.label(RichText::new(msg).color(col).size(11.0).strong());
-                        });
-                    }
-                });
+                let full = ui.max_rect();
+                ui.painter().hline(
+                    full.x_range(),
+                    full.top() + 0.5,
+                    Stroke::new(1.0_f32, theme::BORDER),
+                );
+                let row_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row_w, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(12.0);
+                        footer_item(ui, "DATA", &age_txt, Some(age_color));
+                        footer_item(ui, "CAMS", &cams_txt, cams_color);
+                        footer_item(ui, "COMPUTE", &compute_txt, compute_color);
+                        footer_item(ui, "MODEL", &model_txt, None);
+                        footer_item(ui, "FPS", &fps_txt, None);
+                        footer_item(ui, "INFER", &infer_txt, None);
+                        footer_item(ui, "MODE", &mode_txt, None);
+                        footer_item(ui, "BACKEND", &backend_txt, None);
+                        footer_item(ui, "TUNNEL", &tunnel_txt, tunnel_color);
+                        footer_item(ui, "ALARMS", &alarms_txt, alarms_color);
+                    },
+                );
             });
     }
 
-    fn show_nav(&mut self, ctx: &egui::Context) {
+    /// 72px icon NavigationRail: nine destinations with upper-case labels,
+    /// green-tinted selection, a red pending-count badge on Monitor and
+    /// `Label  (Ctrl+N)` tooltips.
+    fn show_nav(&mut self, ctx: &egui::Context, pending: usize) {
+        const DEST_ICONS: [icons::Icon; 9] = [
+            icons::Icon::Grid,
+            icons::Icon::Dashboard,
+            icons::Icon::Camera,
+            icons::Icon::Models,
+            icons::Icon::Photos,
+            icons::Icon::Car,
+            icons::Icon::Face,
+            icons::Icon::ShieldCheck,
+            icons::Icon::Settings,
+        ];
         egui::SidePanel::left("ibvap_nav")
             .resizable(false)
-            .exact_width(148.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .inner_margin(egui::Margin::same(8)),
-            )
+            .exact_width(72.0)
+            .frame(egui::Frame::new().fill(theme::SURFACE))
             .show(ctx, |ui| {
-                theme::field_label(ui, "destination");
-                ui.add_space(2.0);
+                let full = ui.max_rect();
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        egui::pos2(full.right() - 1.0, full.top()),
+                        egui::vec2(1.0, full.height()),
+                    ),
+                    0.0,
+                    theme::BORDER,
+                );
+                ui.add_space(8.0);
                 for (i, (tab, label)) in TABS.iter().enumerate() {
                     let selected = self.tab == *tab;
-                    let text = format!("{:<2}  {}", i + 1, label);
-                    let resp = ui.add_sized(
-                        [ui.available_width(), 28.0],
-                        egui::Button::new(RichText::new(text).size(12.0).color(if selected {
-                            theme::GREEN
-                        } else {
-                            theme::TEXT
-                        }))
-                        .fill(if selected {
-                            theme::RAISED
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(if selected {
-                            Stroke::new(1.0_f32, theme::BORDER_STRONG)
-                        } else {
-                            Stroke::NONE
-                        }),
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(72.0, 58.0), Sense::click());
+                    let hovered = resp.hovered();
+                    let p = ui.painter();
+                    let pill = rect.shrink2(egui::vec2(8.0, 6.0));
+                    if selected {
+                        p.rect_filled(pill, CornerRadius::same(3), theme::tint(theme::GREEN, 0.13));
+                    } else if hovered {
+                        p.rect_filled(
+                            pill,
+                            CornerRadius::same(3),
+                            theme::tint(Color32::WHITE, 0.05),
+                        );
+                    }
+                    let col = if selected {
+                        theme::GREEN
+                    } else if hovered {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    };
+                    let icon_rect = Rect::from_center_size(
+                        egui::pos2(rect.center().x, rect.top() + 22.0),
+                        egui::vec2(20.0, 20.0),
                     );
+                    icons::paint(ui, icon_rect, DEST_ICONS[i], col);
+                    if i == 0 && pending > 0 {
+                        let txt = pending.min(99).to_string();
+                        let galley = p.layout_no_wrap(
+                            txt,
+                            FontId::new(8.5, theme::bold_family()),
+                            Color32::WHITE,
+                        );
+                        let bw = (galley.size().x + 8.0).max(15.0);
+                        let br = Rect::from_center_size(
+                            egui::pos2(icon_rect.right() - 1.0, icon_rect.top() + 2.0),
+                            egui::vec2(bw, 13.0),
+                        );
+                        p.rect_filled(br, CornerRadius::same(7), theme::RED);
+                        p.galley(
+                            br.center() - galley.size() * 0.5,
+                            galley,
+                            Color32::WHITE,
+                        );
+                    }
+                    let p = ui.painter();
+                    p.text(
+                        egui::pos2(rect.center().x, rect.bottom() - 13.0),
+                        Align2::CENTER_CENTER,
+                        theme::tracked(label),
+                        FontId::new(9.5, theme::bold_family()),
+                        col,
+                    );
+                    let resp = resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("{label}  (Ctrl+{})", i + 1));
                     if resp.clicked() {
                         self.tab = *tab;
                     }
                 }
-                ui.add_space(8.0);
-                ui.separator();
-                theme::small_mono(ui, "Ctrl+1…9 switch tabs");
-                theme::small_mono(ui, "F5 refresh");
-                theme::small_mono(ui, "Ctrl+K ack latest");
-                theme::small_mono(ui, "Ctrl+Shift+K ack all");
-                theme::small_mono(ui, "IBVAP-rs desktop");
+            });
+    }
+
+    /// Floating SnackBar-style notice at the bottom centre; auto-dismisses
+    /// after four seconds.
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some((msg, is_err)) = self.ui_state.toast.clone() else {
+            self.toast_seen = None;
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        let started = match &self.toast_seen {
+            Some((m, t)) if m == &msg => *t,
+            _ => {
+                self.toast_seen = Some((msg.clone(), now));
+                now
+            }
+        };
+        const TOAST_SECS: f64 = 4.0;
+        let age = now - started;
+        if age >= TOAST_SECS {
+            self.ui_state.toast = None;
+            self.toast_seen = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let accent = if is_err { theme::RED } else { theme::GREEN };
+        egui::Area::new(egui::Id::new("ibvap_toast"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -38.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::RAISED)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin {
+                        left: 14,
+                        right: 14,
+                        top: 9,
+                        bottom: 9,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(520.0);
+                        ui.horizontal(|ui| {
+                            icons::icon(
+                                ui,
+                                if is_err {
+                                    icons::Icon::Warn
+                                } else {
+                                    icons::Icon::Check
+                                },
+                                14.0,
+                                accent,
+                            );
+                            ui.label(RichText::new(&msg).size(12.0).color(theme::TEXT));
+                        });
+                    });
             });
     }
 
@@ -1124,17 +2292,25 @@ impl IbvapApp {
                 egui::Frame::new()
                     .fill(theme::SURFACE)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                    .inner_margin(egui::Margin::same(10)),
+                    .inner_margin(Margin::same(10)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    theme::section_header(ui, "Alert Drawer");
+                    icons::icon(ui, icons::Icon::Warn, 16.0, theme::AMBER);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(theme::tracked("ALERT LOG"))
+                            .family(theme::bold_family())
+                            .size(15.0)
+                            .color(theme::TEXT),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Close").clicked() {
+                        if theme::icon_button(ui, icons::Icon::Close, 14.0, theme::MUTED, "Close").clicked() {
                             close = true;
                         }
                     });
                 });
+                theme::divider(ui);
                 let unacked = unacked_rows(data.events.as_ref());
                 ui.horizontal(|ui| {
                     theme::status_badge(
@@ -1155,7 +2331,7 @@ impl IbvapApp {
                         }
                     }
                 });
-                ui.separator();
+                ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("alert_drawer_scroll")
                     .stick_to_bottom(false)
@@ -1180,16 +2356,16 @@ impl IbvapApp {
                                 ui.horizontal_wrapped(|ui| {
                                     theme::status_badge(ui, sev, theme::severity_color(sev));
                                     ui.label(
-                                        RichText::new(ev["category"].as_str().unwrap_or("event"))
-                                            .strong()
-                                            .color(theme::TEXT),
+                                        RichText::new(
+                                            ev["category"].as_str().unwrap_or("event").to_uppercase(),
+                                        )
+                                        .family(theme::bold_family())
+                                        .size(11.0)
+                                        .color(theme::TEXT),
                                     );
                                     theme::small_mono(
                                         ui,
-                                        format!(
-                                            "CAM-{:02}",
-                                            ev["cam_id"].as_i64().unwrap_or(0) + 1
-                                        ),
+                                        cam_label(ev["cam_id"].as_i64().unwrap_or(0)),
                                     );
                                 });
                                 theme::small_mono(
@@ -1206,7 +2382,7 @@ impl IbvapApp {
                                 );
                                 ui.horizontal_wrapped(|ui| {
                                     if let Some(url) = snapshot_url_for_event(ev) {
-                                        if ui.small_button("Snapshot").clicked() {
+                                        if theme::outline_button(ui, "SNAPSHOT").clicked() {
                                             panels::open_preview(
                                                 ctx,
                                                 &self.api,
@@ -1216,7 +2392,7 @@ impl IbvapApp {
                                             );
                                         }
                                     }
-                                    if !acked && ui.small_button("Ack").clicked() {
+                                    if !acked && theme::outline_button(ui, "ACK").clicked() {
                                         match self.api.post_json(
                                             &format!("/api/events/{id}/ack"),
                                             &serde_json::json!({
@@ -1240,7 +2416,9 @@ impl IbvapApp {
                         if let Some(st) = &data.status {
                             if let Some(arr) = st["anpr_results"]["results"].as_array() {
                                 if !arr.is_empty() {
-                                    ui.separator();
+                                    ui.add_space(6.0);
+                                    theme::divider(ui);
+                                    ui.add_space(6.0);
                                     theme::section_header(ui, "Recent ANPR");
                                     for r in arr.iter().take(8) {
                                         ui.horizontal(|ui| {
@@ -1264,7 +2442,8 @@ impl IbvapApp {
                         }
                         let live_n = feeds.len();
                         if live_n > 0 {
-                            ui.separator();
+                            ui.add_space(6.0);
+                            theme::divider(ui);
                             theme::small_mono(ui, format!("{live_n} live camera feeds"));
                         }
                     });
@@ -1274,20 +2453,18 @@ impl IbvapApp {
         }
     }
 
-    /// Server URL editor (opened by clicking the header URL badge).
-    /// Applying updates settings, persists them, and reconnects the
-    /// REST client, live websocket and poller via the existing
-    /// `reconnect_if_settings_changed` path.
+    /// Server URL editor (opened from the header server chip). Applying
+    /// updates settings, persists them, and reconnects the REST client, live
+    /// websocket and poller via `reconnect_if_settings_changed`.
     fn show_server_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = &mut self.server_dialog else {
             return;
         };
-        let mut open = true;
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new("Server")
+        egui::Window::new("SERVER CONNECTION")
             .id(egui::Id::new("server_dialog"))
-            .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .default_width(420.0)
@@ -1296,48 +2473,81 @@ impl IbvapApp {
                 egui::Frame::new()
                     .fill(theme::SURFACE)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                    .corner_radius(egui::CornerRadius::same(3))
-                    .inner_margin(egui::Margin::same(14)),
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
-                theme::field_label(ui, "server url");
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut dialog.url)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(DEFAULT_SERVER_URL),
-                );
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    apply = true;
-                }
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Switching servers clears the active alert state \
-                         from the current server; feeds and alerts reload \
-                         from the new server.",
-                    )
-                    .color(theme::AMBER)
-                    .size(11.5),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Apply & reconnect").clicked() {
-                        apply = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button(format!("Reset to {DEFAULT_SERVER_URL}"))
-                            .clicked()
-                        {
-                            dialog.url = DEFAULT_SERVER_URL.to_string();
+                let w = 420.0;
+                ui.set_width(w);
+                egui::Frame::new()
+                    .inner_margin(Margin {
+                        left: 20,
+                        right: 20,
+                        top: 18,
+                        bottom: 14,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("SERVER CONNECTION")
+                                    .family(theme::bold_family())
+                                    .size(15.0)
+                                    .color(theme::TEXT),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::icon_button(ui, icons::Icon::Close, 14.0, theme::MUTED, "Close").clicked() {
+                                    cancel = true;
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        theme::field_label(ui, "IBVAP HTTP LISTENER");
+                        ui.add_space(6.0);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut dialog.url)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("http://host:8090"),
+                        );
+                        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            apply = true;
                         }
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Switching servers clears the alert log. Write actions against a \
+                                 remote server need its API token (Settings \u{2192} Server).",
+                            )
+                            .color(theme::MUTED)
+                            .size(11.0),
+                        );
                     });
-                });
+                theme::divider(ui);
+                egui::Frame::new()
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 8,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::filled_button(ui, "CONNECT", theme::CYAN, Color32::BLACK).clicked() {
+                                apply = true;
+                            }
+                            ui.add_space(4.0);
+                            if theme::link_button(ui, "CANCEL", theme::MUTED).clicked() {
+                                cancel = true;
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                if theme::link_button(ui, "USE LOCAL DEFAULT", theme::MUTED).clicked() {
+                                    dialog.url = DEFAULT_SERVER_URL.to_string();
+                                }
+                            });
+                        });
+                    });
             });
-        if cancel || !open {
+        if cancel {
             self.server_dialog = None;
             return;
         }
@@ -1446,108 +2656,156 @@ impl IbvapApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size([760.0, 460.0])
+            .default_size([860.0, 560.0])
             .frame(
                 egui::Frame::new()
-                    .fill(theme::SURFACE)
+                    .fill(Color32::from_rgb(0x0F, 0x17, 0x2A))
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                    .corner_radius(egui::CornerRadius::same(3))
-                    .inner_margin(egui::Margin::same(12)),
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Local Server").strong().color(theme::TEXT));
-                    theme::status_badge(ui, &self.server_mgr.status, theme::CYAN);
-                    if ui.small_button("Start").clicked() {
-                        self.server_mgr.start(BACKEND_PORT, BACKEND_HTTPS_PORT, BACKEND_CONFIG);
-                    }
-                    if ui.small_button("Stop").clicked() {
-                        self.pending_confirm = Some((
-                            ConfirmDialog::new(
-                                "Stop local backend?",
-                                "The locally managed IBVAP-rs server process \
-                                 will be stopped. Live feeds and polling \
-                                 will go offline until it is started again.",
-                                "Stop backend",
-                            ),
-                            ConfirmAction::StopBackend,
-                        ));
-                    }
-                    if ui.small_button("Clear logs").clicked() {
-                        self.server_mgr.logs.lock().unwrap().clear();
-                    }
-                    if ui.small_button("Copy All Logs").clicked() {
-                        let all: Vec<String> = self
+                let running = self.server_mgr.is_running();
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x1E, 0x29, 0x3B))
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            icons::icon(ui, icons::Icon::Terminal, 18.0, theme::GREEN);
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("Local Server")
+                                    .family(theme::bold_family())
+                                    .size(13.0)
+                                    .color(theme::TEXT),
+                            );
+                            theme::status_badge(
+                                ui,
+                                &self.server_mgr.status,
+                                if running { theme::GREEN } else { theme::AMBER },
+                            );
+                            if theme::filled_button(ui, "START", theme::GREEN, Color32::BLACK).clicked() {
+                                self.server_mgr
+                                    .start(BACKEND_PORT, BACKEND_HTTPS_PORT, BACKEND_CONFIG);
+                            }
+                            if theme::outline_button(ui, "RESTART").clicked() {
+                                self.server_mgr.stop();
+                                self.server_mgr
+                                    .start(BACKEND_PORT, BACKEND_HTTPS_PORT, BACKEND_CONFIG);
+                            }
+                            if theme::filled_button(ui, "STOP", theme::RED, Color32::WHITE).clicked() {
+                                self.pending_confirm = Some((
+                                    ConfirmDialog::new(
+                                        "Stop local backend?",
+                                        "The locally managed IBVAP-rs server process \
+                                         will be stopped. Live feeds and polling \
+                                         will go offline until it is started again.",
+                                        "Stop backend",
+                                    ),
+                                    ConfirmAction::StopBackend,
+                                ));
+                            }
+                        });
+                    });
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x02, 0x06, 0x17))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        let errors_only = self.console_errors_only;
+                        let lines: Vec<String> = self
                             .server_mgr
                             .logs
                             .lock()
                             .unwrap()
                             .iter()
+                            .filter(|line| !errors_only || is_error_log_line(line))
                             .cloned()
                             .collect();
-                        ctx.copy_text(all.join("\n"));
-                        self.ui_state.toast = Some((
-                            format!("Copied {} log lines", all.len()),
-                            false,
-                        ));
-                    }
-                    ui.checkbox(&mut self.console_errors_only, "Errors only");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        theme::small_mono(ui, "Endpoint: /api/shutdown stops remote server");
-                        if ui.small_button("Shutdown server").clicked() {
-                            self.pending_confirm = Some((
-                                ConfirmDialog::new(
-                                    "Shut down server?",
-                                    "POST /api/shutdown stops the connected \
-                                     IBVAP-rs server (which may be remote). \
-                                     It will need to be started again on \
-                                     that machine.",
-                                    "Shutdown server",
-                                ),
-                                ConfirmAction::ShutdownServer,
-                            ));
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("backend_console_logs")
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .max_height(360.0)
+                            .show(ui, |ui| {
+                                ui.set_min_height(360.0);
+                                if lines.is_empty() {
+                                    theme::empty_state(
+                                        ui,
+                                        if errors_only {
+                                            "No error lines in the captured server output."
+                                        } else {
+                                            "No server output captured yet \u{2014} start the local server to stream logs."
+                                        },
+                                    );
+                                }
+                                for line in &lines {
+                                    ui.label(
+                                        RichText::new(line)
+                                            .family(FontFamily::Monospace)
+                                            .size(11.5)
+                                            .color(if is_error_log_line(line) {
+                                                theme::RED
+                                            } else {
+                                                theme::TEXT
+                                            }),
+                                    );
+                                }
+                            });
                     });
-                });
-                ui.separator();
-                let errors_only = self.console_errors_only;
-                let lines: Vec<String> = self
-                    .server_mgr
-                    .logs
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|line| !errors_only || is_error_log_line(line))
-                    .cloned()
-                    .collect();
-                egui::ScrollArea::vertical()
-                    .id_salt("backend_console_logs")
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .max_height(360.0)
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x1E, 0x29, 0x3B))
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 6,
+                        bottom: 6,
+                    })
                     .show(ui, |ui| {
-                        if lines.is_empty() {
-                            theme::empty_state(
-                                ui,
-                                if errors_only {
-                                    "No error lines in the captured server output."
-                                } else {
-                                    "No server output captured yet — start the local server to stream logs."
-                                },
-                            );
-                        }
-                        for line in &lines {
-                            ui.label(
-                                RichText::new(line)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(if is_error_log_line(line) {
-                                        theme::RED
-                                    } else {
-                                        theme::TEXT
-                                    }),
-                            );
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            theme::small_mono(ui, "Endpoint: /api/shutdown stops remote server");
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::outline_button(ui, "SHUTDOWN SERVER").clicked() {
+                                    self.pending_confirm = Some((
+                                        ConfirmDialog::new(
+                                            "Shut down server?",
+                                            "POST /api/shutdown stops the connected \
+                                             IBVAP-rs server (which may be remote). \
+                                             It will need to be started again on \
+                                             that machine.",
+                                            "Shutdown server",
+                                        ),
+                                        ConfirmAction::ShutdownServer,
+                                    ));
+                                }
+                                ui.add_space(6.0);
+                                if theme::outline_button(ui, "COPY ALL LOGS").clicked() {
+                                    let all: Vec<String> = self
+                                        .server_mgr
+                                        .logs
+                                        .lock()
+                                        .unwrap()
+                                        .iter()
+                                        .cloned()
+                                        .collect();
+                                    ctx.copy_text(all.join("\n"));
+                                    self.ui_state.toast = Some((
+                                        format!("Copied {} log lines", all.len()),
+                                        false,
+                                    ));
+                                }
+                                ui.add_space(6.0);
+                                if theme::outline_button(ui, "CLEAR LOGS").clicked() {
+                                    self.server_mgr.logs.lock().unwrap().clear();
+                                }
+                                ui.add_space(6.0);
+                                ui.checkbox(&mut self.console_errors_only, "Errors only");
+                            });
+                        });
                     });
             });
         if !open {
@@ -1617,22 +2875,27 @@ impl eframe::App for IbvapApp {
             None => {}
         }
 
+        let pending = unacked_rows(data.events.as_ref()).len();
         self.show_header(ctx, &data, &feeds, ws_ok);
         self.show_banner(ctx, &data, ws_ok);
         self.show_footer(ctx, &data);
-        self.show_nav(ctx);
+        self.show_nav(ctx, pending);
         if self.show_alerts {
             self.show_alert_drawer(ctx, &data, &feeds);
         }
 
+        // Monitor manages its own stage / sidebar padding (0); every other
+        // destination sits in the reference's 14px `padded` body.
+        let tab = self.tab;
+        let body_pad = if tab == Tab::Monitor { 0 } else { 14 };
         let mut trigger_refresh = false;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(egui::Margin::same(10)),
+                    .inner_margin(Margin::same(body_pad)),
             )
-            .show(ctx, |ui| match self.tab {
+            .show(ctx, |ui| match tab {
                 Tab::Monitor => {
                     trigger_refresh |= panels::show_monitor(
                         ui,
@@ -1646,11 +2909,22 @@ impl eframe::App for IbvapApp {
                         data.status.as_ref(),
                         data.events.as_ref(),
                         data.learn_pool.as_ref(),
+                        data.error.as_deref(),
                     );
                 }
                 Tab::Overview => match &data.status {
-                    Some(st) => panels::show_overview(ui, st, data.health.as_ref()),
-                    None => theme::empty_state(ui, "Connecting to IBVAP-rs server..."),
+                    Some(st) => {
+                        trigger_refresh |= panels::show_overview(
+                            ui,
+                            &self.api,
+                            st,
+                            &mut self.ui_state,
+                            data.health.as_ref(),
+                        );
+                    }
+                    None => {
+                        trigger_refresh |= offline_card(ui, data.error.as_deref());
+                    }
                 },
                 Tab::Cameras => {
                     trigger_refresh |= panels::show_cameras(
@@ -1731,6 +3005,8 @@ impl eframe::App for IbvapApp {
         self.show_server_dialog(ctx);
         // Confirmation renders last so it sits above the console.
         self.show_pending_confirm(ctx);
+        // Floating SnackBar-style toast (auto-dismisses after 4 s).
+        self.show_toast(ctx);
 
         if trigger_refresh {
             self.force_refresh.store(true, Ordering::Relaxed);
