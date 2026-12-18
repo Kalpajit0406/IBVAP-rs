@@ -297,12 +297,78 @@ impl Calibrator {
         })
     }
 
+    /// Dashboard shape: enabled, grid, and per-camera state including whether
+    /// the learned calibration is active for that camera yet.
+    pub fn status(&self) -> serde_json::Value {
+        let cams: serde_json::Map<String, serde_json::Value> = self
+            .cams
+            .iter()
+            .map(|(&cid, st)| {
+                let mut cells: Vec<(usize, usize)> = st.suppress.iter().copied().collect();
+                cells.sort();
+                (
+                    cid.to_string(),
+                    serde_json::json!({
+                        "person_delta": (st.person_delta * 1000.0).round() / 1000.0,
+                        "vehicle_delta": (st.vehicle_delta * 1000.0).round() / 1000.0,
+                        "suppress_cells": cells,
+                        "frozen": st.frozen,
+                        "manual": st.manual,
+                        "n_obs": st.n_obs,
+                        "applied": st.manual || st.n_obs >= self.min_obs,
+                    }),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "enabled": self.enabled,
+            "grid": [self.gw, self.gh],
+            "cams": cams,
+        })
+    }
+
+    /// Restore persisted deltas/suppression from a `snapshot()` payload.
+    pub fn restore(&mut self, payload: &serde_json::Value) {
+        let Some(cams) = payload.get("cams").and_then(|v| v.as_object()) else {
+            return;
+        };
+        let gw = self.gw;
+        let gh = self.gh;
+        for (cid_s, d) in cams {
+            let Ok(cid) = cid_s.trim().parse::<i64>() else { continue };
+            let st = self.cams.entry(cid).or_insert_with(|| CamState::new(gw, gh));
+            st.person_delta = d.get("person_delta").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            st.vehicle_delta = d.get("vehicle_delta").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            st.frozen = d.get("frozen").and_then(|v| v.as_bool()).unwrap_or(false);
+            st.manual = d.get("manual").and_then(|v| v.as_bool()).unwrap_or(false);
+            st.n_obs = d.get("n_obs").and_then(|v| v.as_u64()).unwrap_or(0);
+            st.suppress = d
+                .get("suppress_cells")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| {
+                            let pair = c.as_array()?;
+                            let col = pair.first()?.as_u64()? as usize;
+                            let row = pair.get(1)?.as_u64()? as usize;
+                            (col < gw && row < gh).then_some((col, row))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+    }
+
     pub fn save(&self, path: &Path, now_s: f64) -> std::io::Result<()> {
         if let Some(p) = path.parent() {
             if !p.as_os_str().is_empty() {
                 std::fs::create_dir_all(p)?;
             }
         }
-        std::fs::write(path, serde_json::to_string_pretty(&self.snapshot(now_s)).unwrap_or_default())
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        std::fs::write(&tmp, serde_json::to_string_pretty(&self.snapshot(now_s)).unwrap_or_default())?;
+        std::fs::rename(&tmp, path)
     }
 }

@@ -139,38 +139,99 @@ pub fn capture_region_rgb(left: i32, top: i32, width: i32, height: i32) -> Resul
 }
 
 #[cfg(not(windows))]
-pub fn capture_region_rgb(_left: i32, _top: i32, width: i32, height: i32) -> Result<RgbImage, String> {
-    Ok(RgbImage::new(width.max(1) as u32, height.max(1) as u32))
+pub fn capture_region_rgb(_left: i32, _top: i32, _width: i32, _height: i32) -> Result<RgbImage, String> {
+    Err("screen capture requires Windows GDI on this platform".into())
+}
+
+/// Parsed screen source specification: `monitor:N` (or bare N) selects a whole
+/// monitor; `region:x,y,w,h` grabs an absolute screen rectangle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenSpec {
+    pub monitor_index: usize,
+    pub region: Option<(i32, i32, i32, i32)>,
+}
+
+pub fn parse_screen_spec(spec: &str) -> Result<ScreenSpec, String> {
+    let raw = spec.trim();
+    if let Some(rest) = raw.strip_prefix("region:") {
+        let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+        if parts.len() != 4 {
+            return Err(format!(
+                "invalid screen region '{raw}': expected region:x,y,w,h"
+            ));
+        }
+        let mut nums = [0i32; 4];
+        for (i, part) in parts.iter().enumerate() {
+            nums[i] = part.parse::<i32>().map_err(|_| {
+                format!("invalid screen region '{raw}': '{part}' is not an integer")
+            })?;
+        }
+        if nums[2] <= 0 || nums[3] <= 0 {
+            return Err(format!(
+                "invalid screen region '{raw}': width and height must be positive"
+            ));
+        }
+        return Ok(ScreenSpec {
+            monitor_index: 0,
+            region: Some((nums[0], nums[1], nums[2], nums[3])),
+        });
+    }
+    let idx = raw
+        .strip_prefix("monitor:")
+        .or_else(|| raw.strip_prefix("screen:"))
+        .unwrap_or(raw)
+        .parse::<usize>()
+        .map_err(|_| format!(
+            "invalid screen spec '{raw}': expected monitor:N or region:x,y,w,h"
+        ))?;
+    Ok(ScreenSpec {
+        monitor_index: idx,
+        region: None,
+    })
 }
 
 pub struct ScreenSource {
     pub cam_id: i64,
     pub monitor_index: usize,
+    pub region: Option<(i32, i32, i32, i32)>,
+    pub parse_error: Option<String>,
     seq: u64,
 }
 
 impl ScreenSource {
     pub fn new(cam_id: i64, spec: &str) -> Self {
-        let idx = spec
-            .trim()
-            .strip_prefix("monitor:")
-            .or_else(|| spec.trim().strip_prefix("screen:"))
-            .unwrap_or(spec.trim())
-            .parse::<usize>()
-            .unwrap_or(0);
-        Self {
-            cam_id,
-            monitor_index: idx,
-            seq: 0,
+        match parse_screen_spec(spec) {
+            Ok(parsed) => Self {
+                cam_id,
+                monitor_index: parsed.monitor_index,
+                region: parsed.region,
+                parse_error: None,
+                seq: 0,
+            },
+            Err(e) => Self {
+                cam_id,
+                monitor_index: 0,
+                region: None,
+                parse_error: Some(e),
+                seq: 0,
+            },
         }
     }
 }
 
 impl FrameSource for ScreenSource {
     fn next_frame(&mut self) -> Option<Frame> {
-        let mons = list_monitors();
-        let m = mons.get(self.monitor_index).or_else(|| mons.first())?;
-        let mut img = capture_region_rgb(m.left, m.top, m.width, m.height).ok()?;
+        if self.parse_error.is_some() {
+            return None;
+        }
+        let (left, top, width, height) = if let Some(r) = self.region {
+            r
+        } else {
+            let mons = list_monitors();
+            let m = mons.get(self.monitor_index).or_else(|| mons.first())?;
+            (m.left, m.top, m.width, m.height)
+        };
+        let mut img = capture_region_rgb(left, top, width, height).ok()?;
         // Downscale ultra-wide/4K desktops to max 1280px wide to keep detector fast.
         if img.width() > 1280 {
             let new_h = (img.height() as f32 * (1280.0 / img.width() as f32)).round() as u32;
@@ -199,5 +260,30 @@ mod tests {
         let mons = list_monitors();
         assert!(!mons.is_empty());
         assert!(mons[0].width > 0 && mons[0].height > 0);
+    }
+
+    #[test]
+    fn screen_region_spec_parses_and_refuses_bad_shapes() {
+        let parsed = parse_screen_spec("region:10,20,640,360").unwrap();
+        assert_eq!(parsed.region, Some((10, 20, 640, 360)));
+        assert_eq!(parse_screen_spec("monitor:2").unwrap().monitor_index, 2);
+        assert!(parse_screen_spec("region:1,2,640").unwrap_err().contains("region:x,y,w,h"));
+        assert!(parse_screen_spec("region:1,2,0,360").unwrap_err().contains("positive"));
+        assert!(parse_screen_spec("region:a,b,c,d").unwrap_err().contains("not an integer"));
+        let src = ScreenSource::new(0, "region:bad");
+        assert!(src.parse_error.as_deref().unwrap_or("").contains("invalid screen region"));
+    }
+
+    #[test]
+    fn screen_region_crop_captures_requested_rectangle() {
+        let mons = list_monitors();
+        if mons.is_empty() {
+            return;
+        }
+        let x = mons[0].left + 2;
+        let y = mons[0].top + 2;
+        if let Ok(img) = capture_region_rgb(x, y, 32, 24) {
+            assert_eq!(img.dimensions(), (32, 24));
+        }
     }
 }

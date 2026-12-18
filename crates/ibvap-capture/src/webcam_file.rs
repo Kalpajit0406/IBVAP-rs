@@ -1,24 +1,115 @@
 //! Local video file, Windows webcam (Media Foundation IMFSourceReader),
 //! and optional `yt-dlp` subprocess URL resolution.
 use crate::{Frame, FrameSource};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Check whether `yt-dlp` is available on PATH and resolve a direct media URL.
-pub fn resolve_ytdlp_url(url: &str) -> Result<String, String> {
+/// H.264 (AVC) video-only/compatible format, matching the Python backend.
+pub const YT_DLP_FORMAT: &str =
+    "bestvideo[vcodec^=avc][height<=720]/bestvideo[height<=720]/best[height<=720]/best";
+
+#[derive(Debug, Clone, Default)]
+pub struct YtDlpProbe {
+    pub direct_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: Option<f64>,
+    pub expires_at: Option<u64>,
+    pub title: Option<String>,
+    pub is_live: bool,
+    pub duration: f64,
+}
+
+/// Parse `?expire=<epoch>` or `/expire/<epoch>` from a resolved media URL.
+pub fn parse_expiry_epoch(url: &str) -> Option<u64> {
+    fn digits_after(s: &str) -> Option<u64> {
+        let n: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if n.is_empty() {
+            None
+        } else {
+            n.parse::<u64>().ok()
+        }
+    }
+    if let Some(pos) = url.find("expire=") {
+        if let Some(epoch) = digits_after(&url[pos + "expire=".len()..]) {
+            return Some(epoch);
+        }
+    }
+    if let Some(pos) = url.find("/expire/") {
+        if let Some(epoch) = digits_after(&url[pos + "/expire/".len()..]) {
+            return Some(epoch);
+        }
+    }
+    None
+}
+
+/// Probe a video URL with `yt-dlp --dump-single-json` and pick the H.264
+/// compatible format. Missing binary or non-zero exit is a named error.
+pub fn probe_ytdlp(url: &str) -> Result<YtDlpProbe, String> {
+    probe_ytdlp_timeout(url, 20.0)
+}
+
+/// Probe with a bounded network timeout so a dead link cannot hang the worker.
+pub fn probe_ytdlp_timeout(url: &str, timeout_s: f64) -> Result<YtDlpProbe, String> {
+    let timeout_arg = timeout_s.clamp(1.0, 300.0).ceil().to_string();
     let out = std::process::Command::new("yt-dlp")
-        .args(["--no-playlist", "-f", "best[ext=mp4]/best", "-g", url])
+        .args([
+            "--no-playlist",
+            "--dump-single-json",
+            "--socket-timeout",
+            &timeout_arg,
+            "-f",
+            YT_DLP_FORMAT,
+            url,
+        ])
         .output()
         .map_err(|e| format!("yt-dlp not found or failed: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("yt-dlp exited {}: {}", out.status, err.trim()));
     }
-    let resolved = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "yt-dlp returned empty URL".to_string())?;
-    Ok(resolved)
+    let text = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|e| format!("yt-dlp returned invalid JSON: {e}"))?;
+    let mut direct = v
+        .get("url")
+        .and_then(|x| x.as_str())
+        .map(str::to_string);
+    if direct.is_none() {
+        if let Some(formats) = v.get("requested_formats").and_then(|x| x.as_array()) {
+            direct = formats
+                .iter()
+                .find_map(|f| f.get("url").and_then(|u| u.as_str()).map(str::to_string))
+                .or_else(|| formats.last().and_then(|f| f.get("url")?.as_str()).map(str::to_string));
+        }
+    }
+    let direct_url = direct
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "yt-dlp JSON has no playable url".to_string())?;
+    let num_field = |key: &str| -> Option<f64> {
+        v.get(key).and_then(|x| x.as_f64()).or_else(|| {
+            v.get("requested_formats")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.iter().find_map(|f| f.get(key).and_then(|x| x.as_f64())))
+        })
+    };
+    let fps = num_field("fps");
+    let width = num_field("width").unwrap_or(0.0).clamp(0.0, 16_384.0) as u32;
+    let height = num_field("height").unwrap_or(0.0).clamp(0.0, 16_384.0) as u32;
+    Ok(YtDlpProbe {
+        expires_at: parse_expiry_epoch(&direct_url),
+        direct_url,
+        width,
+        height,
+        fps,
+        title: v.get("title").and_then(|x| x.as_str()).map(str::to_string),
+        is_live: v.get("is_live").and_then(|x| x.as_bool()).unwrap_or(false),
+        duration: v.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0),
+    })
+}
+
+/// Check whether `yt-dlp` is available on PATH and resolve a direct media URL.
+pub fn resolve_ytdlp_url(url: &str) -> Result<String, String> {
+    probe_ytdlp(url).map(|p| p.direct_url)
 }
 
 #[cfg(windows)]
@@ -223,6 +314,12 @@ pub struct MediaFoundationSource {
     #[cfg(windows)]
     reader: Option<mf_reader::MfVideoReader>,
     pub last_error: String,
+    page_url: Option<String>,
+    direct_url: Option<String>,
+    expires_at: Option<u64>,
+    fps: Option<f64>,
+    next_due: Option<Instant>,
+    next_retry: Option<Instant>,
     seq: u64,
 }
 
@@ -235,12 +332,24 @@ impl MediaFoundationSource {
                     cam_id,
                     reader: Some(r),
                     last_error: String::new(),
+                    page_url: None,
+                    direct_url: Some(path.to_string()),
+                    expires_at: parse_expiry_epoch(path),
+                    fps: None,
+                    next_due: None,
+                    next_retry: None,
                     seq: 0,
                 },
                 Err(e) => Self {
                     cam_id,
                     reader: None,
                     last_error: e,
+                    page_url: None,
+                    direct_url: Some(path.to_string()),
+                    expires_at: parse_expiry_epoch(path),
+                    fps: None,
+                    next_due: None,
+                    next_retry: None,
                     seq: 0,
                 },
             }
@@ -251,6 +360,12 @@ impl MediaFoundationSource {
             Self {
                 cam_id,
                 last_error: "MediaFoundation is Windows-only".into(),
+                page_url: None,
+                direct_url: None,
+                expires_at: None,
+                fps: None,
+                next_due: None,
+                next_retry: None,
                 seq: 0,
             }
         }
@@ -264,12 +379,24 @@ impl MediaFoundationSource {
                     cam_id,
                     reader: Some(r),
                     last_error: String::new(),
+                    page_url: None,
+                    direct_url: None,
+                    expires_at: None,
+                    fps: None,
+                    next_due: None,
+                    next_retry: None,
                     seq: 0,
                 },
                 Err(e) => Self {
                     cam_id,
                     reader: None,
                     last_error: e,
+                    page_url: None,
+                    direct_url: None,
+                    expires_at: None,
+                    fps: None,
+                    next_due: None,
+                    next_retry: None,
                     seq: 0,
                 },
             }
@@ -280,29 +407,121 @@ impl MediaFoundationSource {
             Self {
                 cam_id,
                 last_error: "MediaFoundation is Windows-only".into(),
+                page_url: None,
+                direct_url: None,
+                expires_at: None,
+                fps: None,
+                next_due: None,
+                next_retry: None,
                 seq: 0,
             }
         }
     }
 
     pub fn open_ytdlp(cam_id: i64, page_url: &str) -> Self {
-        match resolve_ytdlp_url(page_url) {
-            Ok(direct) => Self::open_file(cam_id, &direct, true),
+        match probe_ytdlp(page_url) {
+            Ok(probe) => {
+                let mut s = Self::open_file(cam_id, &probe.direct_url, true);
+                s.page_url = Some(page_url.to_string());
+                s.direct_url = Some(probe.direct_url);
+                s.expires_at = probe.expires_at;
+                s.fps = probe.fps;
+                s
+            }
             Err(e) => Self {
                 cam_id,
                 #[cfg(windows)]
                 reader: None,
                 last_error: e,
+                page_url: Some(page_url.to_string()),
+                direct_url: None,
+                expires_at: None,
+                fps: None,
+                next_due: None,
+                next_retry: None,
                 seq: 0,
             },
+        }
+    }
+
+    /// Stream FPS used by the internal pacer, when yt-dlp reported one.
+    pub fn stream_fps(&self) -> Option<f64> {
+        self.fps.filter(|f| f.is_finite() && *f > 0.0)
+    }
+
+    #[cfg(windows)]
+    fn refresh_if_needed(&mut self) {
+        let Some(page) = self.page_url.clone() else { return };
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let expired = self
+            .expires_at
+            .map(|exp| now_epoch + 60 >= exp)
+            .unwrap_or(false);
+        // Re-resolve when the media URL is about to expire, or when a previous
+        // open/probe failed and there is no reader yet.
+        if self.reader.is_some() && !expired {
+            return;
+        }
+        if let Some(retry_at) = self.next_retry {
+            if Instant::now() < retry_at {
+                return;
+            }
+        }
+        match probe_ytdlp(&page) {
+            Ok(probe) => {
+                match mf_reader::MfVideoReader::from_url(&probe.direct_url, true) {
+                    Ok(r) => {
+                        self.reader = Some(r);
+                        self.direct_url = Some(probe.direct_url);
+                        self.expires_at = probe.expires_at;
+                        self.fps = probe.fps;
+                        self.next_due = None;
+                        self.next_retry = None;
+                        self.last_error.clear();
+                    }
+                    Err(e) => {
+                        self.last_error = e;
+                        self.next_retry = Some(Instant::now() + Duration::from_secs(30));
+                    }
+                }
+            }
+            Err(e) => {
+                self.last_error = e;
+                self.next_retry = Some(Instant::now() + Duration::from_secs(30));
+            }
         }
     }
 }
 
 impl FrameSource for MediaFoundationSource {
+    fn self_paced(&self) -> bool {
+        self.page_url.is_some() && self.stream_fps().is_some()
+    }
+
     fn next_frame(&mut self) -> Option<Frame> {
         #[cfg(windows)]
         {
+            self.refresh_if_needed();
+            self.reader.as_ref()?;
+            if let Some(fps) = self.fps {
+                if fps.is_finite() && fps > 0.0 {
+                    let interval = Duration::from_secs_f64(1.0 / fps.clamp(1.0, 120.0));
+                    let now = Instant::now();
+                    if let Some(due) = self.next_due {
+                        if due > now {
+                            std::thread::sleep(due - now);
+                        }
+                    }
+                    let after = Instant::now();
+                    self.next_due = Some(match self.next_due {
+                        Some(prev) if prev + interval > after => prev + interval,
+                        _ => after + interval,
+                    });
+                }
+            }
             let reader = self.reader.as_mut()?;
             match reader.next_rgb() {
                 Ok(Some(img)) => {
@@ -313,9 +532,21 @@ impl FrameSource for MediaFoundationSource {
                         image: img,
                     })
                 }
-                Ok(None) => None,
+                Ok(None) => {
+                    if self.page_url.is_some() {
+                        self.reader = None;
+                        self.next_due = None;
+                        self.next_retry = Some(Instant::now() + Duration::from_secs(30));
+                    }
+                    None
+                }
                 Err(e) => {
                     self.last_error = e;
+                    if self.page_url.is_some() {
+                        self.reader = None;
+                        self.next_due = None;
+                        self.next_retry = Some(Instant::now() + Duration::from_secs(30));
+                    }
                     None
                 }
             }
@@ -324,5 +555,24 @@ impl FrameSource for MediaFoundationSource {
         {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn youtube_expiry_parses_query_and_path_forms() {
+        assert_eq!(
+            parse_expiry_epoch("https://rr1.googlevideo.com/videoplayback?expire=1893456000&key=x"),
+            Some(1_893_456_000)
+        );
+        assert_eq!(
+            parse_expiry_epoch("https://example.invalid/videoplayback/expire/1893456000/ip/1.2.3.4"),
+            Some(1_893_456_000)
+        );
+        assert_eq!(parse_expiry_epoch("https://example.invalid/no-expiry-here"), None);
+        assert!(YT_DLP_FORMAT.contains("vcodec^=avc"));
     }
 }

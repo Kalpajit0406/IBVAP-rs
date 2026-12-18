@@ -1,13 +1,19 @@
 # Package IBVAP-rs for Windows x64 (`dist/ibvap-win64/` + `dist/ibvap-rs-win64.zip`)
 param(
     [switch]$SkipBuild,
-    [switch]$MigrateData
+    [switch]$MigrateData,
+    # Folder holding prebuilt release ibvap-*.exe (default: target\msvc\release).
+    # Set this when target\msvc is not writable by the current user and the
+    # binaries were built into a fresh IBVAP_MSVC_TARGET_DIR.
+    [string]$BinDir = "",
+    [switch]$SkipZip
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $RepoRoot "dist\ibvap-win64"
 $ZipPath = Join-Path $RepoRoot "dist\ibvap-rs-win64.zip"
+if (-not $BinDir) { $BinDir = Join-Path $RepoRoot "target\msvc\release" }
 
 $OrtLib = "C:\Users\DELL\AppData\Local\ort.pyke.io\dfbin\x86_64-pc-windows-msvc\3a0095001aa415a0cb7a56f847bd85764fccd8f20147abedc18994893a49776d"
 if (Test-Path $OrtLib) {
@@ -23,14 +29,34 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "ibvap-server build failed" }
     & "$PSScriptRoot\cargo-msvc.ps1" build --release -p ibvap-client --offline
     if ($LASTEXITCODE -ne 0) { throw "ibvap-client build failed" }
+    Write-Host "Building release ibvap-overlay (click-through screen overlay)..." -ForegroundColor Cyan
+    & "$PSScriptRoot\cargo-msvc.ps1" build --release -p ibvap-overlay --offline
+    if ($LASTEXITCODE -ne 0) { throw "ibvap-overlay build failed" }
+    Write-Host "Building release ibvap-bench..." -ForegroundColor Cyan
+    & "$PSScriptRoot\cargo-msvc.ps1" build --release -p ibvap-bench --features "cuda,tensorrt" --offline
+    if ($LASTEXITCODE -ne 0) { throw "ibvap-bench build failed" }
 }
 
-if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
-New-Item -ItemType Directory -Force $DistDir | Out-Null
+# Build into a fresh staging folder first: an existing dist folder created by
+# another account can be overwritten but not deleted (Windows ACLs), so the
+# final sync below falls back to copying over it.
+$FinalDir = $DistDir
+$StageDir = Join-Path $RepoRoot ("dist\_stage-" + $PID)
+if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+New-Item -ItemType Directory -Force $StageDir | Out-Null
+$DistDir = $StageDir
 
 # Binaries
-Copy-Item (Join-Path $RepoRoot "target\msvc\release\ibvap-server.exe") $DistDir -Force
-Copy-Item (Join-Path $RepoRoot "target\msvc\release\ibvap-client.exe") $DistDir -Force
+foreach ($exe in @("ibvap-server.exe", "ibvap-client.exe")) {
+    $p = Join-Path $BinDir $exe
+    if (-not (Test-Path $p)) { throw "required binary not found: $p" }
+    Copy-Item $p $DistDir -Force
+}
+foreach ($exe in @("ibvap-overlay.exe", "ibvap-bench.exe")) {
+    $p = Join-Path $BinDir $exe
+    if (Test-Path $p) { Copy-Item $p $DistDir -Force }
+    else { Write-Host "WARNING: $exe not found in $BinDir; bundle will omit it" -ForegroundColor Yellow }
+}
 
 # Models
 $ModelsDst = Join-Path $DistDir "models"
@@ -90,12 +116,41 @@ IBVAP-rs Windows x64 Portable Bundle
 2. Or launch headless server directly:
    ibvap-server.exe --port 8090 --https-port 8443
 
-3. Install as Windows Service (Admin PowerShell):
+3. Click-through screen overlay (detect over the desktop / a video playing underneath):
+   ibvap-overlay.exe                     (whole primary monitor)
+   ibvap-overlay.exe --region 200,120,1280,720 --fps 12
+   or: ibvap-server.exe --mode screen --surface overlay --monitor 1
+
+4. Install as Windows Service (Admin PowerShell):
    sc.exe create IBVAPServer binPath= "`"$PWD\ibvap-server.exe`" --service" start= auto
 
 Licence Note: models/face/ uses InsightFace buffalo_l weights (non-commercial research only).
 "@ | Set-Content (Join-Path $DistDir "README.txt") -Encoding UTF8
 
-if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-Compress-Archive -Path "$DistDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
-Write-Host "Packaged portable bundle at $DistDir and $ZipPath" -ForegroundColor Green
+# Publish the staged bundle to dist\ibvap-win64.
+$clean = $false
+if (Test-Path $FinalDir) {
+    try { Remove-Item -Recurse -Force $FinalDir -ErrorAction Stop; $clean = $true } catch { $clean = $false }
+}
+if ($clean) {
+    Move-Item $StageDir $FinalDir
+} else {
+    Write-Host "existing $FinalDir is not fully deletable by this user; copying files over it" -ForegroundColor Yellow
+    New-Item -ItemType Directory -Force $FinalDir | Out-Null
+    Copy-Item "$StageDir\*" $FinalDir -Recurse -Force
+    try { Remove-Item -Recurse -Force $StageDir -ErrorAction Stop } catch { Write-Host "could not remove stage $StageDir" -ForegroundColor Yellow }
+}
+$DistDir = $FinalDir
+
+if (-not $SkipZip) {
+    # Compress to a temp file, then copy over the old zip (works even when the
+    # previous zip cannot be deleted).
+    $TmpZip = Join-Path $env:TEMP ("ibvap-rs-win64-" + $PID + ".zip")
+    if (Test-Path $TmpZip) { Remove-Item -Force $TmpZip }
+    Compress-Archive -Path "$DistDir\*" -DestinationPath $TmpZip -CompressionLevel Optimal
+    [System.IO.File]::Copy($TmpZip, $ZipPath, $true)
+    Remove-Item -Force $TmpZip
+    Write-Host "Packaged portable bundle at $DistDir and $ZipPath" -ForegroundColor Green
+} else {
+    Write-Host "Packaged portable folder at $DistDir (zip skipped)" -ForegroundColor Green
+}

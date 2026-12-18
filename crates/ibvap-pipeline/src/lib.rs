@@ -5,9 +5,28 @@
 //! inference call per chunk, demux to per-stream tracked results with
 //! carry-forward extrapolation between detector passes.
 use ibvap_core::{Config, Detection, TrackTrail};
-use ibvap_inference::Detector;
+use ibvap_inference::{Detector, Provider};
 use ibvap_tracking::Tracker;
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_epoch_s() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Per-camera counters published to `/status` and `/api/health`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct CamStreamStats {
+    pub fps: f64,
+    pub frames_in: u64,
+    pub frames_inferred: u64,
+    pub frames_gated: u64,
+    pub frames_rate_skipped: u64,
+    pub last_frame_ts: f64,
+}
 
 pub mod async_runner;
 pub mod engine;
@@ -180,12 +199,21 @@ struct CamState {
     gate: MotionGate, tracker: Tracker,
     last_detect_tick: i64, last_dets: Vec<Detection>,
     prev_dets: Vec<Detection>, slot: Option<(u64, image::RgbImage)>,
+    frames_in: u64, frames_inferred: u64, frames_gated: u64,
+    frames_rate_skipped: u64, last_frame_ts: f64, fps_ema: f64,
 }
 
 pub struct StreamMuxer {
     detector: Detector, cfg: Option<Config>,
     pub skip: AdaptiveSkip, pub motion_gating: bool, pub max_batch: usize,
     tick: i64, cams: HashMap<i64, CamState>, pub stats: MuxStats,
+    /// GPU -> CPU watchdog state (published to `/api/health`).
+    consecutive_infer_errors: u32,
+    pub last_infer_error: Option<String>,
+    pub degraded: bool,
+    pub infer_errors: u64,
+    pub failover_events: u32,
+    pub failover_attempts: u32,
 }
 impl StreamMuxer {
     pub fn new(detector: Detector, cfg: Option<Config>) -> Self {
@@ -197,7 +225,71 @@ impl StreamMuxer {
             .map(|c| c.f64_path(&["model", "max_batch"], 8.0) as usize)
             .unwrap_or(8).max(1);
         Self { detector, cfg, skip, motion_gating, max_batch,
-               tick: -1, cams: HashMap::new(), stats: MuxStats::default() }
+               tick: -1, cams: HashMap::new(), stats: MuxStats::default(),
+               consecutive_infer_errors: 0, last_infer_error: None, degraded: false,
+               infer_errors: 0, failover_events: 0, failover_attempts: 0 }
+    }
+
+    /// Feed one failed primary-inference call through the watchdog. After 3
+    /// consecutive failures (and whenever 3 more accumulate after a failed
+    /// reload) the detector is reloaded onto `Provider::Cpu` and `degraded`
+    /// stays true until a fresh detector is swapped in from the API.
+    pub fn record_infer_error(&mut self, err: &str) {
+        self.consecutive_infer_errors += 1;
+        self.infer_errors += 1;
+        self.last_infer_error = Some(err.to_string());
+        if self.consecutive_infer_errors >= 3 {
+            self.consecutive_infer_errors = 0;
+            self.failover_to_cpu();
+        }
+    }
+
+    fn failover_to_cpu(&mut self) {
+        self.failover_attempts += 1;
+        self.degraded = true;
+        let failing_provider = self.detector.provider;
+        if failing_provider == Provider::Cpu {
+            // Already on CPU: nothing to reload; the error stays surfaced.
+            return;
+        }
+        let Some(path) = self.detector.weights_path.clone() else {
+            let last = self.last_infer_error.clone().unwrap_or_default();
+            self.last_infer_error = Some(format!(
+                "{} inference failed and the detector has no weights path for CPU reload: {last}",
+                failing_provider.name()
+            ));
+            return;
+        };
+        let batch = self.detector.batch;
+        match Detector::load_batch_provider(&path, batch, Provider::Cpu) {
+            Ok(det) => {
+                println!(
+                    "ibvap-pipeline: watchdog reloaded {} onto CPU after repeated {} inference errors",
+                    path.display(),
+                    failing_provider.name()
+                );
+                self.detector = det;
+                self.failover_events += 1;
+            }
+            Err(e) => {
+                let last = self.last_infer_error.clone().unwrap_or_default();
+                self.last_infer_error = Some(format!(
+                    "{} inference failed ({last}); CPU reload of {} failed: {e}",
+                    failing_provider.name(),
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    /// Test hook: label the detector as a CUDA provider and push `times`
+    /// synthetic inference failures through the watchdog. No GPU is required
+    /// because the reload path loads the same weights on `Provider::Cpu`.
+    pub fn simulate_gpu_failures(&mut self, times: u32, msg: &str) {
+        self.detector.provider = Provider::Cuda;
+        for _ in 0..times {
+            self.record_infer_error(msg);
+        }
     }
     fn cam(&mut self, id: i64) -> &mut CamState {
         let cfg = self.cfg.clone();
@@ -205,6 +297,8 @@ impl StreamMuxer {
             gate: MotionGate::from_config(cfg.as_ref()),
             tracker: Tracker::new(), last_detect_tick: -1_000_000,
             last_dets: vec![], prev_dets: vec![], slot: None,
+            frames_in: 0, frames_inferred: 0, frames_gated: 0,
+            frames_rate_skipped: 0, last_frame_ts: 0.0, fps_ema: 0.0,
         })
     }
     /// One-deep slot per stream (nvstreammux-style): newest frame wins,
@@ -214,7 +308,14 @@ impl StreamMuxer {
     }
     pub fn provider_name(&self) -> &'static str { self.detector.provider.name() }
     pub fn detector_mut(&mut self) -> &mut Detector { &mut self.detector }
-    pub fn swap_detector(&mut self, detector: Detector) { self.detector = detector; }
+    /// Install a freshly loaded detector (API model switch) and clear the
+    /// watchdog's degraded/error state.
+    pub fn swap_detector(&mut self, detector: Detector) {
+        self.detector = detector;
+        self.degraded = false;
+        self.last_infer_error = None;
+        self.consecutive_infer_errors = 0;
+    }
     pub fn trails(&self, cam_id: i64, frame_w: f32, frame_h: f32) -> Vec<TrackTrail> {
         self.cams
             .get(&cam_id)
@@ -223,6 +324,25 @@ impl StreamMuxer {
     }
     pub fn gate_stats(&self, cam_id: i64) -> Option<GateStats> {
         self.cams.get(&cam_id).map(|c| c.gate.stats.clone())
+    }
+    /// Snapshot of per-camera frame counts, gating and FPS for the status API.
+    pub fn camera_stats(&self) -> HashMap<i64, CamStreamStats> {
+        self.cams
+            .iter()
+            .map(|(&id, c)| {
+                (
+                    id,
+                    CamStreamStats {
+                        fps: c.fps_ema,
+                        frames_in: c.frames_in,
+                        frames_inferred: c.frames_inferred,
+                        frames_gated: c.frames_gated,
+                        frames_rate_skipped: c.frames_rate_skipped,
+                        last_frame_ts: c.last_frame_ts,
+                    },
+                )
+            })
+            .collect()
     }
     /// Drain all slots on one shared tick; returns one result per stream
     /// that had a frame. Inferred streams went through ONE batched call
@@ -239,13 +359,32 @@ impl StreamMuxer {
         for id in ids {
             let Some((seq, img)) = self.cam(id).slot.take() else { continue };
             self.stats.frames_in += 1;
+            let now = now_epoch_s();
+            {
+                let st = self.cam(id);
+                st.frames_in += 1;
+                if st.last_frame_ts > 0.0 {
+                    let dt = now - st.last_frame_ts;
+                    if dt > 1e-3 {
+                        let inst = 1.0 / dt;
+                        st.fps_ema = if st.fps_ema == 0.0 {
+                            inst
+                        } else {
+                            0.85 * st.fps_ema + 0.15 * inst
+                        };
+                    }
+                }
+                st.last_frame_ts = now;
+            }
             if tick - self.cam(id).last_detect_tick < detect_every {
                 self.stats.frames_rate_skipped += 1;
+                self.cam(id).frames_rate_skipped += 1;
                 results.push(self.carry(id, seq, false));
                 continue;
             }
             if self.motion_gating && !self.cam(id).gate.should_detect(&img) {
                 self.stats.frames_gated += 1;
+                self.cam(id).frames_gated += 1;
                 self.cam(id).last_detect_tick = tick;
                 results.push(self.carry(id, seq, true));
                 continue;
@@ -255,24 +394,37 @@ impl StreamMuxer {
         for chunk in to_infer.chunks(self.max_batch) {
             let refs: Vec<&image::RgbImage> = chunk.iter().map(|c| &c.2).collect();
             let t0 = std::time::Instant::now();
-            let outputs = self.detector.detect_batch(&refs, self.cfg.as_ref())
-                .expect("detector batch inference");
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            self.stats.detector_passes += 1;
-            self.stats.frames_inferred += chunk.len() as u64;
-            self.stats.padded_frames +=
-                (self.detector.batch - chunk.len().min(self.detector.batch)) as u64;
-            self.stats.last_batch = chunk.len();
-            self.stats.last_infer_ms = ms;
-            self.skip.observe_latency(ms);
-            for ((id, seq, _), dets) in chunk.iter().zip(outputs) {
-                let st = self.cam(*id);
-                st.last_detect_tick = tick;
-                st.prev_dets = st.last_dets.clone();
-                let tracked = st.tracker.update(dets);
-                st.last_dets = tracked.clone();
-                results.push(StreamResult { cam_id: *id, seq: *seq,
-                    inferred: true, gated: false, detections: tracked });
+            match self.detector.detect_batch(&refs, self.cfg.as_ref()) {
+                Ok(outputs) => {
+                    self.consecutive_infer_errors = 0;
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    self.stats.detector_passes += 1;
+                    self.stats.frames_inferred += chunk.len() as u64;
+                    self.stats.padded_frames +=
+                        (self.detector.batch - chunk.len().min(self.detector.batch)) as u64;
+                    self.stats.last_batch = chunk.len();
+                    self.stats.last_infer_ms = ms;
+                    self.skip.observe_latency(ms);
+                    for ((id, seq, _), dets) in chunk.iter().zip(outputs) {
+                        let st = self.cam(*id);
+                        st.last_detect_tick = tick;
+                        st.frames_inferred += 1;
+                        st.prev_dets = st.last_dets.clone();
+                        let tracked = st.tracker.update(dets);
+                        st.last_dets = tracked.clone();
+                        results.push(StreamResult { cam_id: *id, seq: *seq,
+                            inferred: true, gated: false, detections: tracked });
+                    }
+                }
+                Err(e) => {
+                    // Never panic the pipeline thread on an ORT failure: count it,
+                    // degrade to carried-forward tracks, and let the watchdog
+                    // reload the models onto CPU after 3 consecutive errors.
+                    self.record_infer_error(&e.to_string());
+                    for (id, seq, _) in chunk {
+                        results.push(self.carry(*id, *seq, false));
+                    }
+                }
             }
         }
         results.sort_by_key(|r| r.cam_id);
@@ -336,5 +488,50 @@ mod tests {
         for _ in 0..40 { s.observe_latency(1.0); } // headroom
         assert!(s.detect_every < raised);
         assert!(s.detect_every >= 3); // never below base
+    }
+
+    #[test]
+    fn watchdog_reloads_cpu_after_three_gpu_failures() {
+        let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("models")
+            .join("yolo26n.onnx");
+        if !model.is_file() {
+            return;
+        }
+        let det = Detector::load_batch_with_fallback(&model, 1, Provider::Cpu).unwrap();
+        let mut mux = StreamMuxer::new(det, None);
+        assert_eq!(mux.provider_name(), "cpu");
+        assert!(!mux.degraded);
+
+        // Two failures are below the threshold: no failover yet.
+        mux.simulate_gpu_failures(2, "simulated CUDA error");
+        assert!(!mux.degraded);
+        assert_eq!(mux.failover_events, 0);
+        assert_eq!(mux.infer_errors, 2);
+
+        // Third consecutive failure triggers the CUDA -> CPU reload.
+        mux.simulate_gpu_failures(1, "simulated CUDA error");
+        assert!(mux.degraded);
+        assert_eq!(mux.failover_events, 1);
+        assert_eq!(mux.failover_attempts, 1);
+        assert_eq!(mux.provider_name(), "cpu");
+        assert!(mux.last_infer_error.as_deref().unwrap().contains("simulated CUDA error"));
+
+        // The pipeline keeps producing results (no panic) while degraded, and
+        // the degraded flag persists after a successful inference pass.
+        mux.push_frame(0, 1, frame(40, None));
+        let out = mux.process_tick();
+        assert_eq!(out.len(), 1);
+        assert!(mux.degraded);
+
+        // Swapping in a fresh detector via the API clears the degraded state.
+        let fresh = Detector::load_batch_with_fallback(&model, 1, Provider::Cpu).unwrap();
+        mux.swap_detector(fresh);
+        assert!(!mux.degraded);
+        assert!(mux.last_infer_error.is_none());
     }
 }

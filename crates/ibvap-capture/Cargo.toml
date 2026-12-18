@@ -12,7 +12,7 @@ retina = "0.4.22"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1.54.2", features = ["rt", "time", "net", "sync"] }
+tokio = { version = "1.54.2", features = ["rt", "time", "net", "sync", "io-util"] }
 url = "2.5.9"
 zune-jpeg = "0.5"
 windows = { version = "0.61", features = [

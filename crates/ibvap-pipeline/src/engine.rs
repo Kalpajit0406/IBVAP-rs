@@ -29,8 +29,8 @@ use ibvap_logic::watchlist::WatchlistStore;
 use ibvap_logic::EvidenceChain;
 use image::RgbImage;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -100,17 +100,208 @@ impl SecondaryModels {
             }
         }
         if enabled("face", true) {
-            let det = models_dir.join("face").join("det_10g.onnx");
-            let rec = models_dir.join("face").join("w600k_r50.onnx");
-            let gal = models_dir.join("face").join("gallery.json");
-            if det.is_file() && rec.is_file() && gal.is_file() {
-                if let Ok(m) = FaceEngine::load(&det, &rec, &gal, cfg, preferred) {
-                    out.face = Some(m);
+            // Python parity (`ibvap/face.py`): weights live in
+            // <model_root>/models/<pack_name>/, gallery at <model_root>/gallery.json.
+            let default_root = models_dir.join("face");
+            let face_root = cfg
+                .map(|c| c.str_path(&["face", "model_root"], &default_root.to_string_lossy()))
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(default_root);
+            let pack = cfg
+                .map(|c| c.str_path(&["face", "pack_name"], "ibvap_face"))
+                .unwrap_or_else(|| "ibvap_face".to_string());
+            let gallery = cfg
+                .map(|c| c.str_path(&["face", "gallery"], ""))
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| face_root.join("gallery.json"));
+            if gallery.is_file() {
+                if let Some((det, rec)) = ibvap_inference::face::resolve_face_pack(&face_root, &pack, models_dir) {
+                    if let Ok(m) = FaceEngine::load(&det, &rec, &gallery, cfg, preferred) {
+                        out.face = Some(m);
+                    }
                 }
             }
         }
         out
     }
+}
+
+// ---------- Snapshot annotation rasterizer (pure software, no font deps) ----------
+
+/// 5x7 bitmap glyph for the small ASCII subset used in snapshot captions.
+fn glyph(c: char) -> [u8; 7] {
+    match c.to_ascii_uppercase() {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+        ':' => [0b00000, 0b00100, 0b00000, 0b00000, 0b00000, 0b00100, 0b00000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110],
+        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        _ => [0; 7],
+    }
+}
+
+fn fill_rect(img: &mut RgbImage, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3]) {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let (xa, xb) = (x0.clamp(0, w), x1.clamp(0, w));
+    let (ya, yb) = (y0.clamp(0, h), y1.clamp(0, h));
+    if xb <= xa || yb <= ya {
+        return;
+    }
+    let px = image::Rgb(color);
+    for y in ya..yb {
+        for x in xa..xb {
+            img.put_pixel(x as u32, y as u32, px);
+        }
+    }
+}
+
+fn stroke_rect(img: &mut RgbImage, b: [f32; 4], color: [u8; 3], t: i32) {
+    let (x0, y0, x1, y1) = (b[0].round() as i32, b[1].round() as i32, b[2].round() as i32, b[3].round() as i32);
+    if x1 - x0 < 2 || y1 - y0 < 2 {
+        return;
+    }
+    fill_rect(img, x0, y0, x1, y0 + t, color);
+    fill_rect(img, x0, y1 - t, x1, y1, color);
+    fill_rect(img, x0, y0, x0 + t, y1, color);
+    fill_rect(img, x1 - t, y0, x1, y1, color);
+}
+
+/// Draw `text` with the 5x7 bitmap font; returns the x just past the text.
+fn draw_text(img: &mut RgbImage, x: i32, y: i32, text: &str, scale: i32, color: [u8; 3], bg: Option<[u8; 3]>) -> i32 {
+    let scale = scale.max(1);
+    let adv = 6 * scale;
+    if let Some(bg) = bg {
+        let tw = adv * text.chars().count() as i32;
+        fill_rect(img, x - 2, y - 2, x + tw + 2, y + 7 * scale + 2, bg);
+    }
+    let mut cx = x;
+    for ch in text.chars() {
+        let rows = glyph(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if bits & (1 << (4 - rx)) != 0 {
+                    fill_rect(img, cx + rx * scale, y + ry as i32 * scale, cx + (rx + 1) * scale, y + (ry as i32 + 1) * scale, color);
+                }
+            }
+        }
+        cx += adv;
+    }
+    cx
+}
+
+fn class_color(class_id: i64) -> [u8; 3] {
+    match class_id {
+        0 => [0, 230, 118],
+        2 | 3 | 5 | 7 => [0, 188, 212],
+        _ => [255, 179, 0],
+    }
+}
+
+/// Burn tracked boxes, labels, trails and weapon hits plus a caption into a
+/// copy of the clean frame. The clean frame is separately JPEG-encoded as the
+/// raw snapshot, so `capture_bytes` writes `<stem>.jpg` (this image) and
+/// `<stem>_raw.jpg` (untouched frame).
+pub fn render_annotated_frame(
+    img: &RgbImage,
+    detections: &[Detection],
+    trails: &[TrackTrail],
+    weapons: &[WeaponHit],
+    caption: &str,
+) -> RgbImage {
+    let mut canvas = img.clone();
+    let (w, h) = (canvas.width() as f32, canvas.height() as f32);
+    let thick = ((w / 426.0).round() as i32).clamp(2, 5);
+    let text_scale = ((w / 640.0).round() as i32).clamp(1, 3);
+
+    // Trails (normalised ground points).
+    for tr in trails {
+        for pair in tr.points.windows(2) {
+            let (ax, ay) = (pair[0][0] * w, pair[0][1] * h);
+            let (bx, by) = (pair[1][0] * w, pair[1][1] * h);
+            let steps = ((bx - ax).abs().max((by - ay).abs()).ceil() as i32).clamp(1, 4096);
+            for s in 0..=steps {
+                let t = s as f32 / steps as f32;
+                let px = ax + (bx - ax) * t;
+                let py = ay + (by - ay) * t;
+                fill_rect(&mut canvas, px as i32 - 1, py as i32 - 1, px as i32 + 2, py as i32 + 2, [0, 200, 255]);
+            }
+        }
+    }
+
+    // Detections.
+    for d in detections {
+        let color = class_color(d.class_id);
+        stroke_rect(&mut canvas, d.bbox, color, thick);
+        let tag = match d.track_id {
+            Some(tid) => format!("#{tid} {} {}%", d.label, (d.conf * 100.0).round() as i32),
+            None => format!("{} {}%", d.label, (d.conf * 100.0).round() as i32),
+        };
+        let ty = (d.bbox[1].round() as i32 - 7 * text_scale - 4).max(0);
+        draw_text(&mut canvas, d.bbox[0].round() as i32, ty, &tag, text_scale, [255, 255, 255], Some([20, 24, 32]));
+    }
+
+    // Confirmed weapon hits stand out in red.
+    for wh in weapons {
+        if wh.confirmed {
+            stroke_rect(&mut canvas, wh.bbox, [255, 64, 64], thick + 1);
+            let tx = wh.bbox[0].round() as i32;
+            let ty = (wh.bbox[3].round() as i32 + 2).min((canvas.height() as i32 - 7 * text_scale - 4).max(0));
+            let tag = format!("{} {}%", wh.cls_name, (wh.conf * 100.0).round() as i32);
+            draw_text(&mut canvas, tx, ty, &tag, text_scale, [255, 255, 255], Some([170, 20, 20]));
+        }
+    }
+
+    // Caption bar (breach / weapon event label).
+    if !caption.trim().is_empty() {
+        let text: String = caption.chars().take(64).collect();
+        let bar_scale = (text_scale + 1).min(3);
+        let text_w = 6 * bar_scale * text.chars().count() as i32;
+        let bar_h = 7 * bar_scale + 8;
+        let bw = canvas.width() as i32;
+        let x0 = ((bw - text_w - 8) / 2).max(0);
+        fill_rect(&mut canvas, x0, 0, (x0 + text_w + 12).min(bw), bar_h, [200, 30, 30]);
+        draw_text(&mut canvas, x0 + 6, 4, &text, bar_scale, [255, 255, 255], None);
+    }
+    canvas
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -136,6 +327,19 @@ pub struct FrameOutput {
     pub jpeg: Vec<u8>,
 }
 
+/// Enabled/loaded flags for secondary models, published to `/status`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SubsystemState {
+    pub anpr_enabled: bool,
+    pub anpr_loaded: bool,
+    pub vehicle_type_enabled: bool,
+    pub vehicle_type_loaded: bool,
+    pub weapon_enabled: bool,
+    pub weapon_loaded: bool,
+    pub face_enabled: bool,
+    pub face_loaded: bool,
+}
+
 pub struct FullPipeline {
     pub mux: StreamMuxer,
     pub models: SecondaryModels,
@@ -144,6 +348,7 @@ pub struct FullPipeline {
     pub behaviour: BehaviourEngine,
     pub risk_engine: RiskEngine,
     pub calibrator: Calibrator,
+    pub calibration_path: PathBuf,
     pub watchlists: WatchlistStore,
     pub snapshots: SnapshotWriter,
     pub vehicle_arrivals: VehicleArrivalTracker,
@@ -159,12 +364,19 @@ pub struct FullPipeline {
     pub cfg: Option<Config>,
     pub encode_jpegs: bool,
     pub jpeg_quality: u8,
+    /// Models root used by the watchdog to reload secondary models onto CPU.
+    pub models_dir: PathBuf,
+    /// Apply the thermal (IR) contrast stretch to incoming frames.
+    pub thermal: bool,
+    secondary_failover_events: u32,
     pending_frames: HashMap<i64, (u64, RgbImage)>,
     vehicle_type_cache: HashMap<(i64, i64), VehicleTypeResult>,
     last_risk_alert: HashMap<i64, f64>,
     last_risk_level: HashMap<i64, String>,
     model_name: String,
     pass_no: u64,
+    recent_anpr: VecDeque<serde_json::Value>,
+    pub anpr_confirmed_total: u64,
 }
 
 impl FullPipeline {
@@ -188,6 +400,32 @@ impl FullPipeline {
             .as_ref()
             .map(|c| c.usize_path(&["stream", "jpeg_quality"], 80) as u8)
             .unwrap_or(80);
+        let calibration_path = cfg
+            .as_ref()
+            .map(|c| {
+                PathBuf::from(c.str_path(
+                    &["learning", "paths", "calibration"],
+                    &data_dir.join("calibration.json").to_string_lossy(),
+                ))
+            })
+            .unwrap_or_else(|| data_dir.join("calibration.json"));
+        let mut calibrator = Calibrator::from_config(cfg.as_ref(), now);
+        if calibrator.enabled {
+            match std::fs::read_to_string(&calibration_path) {
+                Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(v) => calibrator.restore(&v),
+                    Err(e) => eprintln!(
+                        "ibvap-pipeline: ignored invalid calibration {}: {e}",
+                        calibration_path.display()
+                    ),
+                },
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!(
+                    "ibvap-pipeline: could not read calibration {}: {e}",
+                    calibration_path.display()
+                ),
+                Err(_) => {}
+            }
+        }
         let mut out = Self {
             mux,
             models,
@@ -195,7 +433,8 @@ impl FullPipeline {
             geofence: GeoFenceEngine::from_config(cfg.as_ref()),
             behaviour: BehaviourEngine::from_config(cfg.as_ref()),
             risk_engine: RiskEngine::from_config(cfg.as_ref()),
-            calibrator: Calibrator::from_config(cfg.as_ref(), now),
+            calibrator,
+            calibration_path,
             watchlists,
             snapshots: SnapshotWriter::from_config(cfg.as_ref(), &data_dir.join("snapshots")),
             vehicle_arrivals: VehicleArrivalTracker::new(
@@ -214,12 +453,17 @@ impl FullPipeline {
             cfg,
             encode_jpegs: true,
             jpeg_quality,
+            models_dir: PathBuf::new(),
+            thermal: false,
+            secondary_failover_events: 0,
             pending_frames: HashMap::new(),
             vehicle_type_cache: HashMap::new(),
             last_risk_alert: HashMap::new(),
             last_risk_level: HashMap::new(),
             model_name: "yolo26n".into(),
             pass_no: 0,
+            recent_anpr: VecDeque::new(),
+            anpr_confirmed_total: 0,
         };
         out.set_fences(fences);
         out
@@ -238,7 +482,70 @@ impl FullPipeline {
         self.model_name = name.into();
     }
 
+    /// Directory holding the ONNX weights; used by the GPU->CPU watchdog to
+    /// reload secondary models onto `Provider::Cpu` alongside the primary.
+    pub fn set_models_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.models_dir = dir.into();
+    }
+
+    /// Enable/disable the thermal (IR) contrast stretch for incoming frames.
+    /// Set when the active profile is `thermal` or its weights filename
+    /// contains `thermal`; cleared when switching back to a visible-light model.
+    pub fn set_thermal(&mut self, on: bool) {
+        self.thermal = on;
+    }
+
+    /// Watchdog health surfaced in `/api/health`.
+    pub fn is_degraded(&self) -> bool {
+        self.mux.degraded
+    }
+
+    pub fn last_infer_error(&self) -> Option<String> {
+        self.mux.last_infer_error.clone()
+    }
+
+    fn reload_secondary_on_cpu(&mut self) {
+        if self.models_dir.as_os_str().is_empty() {
+            return;
+        }
+        println!(
+            "ibvap-pipeline: watchdog reloading secondary models from {} onto CPU",
+            self.models_dir.display()
+        );
+        self.models = SecondaryModels::load_from_dir(&self.models_dir, self.cfg.clone().as_ref(), Provider::Cpu);
+    }
+
+    pub fn subsystem_state(&self) -> SubsystemState {
+        let enabled = |sec: &str, def: bool| -> bool {
+            self.cfg
+                .as_ref()
+                .map(|c| c.bool_path(&[sec, "enabled"], def))
+                .unwrap_or(def)
+        };
+        SubsystemState {
+            anpr_enabled: enabled("anpr", true),
+            anpr_loaded: self.models.anpr.is_some(),
+            vehicle_type_enabled: enabled("vehicle_type", true),
+            vehicle_type_loaded: self.models.vehicle_cls.is_some(),
+            weapon_enabled: enabled("weapon", true),
+            weapon_loaded: self.models.weapon.is_some(),
+            face_enabled: enabled("face", true),
+            face_loaded: self.models.face.is_some(),
+        }
+    }
+
+    pub fn recent_anpr(&self) -> Vec<serde_json::Value> {
+        self.recent_anpr.iter().cloned().collect()
+    }
+
     pub fn push_frame(&mut self, cam_id: i64, seq: u64, img: RgbImage) {
+        // Thermal-profile preprocessing: percentile contrast stretch before the
+        // detector, tracker and snapshot paths all share the enhanced frame.
+        let img = if self.thermal {
+            ibvap_inference::thermal_stretch(&img)
+        } else {
+            img
+        };
         self.pending_frames.insert(cam_id, (seq, img.clone()));
         self.mux.push_frame(cam_id, seq, img);
     }
@@ -303,6 +610,12 @@ impl FullPipeline {
         let now_s = now_epoch_s();
         let hour = utc_hour_approx(now_s);
         let tick_results = self.mux.process_tick();
+        // GPU->CPU watchdog fired inside the muxer: reload the secondary
+        // models onto CPU as well so the whole pipeline degrades together.
+        if self.mux.failover_events > self.secondary_failover_events {
+            self.secondary_failover_events = self.mux.failover_events;
+            self.reload_secondary_on_cpu();
+        }
         if tick_results.is_empty() {
             return Vec::new();
         }
@@ -499,6 +812,7 @@ impl FullPipeline {
             let postures = postures_by_cam.remove(&cam_id).unwrap_or_default();
             let weapons = weapons_by_cam.remove(&cam_id).unwrap_or_default();
             let plates = plates_by_cam.remove(&cam_id).unwrap_or_default();
+            let trails = self.mux.trails(cam_id, fw, fh);
 
             let mut faces = Vec::new();
             if res.inferred {
@@ -565,8 +879,26 @@ impl FullPipeline {
                 ) {
                     events_emitted.push(eid);
                 }
-                if !jpeg.is_empty() && self.snapshots.should_capture(cam_id, b.track_id, &b.event, now_s) {
-                    if let Some(rec) = self.snapshots.capture_bytes(cam_id, &b.event, b.track_id, &b.fence_label, Some(&jpeg), None, now_s) {
+                if self.snapshots.should_capture(cam_id, b.track_id, &b.event, now_s) {
+                    // Annotated + raw pair: boxes/trails/caption burned into the
+                    // annotated JPEG, clean frame encoded separately as `_raw.jpg`.
+                    let caption = if b.fence_label.trim().is_empty() {
+                        b.event.clone()
+                    } else {
+                        format!("{} {}", b.event, b.fence_label)
+                    };
+                    let ann = render_annotated_frame(&img, &res.detections, &trails, &weapons, &caption);
+                    let ann_jpg = fast_encode_jpeg(&ann, self.jpeg_quality);
+                    let raw_jpg = fast_encode_jpeg(&img, self.jpeg_quality);
+                    if let Some(rec) = self.snapshots.capture_bytes(
+                        cam_id,
+                        &b.event,
+                        b.track_id,
+                        &b.fence_label,
+                        Some(&ann_jpg),
+                        Some(&raw_jpg),
+                        now_s,
+                    ) {
                         self.snapshots.record(&rec);
                     }
                 }
@@ -602,8 +934,20 @@ impl FullPipeline {
                     ) {
                         events_emitted.push(eid);
                     }
-                    if !jpeg.is_empty() && self.snapshots.should_capture(cam_id, wh.person_track, "weapon", now_s) {
-                        if let Some(rec) = self.snapshots.capture_bytes(cam_id, "weapon", wh.person_track, &wh.cls_name, Some(&jpeg), None, now_s) {
+                    if self.snapshots.should_capture(cam_id, wh.person_track, "weapon", now_s) {
+                        let caption = format!("WEAPON {}", wh.cls_name);
+                        let ann = render_annotated_frame(&img, &res.detections, &trails, &weapons, &caption);
+                        let ann_jpg = fast_encode_jpeg(&ann, self.jpeg_quality);
+                        let raw_jpg = fast_encode_jpeg(&img, self.jpeg_quality);
+                        if let Some(rec) = self.snapshots.capture_bytes(
+                            cam_id,
+                            "weapon",
+                            wh.person_track,
+                            &wh.cls_name,
+                            Some(&ann_jpg),
+                            Some(&raw_jpg),
+                            now_s,
+                        ) {
                             self.snapshots.record(&rec);
                         }
                     }
@@ -615,6 +959,26 @@ impl FullPipeline {
                 if p.confirmed {
                     if let Some(rec) = self.anpr_writer.finalize(cam_id, p.track_id, Some(p)) {
                         self.anpr_writer.record(&rec);
+                    }
+                    self.anpr_confirmed_total += 1;
+                    let vt = self
+                        .vehicle_type_cache
+                        .get(&(cam_id, p.track_id))
+                        .map(|v| v.label.clone());
+                    let mut item = json!({
+                        "cam": cam_id,
+                        "cam_id": cam_id,
+                        "plate": p.text,
+                        "conf": p.conf,
+                        "valid": true,
+                        "ts": now_s
+                    });
+                    if let Some(vt) = vt {
+                        item["vehicle_type"] = json!(vt);
+                    }
+                    self.recent_anpr.push_back(item);
+                    while self.recent_anpr.len() > 50 {
+                        self.recent_anpr.pop_front();
                     }
                     if let Some(m) = self.watchlists.match_plate(&p.text) {
                         let cat = if m.entry.kind == WatchlistKind::PlateBolo { "plate_bolo" } else { "plate_whitelist" };
@@ -709,7 +1073,6 @@ impl FullPipeline {
                 }
             }
 
-            let trails = self.mux.trails(cam_id, fw, fh);
             outputs.push(FrameOutput {
                 cam_id,
                 seq: res.seq,
@@ -735,6 +1098,15 @@ impl FullPipeline {
         // Sweep ANPR timeouts cleanly
         for rec in self.anpr_writer.sweep_timeouts(now_s) {
             self.anpr_writer.record(&rec);
+        }
+        while self
+            .recent_anpr
+            .front()
+            .and_then(|v| v["ts"].as_f64())
+            .map(|ts| now_s - ts > 60.0)
+            .unwrap_or(false)
+        {
+            self.recent_anpr.pop_front();
         }
         outputs
     }
@@ -782,6 +1154,58 @@ mod tests {
         assert_eq!(out[0].cam_id, 0);
         assert_eq!(out[0].risk.level, "Normal");
         assert!(out[0].jpeg.starts_with(&[0xFF, 0xD8]));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn annotated_and_raw_snapshots_are_paired_and_distinct() {
+        let tmp = std::env::temp_dir().join(format!("ibvap_pipe_dualsnap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let clean = RgbImage::from_pixel(640, 360, image::Rgb([20, 20, 20]));
+        let dets = vec![Detection {
+            class_id: 0,
+            label: "person".into(),
+            conf: 0.91,
+            bbox: [100.0, 80.0, 260.0, 330.0],
+            track_id: Some(7),
+        }];
+        let weapons = vec![WeaponHit {
+            bbox: [180.0, 150.0, 230.0, 190.0],
+            conf: 0.77,
+            cls_name: "gun".into(),
+            person_track: 7,
+            confirmed: true,
+        }];
+        let trails = vec![TrackTrail {
+            track_id: 7,
+            points: vec![[0.2, 0.9], [0.3, 0.85], [0.4, 0.8]],
+        }];
+        let ann = render_annotated_frame(&clean, &dets, &trails, &weapons, "breach Gate");
+        assert_ne!(ann.as_raw(), clean.as_raw());
+        // Person box border uses the class colour; the interior stays clean.
+        assert_eq!(ann.get_pixel(100, 150), &image::Rgb([0, 230, 118]));
+        assert_eq!(ann.get_pixel(150, 150), &image::Rgb([20, 20, 20]));
+        // Caption bar is drawn at the top in red.
+        assert!(ann.pixels().any(|p| *p == image::Rgb([200, 30, 30])));
+
+        let ann_jpg = fast_encode_jpeg(&ann, 85);
+        let raw_jpg = fast_encode_jpeg(&clean, 85);
+        assert_ne!(ann_jpg, raw_jpg);
+        let mut writer = SnapshotWriter::from_config(None, &tmp.join("snapshots"));
+        let rec = writer
+            .capture_bytes(0, "breach", 7, "Gate", Some(&ann_jpg), Some(&raw_jpg), 1_700_000_000.0)
+            .expect("dual snapshot record");
+        writer.record(&rec);
+        let file = rec["file"].as_str().unwrap();
+        let raw_file = rec["raw_file"].as_str().unwrap();
+        assert!(file.ends_with(".jpg") && !file.ends_with("_raw.jpg"));
+        assert!(raw_file.ends_with("_raw.jpg"));
+        assert_ne!(rec["sha256"], rec["raw_sha256"]);
+        assert_eq!(std::fs::read(tmp.join("snapshots").join(file)).unwrap(), ann_jpg);
+        assert_eq!(std::fs::read(tmp.join("snapshots").join(raw_file)).unwrap(), raw_jpg);
+        let idx = std::fs::read_to_string(tmp.join("snapshots/0/index.jsonl")).unwrap();
+        assert!(idx.contains("_raw.jpg"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

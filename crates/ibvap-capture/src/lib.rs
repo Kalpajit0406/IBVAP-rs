@@ -9,6 +9,10 @@ pub struct Frame { pub cam_id: i64, pub seq: u64, pub image: image::RgbImage }
 
 pub trait FrameSource {
     fn next_frame(&mut self) -> Option<Frame>;
+    /// True when `next_frame` already sleeps to the source frame rate.
+    fn self_paced(&self) -> bool {
+        false
+    }
 }
 
 /// Deterministic synthetic camera: gradient + moving box. Used so the

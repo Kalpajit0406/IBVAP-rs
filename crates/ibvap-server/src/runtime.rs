@@ -17,9 +17,38 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
+
+/// Detect the reachable LAN IPv4 with a UDP route lookup. `connect` on a UDP
+/// socket sends no packets; it only asks the OS which local interface routes
+/// to the target. Returns `None` when no route exists.
+pub fn detect_lan_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_unspecified() || ip.is_loopback() {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
+/// Configured LAN IP unless it is empty/loopback; then use the detected route IP.
+pub fn effective_lan_ip(configured: &str) -> String {
+    let c = configured.trim();
+    if !c.is_empty() && !c.eq_ignore_ascii_case("localhost") && c != "127.0.0.1" && c != "0.0.0.0" {
+        return c.to_string();
+    }
+    detect_lan_ip().unwrap_or_else(|| {
+        if c.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            c.to_string()
+        }
+    })
+}
 
 fn now_s() -> f64 {
     SystemTime::now()
@@ -57,6 +86,9 @@ pub struct RuntimeHub {
     pipeline: Mutex<Option<AsyncPipelineHandle>>,
     workers: Mutex<HashMap<i64, WorkerSlot>>,
     forwarder_stop: Arc<AtomicBool>,
+    switching: Arc<AtomicBool>,
+    switch_error: Arc<Mutex<Option<String>>>,
+    loaded_model: Arc<Mutex<Option<String>>>,
 }
 
 impl RuntimeHub {
@@ -71,6 +103,9 @@ impl RuntimeHub {
             pipeline: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
             forwarder_stop: Arc::new(AtomicBool::new(false)),
+            switching: Arc::new(AtomicBool::new(false)),
+            switch_error: Arc::new(Mutex::new(None)),
+            loaded_model: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -150,7 +185,15 @@ impl RuntimeHub {
         );
         if let Some(stem) = weights_path.file_stem().and_then(|s| s.to_str()) {
             full.set_model_name(stem);
+            *self.loaded_model.lock().unwrap() = Some(stem.to_string());
         }
+        full.set_models_dir(models_dir);
+        // Thermal (IR) profile: weights filename, model.name or model.profile
+        // containing `thermal` enables the percentile contrast stretch.
+        let thermal = ibvap_inference::is_thermal_name(&weights_path.to_string_lossy())
+            || ibvap_inference::is_thermal_name(&cfg.str_path(&["model", "name"], ""))
+            || ibvap_inference::is_thermal_name(&cfg.str_path(&["model", "profile"], ""));
+        full.set_thermal(thermal);
 
         let (handle, out_rx) = AsyncPipelineHandle::spawn(full);
         *self.pipeline.lock().unwrap() = Some(handle);
@@ -293,13 +336,17 @@ impl RuntimeHub {
             return;
         }
 
-        let kind = if lower == "screen" || lower.starts_with("monitor:") {
+        let kind = if lower == "screen"
+            || lower.starts_with("monitor:")
+            || lower.starts_with("screen:")
+            || lower.starts_with("region:")
+        {
             "screen"
         } else if lower.is_empty() || matches!(lower.as_str(), "ws" | "phone" | "mobile" | "browser") {
             "phone"
         } else if lower.starts_with("webcam:") || url.chars().all(|c| c.is_ascii_digit()) {
             "webcam"
-        } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        } else if crate::api::media_kind(&url) == "youtube" {
             "youtube"
         } else {
             "file"
@@ -326,22 +373,33 @@ impl RuntimeHub {
                     return;
                 }
 
-                let mut src: Box<dyn FrameSource + Send> = match kind_c.as_str() {
-                    "screen" => Box::new(ScreenSource::new(cam_id, &url)),
-                    "webcam" => {
-                        let idx = url.strip_prefix("webcam:").unwrap_or(&url).parse().unwrap_or(0);
-                        Box::new(MediaFoundationSource::open_webcam(cam_id, idx))
-                    }
-                    "youtube" => Box::new(MediaFoundationSource::open_ytdlp(cam_id, &url)),
-                    _ => Box::new(MediaFoundationSource::open_file(cam_id, &url, true)),
+                let mut src: Box<dyn FrameSource + Send> = if kind_c == "youtube" {
+                    Box::new(MediaFoundationSource::open_ytdlp(cam_id, &url))
+                } else if kind_c == "screen" {
+                    Box::new(ScreenSource::new(cam_id, &url))
+                } else if kind_c == "webcam" {
+                    let idx = url.strip_prefix("webcam:").unwrap_or(&url).parse().unwrap_or(0);
+                    Box::new(MediaFoundationSource::open_webcam(cam_id, idx))
+                } else {
+                    Box::new(MediaFoundationSource::open_file(cam_id, &url, true))
                 };
                 while !stop2.load(Ordering::Relaxed) {
-                    if let Some(f) = src.next_frame() {
+                    let frame = src.next_frame();
+                    let got_frame = frame.is_some();
+                    if let Some(f) = frame {
                         Self::maybe_encode_h264(&hub, &mut enc, cam_id, &f.image, seq * interval.as_millis() as u64);
                         seq += 1;
                         hub.push_frame(cam_id, f.seq, f.image);
                     }
-                    std::thread::sleep(interval);
+                    if src.self_paced() {
+                        // The YouTube source sleeps to the stream FPS when it has
+                        // a reader. Only back off while waiting for a reconnect.
+                        if !got_frame {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    } else {
+                        std::thread::sleep(interval);
+                    }
                 }
             })
             .ok();
@@ -403,14 +461,173 @@ impl RuntimeHub {
         }
     }
 
-    pub fn swap_detector(&self, weights: PathBuf, max_batch: usize) {
+    /// Hot-reload the face gallery (`POST /api/face/enroll`,
+    /// `DELETE /api/face/gallery/{id}`). Returns false when no live pipeline
+    /// is running (API-only / `--no-pipeline` mode).
+    pub fn reload_gallery(
+        &self,
+        det_weights: PathBuf,
+        rec_weights: PathBuf,
+        gallery_path: PathBuf,
+        cfg: Option<Config>,
+        provider: Provider,
+    ) -> bool {
         if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
-            p.send(PipelineCmd::SwapDetector {
-                weights,
-                max_batch,
-                provider: Provider::from_env(),
+            return p.send(PipelineCmd::ReloadGallery {
+                det_weights,
+                rec_weights,
+                gallery_path,
+                cfg,
+                provider,
             });
         }
+        false
+    }
+
+    /// Ask the live pipeline to load a new detector. Returns once the command
+    /// is queued; the worker monitors completion and publishes `switching` and
+    /// `switch_error` for `/status` and `/api/models`.
+    pub fn swap_detector(
+        &self,
+        weights: PathBuf,
+        max_batch: usize,
+        label: Option<String>,
+    ) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(1);
+        {
+            let guard = self.pipeline.lock().unwrap();
+            let Some(p) = guard.as_ref() else {
+                let msg = "no live inference pipeline is running".to_string();
+                *self.switch_error.lock().unwrap() = Some(msg.clone());
+                return Err(msg);
+            };
+            self.switching.store(true, Ordering::Relaxed);
+            *self.switch_error.lock().unwrap() = None;
+            if !p.send(PipelineCmd::SwapDetector {
+                weights: weights.clone(),
+                max_batch,
+                provider: Provider::from_env(),
+                label,
+                done: Some(tx),
+            }) {
+                let msg = "live inference pipeline command channel is closed".to_string();
+                self.switching.store(false, Ordering::Relaxed);
+                *self.switch_error.lock().unwrap() = Some(msg.clone());
+                return Err(msg);
+            }
+        }
+        let sw = self.switching.clone();
+        let err = self.switch_error.clone();
+        let loaded = self.loaded_model.clone();
+        let sw_fail = self.switching.clone();
+        let err_fail = self.switch_error.clone();
+        let target = weights;
+        let monitor = std::thread::Builder::new()
+            .name("ibvap-model-swap".into())
+            .spawn(move || {
+                let result = rx
+                    .recv_timeout(Duration::from_secs(120))
+                    .unwrap_or_else(|_| Err("detector swap timed out after 120 s".to_string()));
+                match result {
+                    Ok(name) => {
+                        *err.lock().unwrap() = None;
+                        *loaded.lock().unwrap() = Some(name.clone());
+                        println!("ibvap-server: detector swapped to {name}");
+                    }
+                    Err(e) => {
+                        eprintln!("ibvap-server: detector swap failed for {}: {e}", target.display());
+                        *err.lock().unwrap() = Some(e);
+                    }
+                }
+                sw.store(false, Ordering::Relaxed);
+            });
+        match monitor {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = format!("model swap worker failed to start: {e}");
+                *err_fail.lock().unwrap() = Some(msg.clone());
+                sw_fail.store(false, Ordering::Relaxed);
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn switching(&self) -> bool {
+        self.switching.load(Ordering::Relaxed)
+    }
+
+    pub fn switch_error(&self) -> Option<String> {
+        self.switch_error.lock().unwrap().clone()
+    }
+
+    /// Detector name that finished loading; `None` before first load or when
+    /// only the API relay is running.
+    pub fn active_model(&self) -> Option<String> {
+        self.loaded_model.lock().unwrap().clone()
+    }
+
+    pub fn calibrate(
+        &self,
+        action: &str,
+        cam_id: Option<i64>,
+        person_delta: Option<f64>,
+        vehicle_delta: Option<f64>,
+    ) -> Result<(), String> {
+        {
+            let guard = self.pipeline.lock().unwrap();
+            let Some(p) = guard.as_ref() else {
+                return Err("no live inference pipeline is running".into());
+            };
+            p.send(PipelineCmd::Calibrate {
+                action: action.to_string(),
+                cam_id,
+                person_delta,
+                vehicle_delta,
+            });
+        }
+        Ok(())
+    }
+
+    /// Remove disconnected dynamic phone slots with no frames for `max_idle_s`.
+    pub fn prune_idle_phones(&self, max_idle_s: f64) -> usize {
+        self.phone_hub.prune_idle_phones(max_idle_s)
+    }
+
+    pub fn subsystems_status(&self) -> Value {
+        let m = self.metrics().unwrap_or_default();
+        let active = self.pipeline_active();
+        let behaviour = if m.behaviour.is_null() {
+            serde_json::json!({"enabled": false})
+        } else {
+            m.behaviour.clone()
+        };
+        serde_json::json!({
+            "anpr": {"enabled": m.anpr_enabled && active, "loaded": m.anpr_loaded},
+            "vehicle_type": {"enabled": m.vehicle_type_enabled && active, "loaded": m.vehicle_type_loaded},
+            "weapon": {"enabled": m.weapon_enabled && active, "loaded": m.weapon_loaded},
+            "face": {"enabled": m.face_enabled && active, "loaded": m.face_loaded},
+            "anpr_results": {
+                "enabled": m.anpr_enabled && active, "loaded": m.anpr_loaded,
+                "written": m.anpr_writer_written
+            },
+            "face_results": {
+                "enabled": m.face_enabled && active, "loaded": m.face_loaded,
+                "written": m.face_writer_written
+            },
+            "snapshots": {
+                "enabled": m.snapshots_enabled && active,
+                "dir": m.snapshots_dir,
+                "written": m.snapshots_written,
+                "escalate_posture": m.snapshots_escalate_posture
+            },
+            "behaviour": behaviour,
+            "harvester": {
+                "harvested": m.harvester_harvested,
+                "kept": m.harvester_kept,
+                "pending": m.harvester_pending
+            },
+            "geofence": {"crossings": m.geofence_crossings, "dwelling": m.geofence_dwelling}
+        })
     }
 
     pub fn reload_watchlists(&self, wf: WatchlistFile) {
@@ -458,5 +675,28 @@ impl RuntimeHub {
 
     pub fn clips_recorder_list(&self, cam_id: Option<i64>, limit: usize) -> Vec<ibvap_core::IncidentClip> {
         ibvap_logic::clips::list_clips(&self.clips_dir, cam_id, limit)
+    }
+
+    /// Stop capture workers, the inference thread and the alert forwarder.
+    pub fn shutdown(&self) {
+        self.forwarder_stop.store(true, Ordering::Relaxed);
+        let workers: Vec<WorkerSlot> = self
+            .workers
+            .lock()
+            .map(|mut w| w.drain().map(|(_, slot)| slot).collect())
+            .unwrap_or_default();
+        for slot in workers {
+            slot.stop_and_join();
+        }
+        let pipeline = self.pipeline.lock().ok().and_then(|mut p| p.take());
+        if let Some(handle) = pipeline {
+            handle.stop();
+        }
+    }
+}
+
+impl Drop for RuntimeHub {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

@@ -89,6 +89,9 @@ impl UplinkTuner {
     }
 }
 
+/// Camera is live only while its socket is open and frames are recent.
+pub const STALE_AFTER: f64 = 3.0;
+
 #[derive(Debug, Clone, Default)]
 pub struct PhoneCamStats {
     pub frames_in: u64,
@@ -97,6 +100,7 @@ pub struct PhoneCamStats {
     pub width: u32,
     pub height: u32,
     pub connected: bool,
+    pub socket_open: bool,
 }
 
 #[derive(Debug)]
@@ -105,6 +109,7 @@ struct Slot {
     seq: u64,
     stats: PhoneCamStats,
     tuner: UplinkTuner,
+    created_ts: f64,
 }
 
 /// Shared latest-frame store populated by `/ws/camera/{cam_id}` HTTP/WS handlers.
@@ -130,6 +135,7 @@ impl PhoneIngestHub {
             seq: 0,
             stats: PhoneCamStats::default(),
             tuner: UplinkTuner::default(),
+            created_ts: now_s(),
         });
         slot.seq += 1;
         slot.stats.frames_in += 1;
@@ -154,14 +160,23 @@ impl PhoneIngestHub {
             seq: 0,
             stats: PhoneCamStats::default(),
             tuner: UplinkTuner::default(),
+            created_ts: now_s(),
         });
         slot.stats.decode_errors += 1;
     }
 
     pub fn set_connected(&self, cam_id: i64, connected: bool) {
         let mut map = self.slots.lock().unwrap();
-        if let Some(slot) = map.get_mut(&cam_id) {
-            slot.stats.connected = connected;
+        let slot = map.entry(cam_id).or_insert_with(|| Slot {
+            latest: None,
+            seq: 0,
+            stats: PhoneCamStats::default(),
+            tuner: UplinkTuner::default(),
+            created_ts: now_s(),
+        });
+        slot.stats.socket_open = connected;
+        if !connected {
+            slot.stats.connected = false;
         }
     }
 
@@ -179,6 +194,7 @@ impl PhoneIngestHub {
             seq: 0,
             stats: PhoneCamStats::default(),
             tuner: UplinkTuner::default(),
+            created_ts: now_s(),
         });
         slot.tuner.enabled = enabled;
     }
@@ -190,19 +206,49 @@ impl PhoneIngestHub {
             seq: 0,
             stats: PhoneCamStats::default(),
             tuner: UplinkTuner::default(),
+            created_ts: now_s(),
         });
         slot.tuner.current_level = level.min(3);
         slot.tuner.current().clone()
     }
 
     pub fn stats(&self, cam_id: i64) -> PhoneCamStats {
+        let now = now_s();
         let map = self.slots.lock().unwrap();
-        map.get(&cam_id).map(|s| s.stats.clone()).unwrap_or_default()
+        map.get(&cam_id)
+            .map(|s| {
+                let mut st = s.stats.clone();
+                st.connected = st.socket_open
+                    && st.last_frame_ts > 0.0
+                    && (now - st.last_frame_ts) < STALE_AFTER;
+                st
+            })
+            .unwrap_or_default()
     }
 
     pub fn take_latest(&self, cam_id: i64) -> Option<Frame> {
         let mut map = self.slots.lock().unwrap();
         map.get_mut(&cam_id).and_then(|s| s.latest.take())
+    }
+
+    /// Remove disconnected dynamic phone slots with no frames for `max_idle_s`.
+    /// Matches Python `WebSocketCapture.STALE_AFTER` / 20 s prune. Returns removed count.
+    pub fn prune_idle_phones(&self, max_idle_s: f64) -> usize {
+        let now = now_s();
+        let mut map = self.slots.lock().unwrap();
+        let before = map.len();
+        map.retain(|_, slot| {
+            if slot.stats.socket_open {
+                return true;
+            }
+            let last = if slot.stats.last_frame_ts > 0.0 {
+                slot.stats.last_frame_ts
+            } else {
+                slot.created_ts
+            };
+            now - last <= max_idle_s
+        });
+        before - map.len()
     }
 }
 
@@ -240,5 +286,10 @@ mod tests {
         assert_eq!(f.cam_id, 3);
         assert_eq!(f.image.dimensions(), (32, 24));
         assert!(src.next_frame().is_none());
+        hub.set_connected(3, true);
+        assert!(hub.stats(3).socket_open);
+        assert!(hub.stats(3).connected);
+        hub.set_connected(3, false);
+        assert!(!hub.stats(3).connected);
     }
 }

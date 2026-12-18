@@ -316,6 +316,23 @@ impl Provider {
     }
 }
 
+/// Process-wide ORT environment. `ort` 2.0-rc permits exactly one
+/// `Environment` per process (`ort::init().build()` errors with "only one
+/// environment is allowed per process" on the second call), so every model
+/// session — detector, pose, weapon, ANPR, vehicle type, face detect +
+/// recognise, embedder — must be created from this shared handle. Without it
+/// only the first model loaded in a process succeeded and every secondary
+/// model silently failed to load.
+static SHARED_ORT_ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
+    std::sync::OnceLock::new();
+
+fn shared_ort_env() -> Result<ort::environment::Environment, InferError> {
+    match SHARED_ORT_ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string())) {
+        Ok(env) => Ok(env.clone()),
+        Err(e) => Err(InferError::Ort(e.clone())),
+    }
+}
+
 /// Build an ORT session for any model (`path`) with the requested execution provider.
 #[allow(unused_variables)]
 pub fn build_ort_session(
@@ -324,7 +341,7 @@ pub fn build_ort_session(
     trt_batch: usize,
     trt_imgsz: u32,
 ) -> Result<(ort::environment::Environment, ort::session::Session), InferError> {
-    let env = ort::init().build().map_err(|e| InferError::Ort(e.to_string()))?;
+    let env = shared_ort_env()?;
     #[allow(unused_mut)]
     let mut builder = ort::session::Session::builder(&env).map_err(|e| InferError::Ort(e.to_string()))?;
     match provider {
@@ -414,6 +431,9 @@ pub struct Detector {
     pub batch: usize,
     pub input_fp16: bool,
     pub provider: Provider,
+    /// ONNX file this session was loaded from; kept so the pipeline watchdog
+    /// can reload the same weights onto `Provider::Cpu` after GPU failures.
+    pub weights_path: Option<std::path::PathBuf>,
     pub last_preprocess_ms: f64,
     pub last_infer_ms: f64,
     tensor_buf: Vec<f32>,
@@ -438,7 +458,7 @@ impl Detector {
         provider: Provider,
     ) -> Result<Self, InferError> {
         let (env, session) = build_ort_session(path, provider, batch, 640)?;
-        Ok(Self::from_session(env, session, batch, provider))
+        Ok(Self::from_session(env, session, batch, provider, Some(path.to_path_buf())))
     }
 
     pub fn load_batch_with_fallback(
@@ -447,7 +467,7 @@ impl Detector {
         preferred: Provider,
     ) -> Result<Self, InferError> {
         let (env, session, actual) = build_ort_session_with_fallback(path, preferred, batch, 640)?;
-        Ok(Self::from_session(env, session, batch, actual))
+        Ok(Self::from_session(env, session, batch, actual, Some(path.to_path_buf())))
     }
 
     fn from_session(
@@ -455,6 +475,7 @@ impl Detector {
         session: ort::session::Session,
         batch: usize,
         provider: Provider,
+        weights_path: Option<std::path::PathBuf>,
     ) -> Self {
         let size = 640u32;
         let input_fp16 = matches!(
@@ -478,6 +499,7 @@ impl Detector {
             batch,
             input_fp16,
             provider,
+            weights_path,
             last_preprocess_ms: 0.0,
             last_infer_ms: 0.0,
             tensor_buf,
@@ -597,9 +619,135 @@ pub fn crop_rgb(img: &image::RgbImage, bbox: [f32; 4]) -> Option<image::RgbImage
     Some(image::imageops::crop_imm(img, x1, y1, x2 - x1, y2 - y1).to_image())
 }
 
+/// True when a profile label / weights filename denotes a thermal (IR) model.
+pub fn is_thermal_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("thermal")
+}
+
+/// Thermal (IR) contrast stretch. Long-wave IR cameras deliver low-contrast
+/// 8-bit luma; a 0.5..99.5 percentile linear stretch (single LUT shared by R/G/B
+/// so a greyscale feed stays grey and a false-colour feed keeps its palette)
+/// restores edge detail before the detector sees the letterboxed frame.
+pub fn thermal_stretch(img: &image::RgbImage) -> image::RgbImage {
+    let raw = img.as_raw();
+    if raw.len() < 3 {
+        return img.clone();
+    }
+    let mut hist = [0u64; 256];
+    let pixels = raw.len() / 3;
+    let step = (pixels / 65_536).max(1);
+    let mut n = 0u64;
+    let mut idx = 0usize;
+    while idx + 2 < raw.len() {
+        let y = (77 * raw[idx] as u32 + 150 * raw[idx + 1] as u32 + 29 * raw[idx + 2] as u32) >> 8;
+        hist[(y as usize).min(255)] += 1;
+        n += 1;
+        idx += step * 3;
+    }
+    if n == 0 {
+        return img.clone();
+    }
+    let lo_target = (n as f64 * 0.005).ceil() as u64;
+    let hi_target = (n as f64 * 0.995).ceil() as u64;
+    let mut acc = 0u64;
+    let mut lo = 0usize;
+    let mut hi = 255usize;
+    let mut lo_set = false;
+    for (v, &c) in hist.iter().enumerate() {
+        acc += c;
+        if !lo_set && acc >= lo_target {
+            lo = v;
+            lo_set = true;
+        }
+        if acc >= hi_target {
+            hi = v;
+            break;
+        }
+    }
+    if hi <= lo + 4 {
+        return img.clone();
+    }
+    let span = (hi - lo) as f32;
+    let mut lut = [0u8; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        *slot = (((v as f32 - lo as f32) / span) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    let mut out = vec![0u8; raw.len()];
+    for (dst, src) in out.iter_mut().zip(raw.iter()) {
+        *dst = lut[*src as usize];
+    }
+    image::RgbImage::from_raw(img.width(), img.height(), out).unwrap_or_else(|| img.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiple_models_share_one_ort_environment() {
+        // Regression: ort 2.0-rc allows a single Environment per process, so
+        // loading a second model used to fail with "only one environment is
+        // allowed per process" (secondary subsystems silently stayed unloaded).
+        // The shared environment must let every model kind load side by side.
+        let models = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("models");
+        let yolo = models.join("yolo26n.onnx");
+        let weapon = models.join("weapon_detector.onnx");
+        let pose = models.join("yolo26n-pose.onnx");
+        let platerec = models.join("license_plate_detector.onnx");
+        if !yolo.is_file() {
+            return;
+        }
+        let det = Detector::load_batch_with_fallback(&yolo, 1, Provider::Cpu).expect("primary detector");
+        assert_eq!(det.provider, Provider::Cpu);
+        // Same weights a second time: two sessions, same env.
+        let det2 = Detector::load_batch_with_fallback(&yolo, 1, Provider::Cpu).expect("second detector");
+        assert_eq!(det2.provider, Provider::Cpu);
+        // Different model files, separate sessions.
+        let mut loaded = 0usize;
+        for p in [&weapon, &pose, &platerec] {
+            if !p.is_file() {
+                continue;
+            }
+            let d = Detector::load_batch_with_fallback(p, 1, Provider::Cpu)
+                .unwrap_or_else(|e| panic!("{} should load with shared env: {e}", p.display()));
+            assert_eq!(d.provider, Provider::Cpu);
+            loaded += 1;
+        }
+        assert!(loaded >= 1, "expected at least one secondary model to exercise the shared env");
+        // The shared environment handle is stable across calls.
+        let e1 = shared_ort_env().unwrap();
+        let e2 = shared_ort_env().unwrap();
+        drop(e1);
+        drop(e2);
+        assert!(SHARED_ORT_ENV.get().is_some());
+    }
+
+    #[test]
+    fn thermal_stretch_expands_low_contrast_range() {
+        // Narrow 80..130 band -> stretched close to the full 0..255 range.
+        let mut img = image::RgbImage::new(16, 16);
+        for (x, _, p) in img.enumerate_pixels_mut() {
+            let v = 80 + (x as u8 * 3).min(50);
+            *p = image::Rgb([v, v, v]);
+        }
+        let out = thermal_stretch(&img);
+        let min = out.pixels().map(|p| p[0]).min().unwrap();
+        let max = out.pixels().map(|p| p[0]).max().unwrap();
+        assert!(min <= 10, "stretched min {min}");
+        assert!(max >= 245, "stretched max {max}");
+        // Still grey (R == G == B).
+        assert!(out.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+        // Flat frames are returned unchanged rather than amplifying noise.
+        let flat = image::RgbImage::from_pixel(8, 8, image::Rgb([90, 90, 90]));
+        assert_eq!(thermal_stretch(&flat).as_raw(), flat.as_raw());
+        assert!(is_thermal_name("yolo26n_thermal_20260909_211551"));
+        assert!(!is_thermal_name("yolo26n"));
+    }
     #[test]
     fn decode_nms_free_head() {
         let lb = Letterbox::new(1280, 720, 640);

@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientSettings {
@@ -62,7 +62,11 @@ pub fn load_default_token() -> String {
             return t;
         }
     }
-    for candidate in ["data/api_token", "../data/api_token", "../../data/api_token"] {
+    for candidate in [
+        "data/api_token",
+        "../data/api_token",
+        "../../data/api_token",
+    ] {
         if let Ok(t) = std::fs::read_to_string(candidate) {
             let t = t.trim().to_string();
             if !t.is_empty() {
@@ -82,14 +86,19 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn new(base: impl Into<String>, token: impl Into<String>) -> Self {
-        let cfg = ureq::Agent::config_builder()
+        let base_s = base.into().trim_end_matches('/').to_string();
+        let is_local =
+            base_s.starts_with("http://127.0.0.1") || base_s.starts_with("http://localhost");
+        let mut builder = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(6)))
-            .http_status_as_error(false)
-            .build();
+            .http_status_as_error(false);
+        if is_local {
+            builder = builder.proxy(None);
+        }
         Self {
-            base: base.into().trim_end_matches('/').to_string(),
+            base: base_s,
             token: token.into(),
-            agent: ureq::Agent::new_with_config(cfg),
+            agent: ureq::Agent::new_with_config(builder.build()),
         }
     }
 
@@ -126,8 +135,8 @@ impl ApiClient {
             .body_mut()
             .read_to_string()
             .map_err(|e| format!("read {path}: {e}"))?;
-        let v: Value = serde_json::from_str(&txt)
-            .unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
+        let v: Value =
+            serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
         if status >= 400 {
             let msg = v
                 .get("error")
@@ -137,6 +146,15 @@ impl ApiClient {
             return Err(msg);
         }
         Ok(v)
+    }
+
+    /// `get_json` plus wall-clock round-trip latency in milliseconds
+    /// (request start to body fully read/parsed). Used for the header
+    /// LIVE-badge latency readout around the `/status` poll.
+    pub fn get_json_timed(&self, path: &str) -> Result<(Value, u64), String> {
+        let started = Instant::now();
+        let value = self.get_json(path)?;
+        Ok((value, started.elapsed().as_millis() as u64))
     }
 
     pub fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
@@ -152,12 +170,16 @@ impl ApiClient {
             .body_mut()
             .read_to_string()
             .map_err(|e| format!("read {path}: {e}"))?;
-        let v: Value = serde_json::from_str(&txt)
-            .unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
+        let v: Value =
+            serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
         if status >= 400 {
             let msg = v
                 .get("error")
-                .or_else(|| v.get("errors").and_then(|a| a.as_array()).and_then(|a| a.first()))
+                .or_else(|| {
+                    v.get("errors")
+                        .and_then(|a| a.as_array())
+                        .and_then(|a| a.first())
+                })
                 .and_then(|x| x.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("HTTP {status}"));
@@ -177,8 +199,8 @@ impl ApiClient {
             .body_mut()
             .read_to_string()
             .map_err(|e| format!("read {path}: {e}"))?;
-        let v: Value = serde_json::from_str(&txt)
-            .unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
+        let v: Value =
+            serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "raw": txt, "status": status }));
         if status >= 400 {
             let msg = v
                 .get("error")
@@ -191,16 +213,69 @@ impl ApiClient {
     }
 
     pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
-        let mut resp = self
-            .agent
-            .get(&self.url(path))
-            .call()
-            .map_err(|e| format!("GET {path}: {e}"))?;
+        let mut req = self.agent.get(&self.url(path));
+        if !self.token.is_empty() {
+            req = req.header("X-IBVAP-Token", &self.token);
+        }
+        let mut resp = req.call().map_err(|e| format!("GET {path}: {e}"))?;
         if resp.status().as_u16() >= 400 {
             return Err(format!("HTTP {}", resp.status().as_u16()));
         }
         resp.body_mut()
             .read_to_vec()
             .map_err(|e| format!("bytes {path}: {e}"))
+    }
+
+    /// True when both endpoint and token differ from the live connection.
+    pub fn differs_from(&self, base: &str, token: &str) -> bool {
+        self.base.trim_end_matches('/') != base.trim().trim_end_matches('/') || self.token != token
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn differing_settings_trigger_reconnect() {
+        let api = ApiClient::new("http://127.0.0.1:8090/", "a");
+        assert!(api.differs_from("http://127.0.0.1:8090", "b"));
+        assert!(api.differs_from("http://127.0.0.1:8091", "a"));
+        assert!(!api.differs_from("http://127.0.0.1:8090", "a"));
+        assert_eq!(api.ws_live_url(None), "ws://127.0.0.1:8090/ws/live");
+    }
+
+    #[test]
+    fn recreated_client_works_against_local_stub() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let body = r#"{"ok":true}"#;
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        let old = ApiClient::new(format!("http://{addr}"), "token-old");
+        assert_eq!(old.get_json("/status").unwrap()["ok"], true);
+        let new_base = format!("http://{addr}");
+        assert!(old.differs_from(&new_base, "token-new"));
+        let recreated = ApiClient::new(&new_base, "token-new");
+        assert_eq!(recreated.get_json("/status").unwrap()["ok"], true);
+        let (timed, latency_ms) = recreated.get_json_timed("/status").unwrap();
+        assert_eq!(timed["ok"], true);
+        // Local stub: latency is measured, just sanity-bound it.
+        assert!(latency_ms < 5_000);
+        server.join().unwrap();
     }
 }

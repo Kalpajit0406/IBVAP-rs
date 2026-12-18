@@ -156,6 +156,125 @@ pub async fn serve_clip(
         .unwrap()
 }
 
+fn clip_path(s: &AppState, cam: &str, name: &str) -> Option<std::path::PathBuf> {
+    let cam_id = cam.parse::<i64>().ok()?;
+    let valid_name = !name.is_empty()
+        && name.ends_with(".mp4")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid_name {
+        return None;
+    }
+    let path = s.runtime.clips_dir.join(cam_id.to_string()).join(name);
+    path.is_file().then_some(path)
+}
+
+/// `GET /api/clips/{cam_id}/{file}/info` — container facts for the clip
+/// scrubber (`duration_s`, `frame_count`, `keyframes_s`, ...). No decoding.
+pub async fn clip_info(State(s): State<AppState>, Path((cam, file)): Path<(String, String)>) -> Response {
+    let Some(path) = clip_path(&s, &cam, &file) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let res = tokio::task::spawn_blocking(move || ibvap_logic::read_clip_info(&path)).await;
+    match res {
+        Ok(Ok(info)) => Json(serde_json::to_value(info).unwrap_or_else(|_| json!({}))).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": format!("could not parse clip: {e}")})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("clip info task failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Last decoded scrub frame per (clip, quantised time); scrubbing a slider
+/// issues many requests for neighbouring times, so a 32-entry cache keeps the
+/// ONNX-free H.264 decode cost off the request path for repeats.
+type FrameCache = std::sync::Mutex<std::collections::HashMap<(String, i64), Vec<u8>>>;
+static FRAME_CACHE: std::sync::OnceLock<FrameCache> = std::sync::OnceLock::new();
+
+fn frame_cache() -> &'static FrameCache {
+    FRAME_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// `GET /api/clips/{cam_id}/{file}/frame?t=SECONDS&q=85` — JPEG of the decoded
+/// frame nearest `t`, for inline scrubbing in the client preview modal.
+pub async fn clip_frame(
+    State(s): State<AppState>,
+    Path((cam, file)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(path) = clip_path(&s, &cam, &file) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let t = q
+        .get("t")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let quality = q
+        .get("q")
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(85)
+        .clamp(40, 95);
+    // 0.1 s buckets so dragging the slider hits the cache.
+    let bucket = (t * 10.0).round() as i64;
+    let key = (format!("{}|{}|{}", path.display(), bucket, quality), bucket);
+    if let Some(jpg) = frame_cache().lock().unwrap().get(&key).cloned() {
+        return jpeg_response(jpg);
+    }
+    let path_b = path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let (info, frame) = ibvap_logic::decode_clip_frame_at(&path_b, bucket as f64 / 10.0)?;
+        let frame = frame.ok_or_else(|| "no frame decoded at this position".to_string())?;
+        let img = image::RgbImage::from_raw(frame.width, frame.height, frame.rgb)
+            .ok_or_else(|| "decoded frame had the wrong RGB size".to_string())?;
+        Ok::<_, String>((info, frame.ts_s, frame.index, ibvap_capture::fast_encode_jpeg(&img, quality)))
+    })
+    .await;
+    match res {
+        Ok(Ok((info, ts_s, index, jpg))) => {
+            let mut cache = frame_cache().lock().unwrap();
+            cache.insert(key, jpg.clone());
+            if cache.len() > 32 {
+                // Drop an arbitrary old entry; the cache only avoids repeats.
+                if let Some(k) = cache.keys().next().cloned() {
+                    cache.remove(&k);
+                }
+            }
+            let mut resp = jpeg_response(jpg);
+            let h = resp.headers_mut();
+            h.insert(header::CACHE_CONTROL, "private, max-age=60".parse().unwrap());
+            h.insert("x-clip-ts-s", format!("{ts_s:.3}").parse().unwrap());
+            h.insert("x-clip-frame-index", (index as u64).to_string().parse().unwrap());
+            h.insert("x-clip-duration-s", format!("{:.3}", info.duration_s).parse().unwrap());
+            resp
+        }
+        Ok(Err(e)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": format!("could not decode clip frame: {e}")})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("clip frame task failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+fn jpeg_response(jpg: Vec<u8>) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(header::CONTENT_LENGTH, jpg.len())
+        .body(Body::from(jpg))
+        .unwrap()
+}
+
 pub async fn health(State(s): State<AppState>) -> Json<Value> {
     let m = s.runtime.metrics();
     let (uptime_s, stream_count, unsynced) = {
@@ -173,6 +292,10 @@ pub async fn health(State(s): State<AppState>) -> Json<Value> {
         "tick_ms_ema": m.as_ref().map(|x| x.tick_ms_ema).unwrap_or(0.0),
         "total_frames_in": m.as_ref().map(|x| x.total_frames_in).unwrap_or(0),
         "total_events": m.as_ref().map(|x| x.total_events).unwrap_or(0),
+        // GPU->CPU watchdog state: `degraded` stays true after a CUDA/TensorRT
+        // failure forced a CPU reload until a model switch installs a fresh detector.
+        "degraded": m.as_ref().map(|x| x.degraded).unwrap_or(false),
+        "last_error": m.as_ref().and_then(|x| x.last_error.clone()),
         "cameras": m.map(|x| x.camera_health).unwrap_or_default(),
     }))
 }
