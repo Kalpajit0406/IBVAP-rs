@@ -1,7 +1,5 @@
 //! IBVAP visual system for egui: palette, dark visuals, and small layout helpers.
-use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, Ui,
-};
+use eframe::egui::{self, Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, Ui};
 
 pub const BG: Color32 = Color32::from_rgb(6, 8, 11);
 pub const SURFACE: Color32 = Color32::from_rgb(12, 16, 22);
@@ -25,6 +23,15 @@ pub fn severity_color(sev: &str) -> Color32 {
     }
 }
 
+/// Header aggregate threat tier (`NOMINAL` / `ELEVATED` / `CRITICAL`).
+pub fn threat_color(tier: &str) -> Color32 {
+    match tier {
+        "CRITICAL" => RED,
+        "ELEVATED" => AMBER,
+        _ => GREEN,
+    }
+}
+
 pub fn apply(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
@@ -41,16 +48,15 @@ pub fn apply(ctx: &egui::Context) {
     visuals.window_corner_radius = CornerRadius::same(3);
     visuals.menu_corner_radius = CornerRadius::same(3);
 
-    let widget = |bg: Color32, weak: Color32, border: Color32, fg: Color32| {
-        egui::style::WidgetVisuals {
+    let widget =
+        |bg: Color32, weak: Color32, border: Color32, fg: Color32| egui::style::WidgetVisuals {
             bg_fill: bg,
             weak_bg_fill: weak,
             bg_stroke: Stroke::new(1.0_f32, border),
             fg_stroke: Stroke::new(1.0_f32, fg),
             corner_radius: CornerRadius::same(3),
             expansion: 0.0,
-        }
-    };
+        };
     visuals.widgets.noninteractive = widget(SURFACE, SURFACE, BORDER, TEXT);
     visuals.widgets.inactive = widget(RAISED, RAISED, BORDER, TEXT);
     visuals.widgets.hovered = widget(RAISED, RAISED, CYAN.gamma_multiply(0.8), TEXT);
@@ -63,22 +69,18 @@ pub fn apply(ctx: &egui::Context) {
     style.spacing.button_padding = egui::vec2(9.0, 4.0);
     style.spacing.interact_size = egui::vec2(0.0, 24.0);
     style.spacing.menu_margin = Margin::same(4);
-    style.text_styles.insert(
-        egui::TextStyle::Heading,
-        FontId::proportional(17.0),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Body,
-        FontId::proportional(12.5),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Button,
-        FontId::proportional(12.5),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Small,
-        FontId::proportional(11.0),
-    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, FontId::proportional(17.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, FontId::proportional(12.5));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, FontId::proportional(12.5));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, FontId::proportional(11.0));
     ctx.set_style(style);
 }
 
@@ -116,7 +118,12 @@ pub fn mono(ui: &mut Ui, text: impl Into<String>) -> egui::Response {
 }
 
 pub fn small_mono(ui: &mut Ui, text: impl Into<String>) -> egui::Response {
-    ui.label(RichText::new(text.into()).monospace().size(11.0).color(MUTED))
+    ui.label(
+        RichText::new(text.into())
+            .monospace()
+            .size(11.0)
+            .color(MUTED),
+    )
 }
 
 pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
@@ -147,7 +154,8 @@ pub fn section_header(ui: &mut Ui, title: &str) {
                 .color(TEXT),
         );
     });
-    let (sep, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    let (sep, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter().rect_filled(sep, 0.0, BORDER);
     ui.add_space(2.0);
 }
@@ -192,6 +200,11 @@ pub fn modal<R>(
 pub fn kv(ui: &mut Ui, key: &str, value: impl Into<String>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(key).size(11.0).color(MUTED));
-        ui.label(RichText::new(value.into()).monospace().size(11.5).color(TEXT));
+        ui.label(
+            RichText::new(value.into())
+                .monospace()
+                .size(11.5)
+                .color(TEXT),
+        );
     });
 }
