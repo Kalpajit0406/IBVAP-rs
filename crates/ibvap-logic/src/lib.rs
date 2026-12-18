@@ -292,6 +292,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String { hex_encode(&Sha256::digest(bytes)) }
 
 pub mod behaviour;
 pub mod calibration;
+pub mod clip_reader;
 pub mod clips;
 pub mod event_store;
 pub mod geofence;
@@ -303,6 +304,7 @@ pub mod watchlist;
 
 pub use behaviour::{BehaviourEngine, BehaviourEvent};
 pub use calibration::Calibrator;
+pub use clip_reader::{decode_clip_frame_at, decode_clip_frames, read_clip_info, ClipInfo, DecodedClipFrame};
 pub use clips::{list_clips, mux_h264_mp4, ClipRecorder, H264Packet};
 pub use event_store::{event_payload, EventStore, Query as EventQuery};
 pub use geofence::{Breach, GeoFenceEngine};
