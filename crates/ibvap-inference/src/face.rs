@@ -306,7 +306,21 @@ impl FaceEngine {
     }
 
     fn detect_faces(&mut self, crop: &image::RgbImage) -> Result<Vec<ScrfdFace>, InferError> {
-        let sz = self.det_size;
+        detect_faces_raw(&mut self.det_session, self.det_size, self.capture_score_min, crop)
+    }
+
+    fn embed_face(&mut self, aligned_112: &image::RgbImage) -> Result<Vec<f32>, InferError> {
+        embed_aligned(&mut self.rec_session, aligned_112)
+    }
+}
+
+fn detect_faces_raw(
+    det_session: &mut ort::session::Session,
+    det_size: u32,
+    capture_score_min: f32,
+    crop: &image::RgbImage,
+) -> Result<Vec<ScrfdFace>, InferError> {
+        let sz = det_size;
         let (cw, ch) = crop.dimensions();
         let scale = (sz as f32 / cw as f32).min(sz as f32 / ch as f32);
         let nw = ((cw as f32 * scale).round() as u32).max(1).min(sz);
@@ -331,8 +345,7 @@ impl FaceEngine {
             .map_err(|e| InferError::Ort(e.to_string()))?;
         let input = ort::value::TensorRef::from_array_view(view)
             .map_err(|e| InferError::Ort(e.to_string()))?;
-        let outputs = self
-            .det_session
+        let outputs = det_session
             .run(ort::inputs![input])
             .map_err(|e| InferError::Ort(e.to_string()))?;
 
@@ -353,7 +366,7 @@ impl FaceEngine {
                     for _ in 0..2 {
                         if a_idx >= scores.len() { break; }
                         let sc = scores[a_idx];
-                        if sc >= self.capture_score_min {
+                        if sc >= capture_score_min {
                             let b = &bboxes[a_idx * 4..a_idx * 4 + 4];
                             let x1 = (cx - b[0] * stride as f32) / scale;
                             let y1 = (cy - b[1] * stride as f32) / scale;
@@ -386,29 +399,143 @@ impl FaceEngine {
             }
         }
         Ok(kept)
+}
+
+fn embed_aligned(
+    rec_session: &mut ort::session::Session,
+    aligned_112: &image::RgbImage,
+) -> Result<Vec<f32>, InferError> {
+    let plane = 112 * 112;
+    let mut tensor = vec![0.0f32; 3 * plane];
+    for (i, p) in aligned_112.pixels().enumerate() {
+        tensor[i] = (p[0] as f32 - 127.5) / 127.5;
+        tensor[plane + i] = (p[1] as f32 - 127.5) / 127.5;
+        tensor[2 * plane + i] = (p[2] as f32 - 127.5) / 127.5;
+    }
+    let view = ArrayView4::from_shape((1, 3, 112, 112), &tensor)
+        .map_err(|e| InferError::Ort(e.to_string()))?;
+    let input = ort::value::TensorRef::from_array_view(view)
+        .map_err(|e| InferError::Ort(e.to_string()))?;
+    let outputs = rec_session
+        .run(ort::inputs![input])
+        .map_err(|e| InferError::Ort(e.to_string()))?;
+    let (_, data) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| InferError::Ort(e.to_string()))?;
+    let norm = data.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
+    Ok(data.iter().map(|v| v / norm).collect())
+}
+
+/// Locate the InsightFace pack ONNX files. Python parity (`ibvap/face.py`):
+/// `<model_root>/models/<pack_name>/{det_10g,w600k_r50}.onnx` with
+/// `<model_root>/<file>` accepted for older flat layouts.
+pub fn resolve_face_pack(
+    face_root: &std::path::Path,
+    pack_name: &str,
+    models_dir: &std::path::Path,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let pack = if pack_name.trim().is_empty() { "ibvap_face" } else { pack_name.trim() };
+    let roots = [
+        face_root.join("models").join(pack),
+        face_root.to_path_buf(),
+        models_dir.join("face").join("models").join(pack),
+        models_dir.join("face"),
+        models_dir.join(pack),
+    ];
+    for r in roots {
+        let det = r.join("det_10g.onnx");
+        let rec = r.join("w600k_r50.onnx");
+        if det.is_file() && rec.is_file() {
+            return Some((det, rec));
+        }
+    }
+    None
+}
+
+/// Result of embedding one enrollment photo.
+#[derive(Debug, Clone)]
+pub struct EnrolledFace {
+    /// L2-normalised 512-d ArcFace embedding.
+    pub embedding: Vec<f32>,
+    pub bbox: [f32; 4],
+    pub det_score: f32,
+    /// Padded face crop (callers resize it into a gallery thumbnail).
+    pub crop: image::RgbImage,
+}
+
+/// Detector + recognizer pair for live face enrollment (`POST /api/face/enroll`).
+/// Unlike [`FaceEngine`] it does not need a non-empty gallery to load.
+pub struct FaceEmbedder {
+    _det_env: ort::environment::Environment,
+    det_session: ort::session::Session,
+    _rec_env: ort::environment::Environment,
+    rec_session: ort::session::Session,
+    pub det_size: u32,
+    pub min_score: f32,
+    pub provider: Provider,
+}
+
+impl FaceEmbedder {
+    pub fn load(
+        det_weights: &std::path::Path,
+        rec_weights: &std::path::Path,
+        cfg: Option<&Config>,
+        preferred: Provider,
+    ) -> Result<Self, InferError> {
+        let det_size = cfg.map(|c| c.usize_path(&["face", "det_size"], 320) as u32).unwrap_or(320);
+        let ep = match preferred {
+            Provider::Cpu => Provider::Cpu,
+            _ => Provider::Cuda,
+        };
+        let (det_env, det_session, actual) =
+            build_ort_session_with_fallback(det_weights, ep, 1, det_size)?;
+        let (rec_env, rec_session, _) =
+            build_ort_session_with_fallback(rec_weights, ep, 1, 112)?;
+        let min_score = cfg
+            .map(|c| c.f64_path(&["face", "enroll_min_score"], 0.35) as f32)
+            .unwrap_or(0.35);
+        Ok(Self {
+            _det_env: det_env,
+            det_session,
+            _rec_env: rec_env,
+            rec_session,
+            det_size,
+            min_score,
+            provider: actual,
+        })
     }
 
-    fn embed_face(&mut self, aligned_112: &image::RgbImage) -> Result<Vec<f32>, InferError> {
-        let plane = 112 * 112;
-        let mut tensor = vec![0.0f32; 3 * plane];
-        for (i, p) in aligned_112.pixels().enumerate() {
-            tensor[i] = (p[0] as f32 - 127.5) / 127.5;
-            tensor[plane + i] = (p[1] as f32 - 127.5) / 127.5;
-            tensor[2 * plane + i] = (p[2] as f32 - 127.5) / 127.5;
-        }
-        let view = ArrayView4::from_shape((1, 3, 112, 112), &tensor)
-            .map_err(|e| InferError::Ort(e.to_string()))?;
-        let input = ort::value::TensorRef::from_array_view(view)
-            .map_err(|e| InferError::Ort(e.to_string()))?;
-        let outputs = self
-            .rec_session
-            .run(ort::inputs![input])
-            .map_err(|e| InferError::Ort(e.to_string()))?;
-        let (_, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| InferError::Ort(e.to_string()))?;
-        let norm = data.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
-        Ok(data.iter().map(|v| v / norm).collect())
+    /// Detect the highest-scoring face in `frame`, align it to the ArcFace
+    /// 112x112 canonical pose and return its normalised embedding plus a
+    /// padded crop for the gallery thumbnail.
+    pub fn embed_largest(&mut self, frame: &image::RgbImage) -> Result<EnrolledFace, InferError> {
+        let faces = detect_faces_raw(&mut self.det_session, self.det_size, self.min_score, frame)?;
+        let best = faces
+            .into_iter()
+            .max_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal))
+            .ok_or_else(|| InferError::Io("no face detected in enrollment image".into()))?;
+        let aligned = warp_face_112(frame, &best.kps);
+        let embedding = embed_aligned(&mut self.rec_session, &aligned)?;
+        let (fw, fh) = frame.dimensions();
+        let bw = (best.bbox[2] - best.bbox[0]).max(1.0);
+        let bh = (best.bbox[3] - best.bbox[1]).max(1.0);
+        let pad = 0.35;
+        let crop = crate::crop_rgb(
+            frame,
+            [
+                (best.bbox[0] - bw * pad).max(0.0),
+                (best.bbox[1] - bh * pad).max(0.0),
+                (best.bbox[2] + bw * pad).min(fw as f32),
+                (best.bbox[3] + bh * pad).min(fh as f32),
+            ],
+        )
+        .unwrap_or(aligned);
+        Ok(EnrolledFace {
+            embedding,
+            bbox: best.bbox,
+            det_score: best.score,
+            crop,
+        })
     }
 }
 
