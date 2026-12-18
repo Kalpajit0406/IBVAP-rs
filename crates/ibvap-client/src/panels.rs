@@ -13,7 +13,7 @@ use eframe::egui::{
 use ibvap_core::Fence;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -477,6 +477,17 @@ pub struct UiState {
     pub preview_raw: bool,
     pub preview_pos_s: f64,
     pub preview_api: Option<ApiClient>,
+    /// Last clip-frame fetch attempted: (cam/file identity, 0.1s bucket).
+    /// Guards against refetching (or re-toasting) every UI frame.
+    pub preview_clip_frame_key: Option<(String, i64)>,
+    /// Whether that attempted fetch produced the current texture.
+    pub preview_clip_frame_ok: bool,
+    /// (identity, bucket) pairs already error-toasted this preview session.
+    pub preview_clip_frame_err_toasted: HashSet<(String, i64)>,
+    /// Cached `GET /api/clips/{cam}/{file}/info` for the current clip item
+    /// (fetched only when the clip row itself lacks a duration).
+    pub preview_clip_info_key: Option<String>,
+    pub preview_clip_info: Option<Value>,
     // Camera add-form.
     pub new_stream_preset: String,
     pub new_stream_kind: String,
@@ -598,6 +609,11 @@ impl Default for UiState {
             preview_raw: false,
             preview_pos_s: 0.0,
             preview_api: None,
+            preview_clip_frame_key: None,
+            preview_clip_frame_ok: false,
+            preview_clip_frame_err_toasted: HashSet::new(),
+            preview_clip_info_key: None,
+            preview_clip_info: None,
             new_stream_preset: "Custom RTSP".into(),
             new_stream_kind: "rtsp".into(),
             new_stream_cam_id: -1,
@@ -799,6 +815,226 @@ fn thumb(
     }
 }
 
+/// Percent-decode one URL path segment (`%20` -> space); invalid escapes
+/// pass through untouched. Inverse of `url_escape_segment`, so a file name
+/// lifted out of an already-encoded URL is not double-encoded on rebuild.
+fn percent_decode_segment(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Bare file name from a clip row field that may be a name, a server path,
+/// a Windows path, or a URL (query/fragment stripped, segment decoded).
+fn clip_file_basename(raw: &str) -> Option<String> {
+    let no_query = raw.split(['?', '#']).next().unwrap_or("").trim();
+    let base = no_query.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return None;
+    }
+    Some(percent_decode_segment(base))
+}
+
+/// `(cam_id, file)` parsed out of a `.../clips/{cam}/{file}` URL/path,
+/// e.g. the `play_url` built for clip rows. `None` for other shapes.
+fn parse_clips_url(url: &str) -> Option<(String, String)> {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let pos = segs.iter().position(|s| *s == "clips")?;
+    let cam = percent_decode_segment(segs.get(pos + 1)?);
+    let file = clip_file_basename(segs.get(pos + 2)?)?;
+    if cam.trim().is_empty() {
+        return None;
+    }
+    Some((cam.trim().to_string(), file))
+}
+
+/// Identify a preview clip for the backend frame/info endpoints:
+/// `GET /api/clips/{cam_id}/{file}/frame?t=..&q=85` and `.../info`.
+///
+/// Canonical clip rows (see `show_clips_snaps`) carry numeric `cam_id` and
+/// `file` in the clip JSON, with `label == file` and
+/// `play_url == {base}/clips/{cam}/{file}`. Derivation is defensive, in
+/// order: clip `cam_id`/`camera_id`/`cam`/`camera` (number or numeric
+/// string, nested `camera.id` tolerated) and clip
+/// `file`/`filename`/`clip_file`/`name`/`path`/`abs_path`/`url`/
+/// `play_url`/`href` (basename taken; candidates with an extension win
+/// over extension-less labels); then `play_url`/`url` `/clips/...` parse;
+/// then the item label as the file name. `raw_file` is deliberately not
+/// used: frames come from the main clip file.
+pub fn clip_cam_file(item: &PreviewItem) -> Option<(String, String)> {
+    let clip = item.clip.as_ref()?;
+    let mut cam: Option<String> = ji64(clip, &["cam_id", "camera_id", "cam", "camera"])
+        .map(|c| c.to_string())
+        .or_else(|| jstr(clip, &["cam_id", "camera_id"]).map(|s| s.trim().to_string()))
+        .or_else(|| {
+            clip.get("camera")
+                .and_then(|c| ji64(c, &["id", "cam_id"]).map(|n| n.to_string()))
+        })
+        .filter(|s| !s.is_empty());
+    let mut file: Option<String> = None;
+    let mut fallback_file: Option<String> = None;
+    for key in [
+        "file",
+        "filename",
+        "clip_file",
+        "name",
+        "path",
+        "abs_path",
+        "url",
+        "play_url",
+        "href",
+    ] {
+        if let Some(raw) = jstr(clip, &[key]) {
+            if let Some(base) = clip_file_basename(raw) {
+                if base.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty() && !ext.is_empty() && ext.len() <= 5
+                }) {
+                    file = Some(base);
+                    break;
+                }
+                fallback_file.get_or_insert(base);
+            }
+        }
+    }
+    let mut file = file.or(fallback_file);
+    if cam.is_none() || file.is_none() {
+        for url in [&item.play_url, &item.url] {
+            if let Some((c, f)) = parse_clips_url(url) {
+                cam.get_or_insert(c);
+                file.get_or_insert(f);
+                break;
+            }
+        }
+    }
+    if file.is_none() {
+        file = clip_file_basename(&item.label);
+    }
+    match (cam, file) {
+        (Some(cam), Some(file)) if !cam.is_empty() && !file.is_empty() => Some((cam, file)),
+        _ => None,
+    }
+}
+
+/// 0.1s scrubber bucket for a position (server snaps frames the same way).
+pub fn clip_frame_bucket(pos_s: f64) -> i64 {
+    if !pos_s.is_finite() || pos_s <= 0.0 {
+        0
+    } else {
+        (pos_s * 10.0 + 1e-9).floor() as i64
+    }
+}
+
+/// Bucket for `pos_s` capped to the last in-range step when the duration
+/// is known: a frame at exactly `t == duration_s` need not exist (the
+/// backend only guarantees clamping at `t >= 0`).
+pub fn clip_frame_bucket_capped(pos_s: f64, duration_s: f64) -> i64 {
+    let bucket = clip_frame_bucket(pos_s);
+    if duration_s.is_finite() && duration_s > 0.0 {
+        let last = ((duration_s * 10.0 - 1e-9).ceil() as i64 - 1).max(0);
+        bucket.min(last)
+    } else {
+        bucket
+    }
+}
+
+/// Frame endpoint path for `t` (clamped to its 0.1s bucket, `q=85`).
+pub fn clip_frame_path(cam: &str, file: &str, pos_s: f64) -> String {
+    let t = clip_frame_bucket(pos_s) as f64 / 10.0;
+    format!(
+        "/api/clips/{}/{}/frame?t={t:.1}&q=85",
+        url_escape_segment(cam),
+        url_escape_segment(file)
+    )
+}
+
+/// Info endpoint path (`{width,height,duration_s,...,codec}`).
+pub fn clip_info_path(cam: &str, file: &str) -> String {
+    format!(
+        "/api/clips/{}/{}/info",
+        url_escape_segment(cam),
+        url_escape_segment(file)
+    )
+}
+
+/// Effective clip duration: row value first, `/info` value as fallback.
+fn clip_duration_s(clip: &Value, info: Option<&Value>) -> f64 {
+    jf64(clip, &["duration_s", "duration"])
+        .filter(|d| *d > 0.0)
+        .or_else(|| info.and_then(|i| jf64(i, &["duration_s", "duration"])))
+        .unwrap_or(0.0)
+}
+
+/// Fetch the clip frame at `state.preview_pos_s` into the preview texture
+/// when the (item, 0.1s bucket) changed since the last attempt. Returns
+/// true when the current texture is that frame. On error the previous
+/// texture (still or earlier frame) is kept, the failure is toasted once
+/// per (item, bucket), and the attempt is remembered so a dead endpoint
+/// is not hammered every UI frame; scrubbing to another bucket retries.
+fn ensure_clip_frame(ctx: &egui::Context, api: &ApiClient, state: &mut UiState) -> bool {
+    let Some(item) = state.preview_items.get(state.preview_idx).cloned() else {
+        return false;
+    };
+    let Some((cam, file)) = clip_cam_file(&item) else {
+        return false;
+    };
+    let duration = item
+        .clip
+        .as_ref()
+        .map(|c| clip_duration_s(c, state.preview_clip_info.as_ref()))
+        .unwrap_or(0.0);
+    let bucket = clip_frame_bucket_capped(state.preview_pos_s, duration);
+    let key = (format!("{cam}/{file}"), bucket);
+    if state.preview_clip_frame_key.as_ref() == Some(&key) {
+        return state.preview_clip_frame_ok;
+    }
+    state.preview_clip_frame_key = Some(key.clone());
+    let path = clip_frame_path(&cam, &file, bucket as f64 / 10.0);
+    match api
+        .get_bytes(&path)
+        .and_then(|b| decode_jpeg_to_egui(&b).ok_or_else(|| "could not decode JPEG".to_string()))
+    {
+        Ok(img) => {
+            state.preview_tex =
+                Some(ctx.load_texture("snapshot_preview", img, egui::TextureOptions::LINEAR));
+            state.preview_url = path;
+            state.preview_clip_frame_ok = true;
+            true
+        }
+        Err(e) => {
+            state.preview_clip_frame_ok = false;
+            if state.preview_clip_frame_err_toasted.insert(key) {
+                err_toast(
+                    state,
+                    format!(
+                        "clip frame at {:.1}s failed: {e} — Play external still available",
+                        bucket as f64 / 10.0
+                    ),
+                );
+            }
+            false
+        }
+    }
+}
+
 fn load_preview_texture(ctx: &egui::Context, api: &ApiClient, state: &mut UiState) {
     let Some(item) = state.preview_items.get(state.preview_idx).cloned() else {
         state.preview_tex = None;
@@ -812,6 +1048,31 @@ fn load_preview_texture(ctx: &egui::Context, api: &ApiClient, state: &mut UiStat
     state.preview_url = url.clone();
     state.preview_label = item.label.clone();
     state.preview_snap_file = Some(item.label.clone());
+    // Clips: the scrubber frame replaces the still (Annotated/Raw remains
+    // a snapshot toggle). If the row lacks a duration, fetch `/info` once
+    // per item so the scrubber still gets a range. A failed frame fetch
+    // falls through to the still below, when the row provided one.
+    if let Some(clip) = &item.clip {
+        if let Some((cam, file)) = clip_cam_file(&item) {
+            let identity = format!("{cam}/{file}");
+            if clip_duration_s(clip, None) <= 0.0
+                && state.preview_clip_info_key.as_deref() != Some(identity.as_str())
+            {
+                state.preview_clip_info_key = Some(identity);
+                state.preview_clip_info = api.get_json(&clip_info_path(&cam, &file)).ok();
+            }
+            if ensure_clip_frame(ctx, api, state) {
+                return;
+            }
+            if url.is_empty() {
+                // No still to fall back to; keep any previous frame.
+                if !state.preview_clip_frame_ok {
+                    state.preview_tex = None;
+                }
+                return;
+            }
+        }
+    }
     if url.is_empty() {
         state.preview_tex = None;
         return;
@@ -875,6 +1136,13 @@ pub fn open_preview_list(
     state.preview_pan = Vec2::ZERO;
     state.preview_raw = false;
     state.preview_pos_s = 0.0;
+    // New preview session: forget attempted frames / info / error toasts
+    // so the first item always fetches its frame at t=0.
+    state.preview_clip_frame_key = None;
+    state.preview_clip_frame_ok = false;
+    state.preview_clip_frame_err_toasted.clear();
+    state.preview_clip_info_key = None;
+    state.preview_clip_info = None;
     load_preview_texture(ctx, api, state);
 }
 
@@ -914,6 +1182,13 @@ pub fn show_preview_modal(ctx: &egui::Context, state: &mut UiState) {
                     state.preview_pos_s = 0.0;
                     state.preview_zoom = 1.0;
                     state.preview_pan = Vec2::ZERO;
+                    // Force a frame fetch for the new item even if it is
+                    // the same clip/bucket as before (texture was replaced);
+                    // error-toast suppression is kept for the session.
+                    state.preview_clip_frame_key = None;
+                    state.preview_clip_frame_ok = false;
+                    state.preview_clip_info_key = None;
+                    state.preview_clip_info = None;
                     if let Some(api) = state.preview_api.clone() {
                         load_preview_texture(ctx, &api, state);
                     }
@@ -931,6 +1206,13 @@ pub fn show_preview_modal(ctx: &egui::Context, state: &mut UiState) {
                     state.preview_pos_s = 0.0;
                     state.preview_zoom = 1.0;
                     state.preview_pan = Vec2::ZERO;
+                    // Force a frame fetch for the new item even if it is
+                    // the same clip/bucket as before (texture was replaced);
+                    // error-toast suppression is kept for the session.
+                    state.preview_clip_frame_key = None;
+                    state.preview_clip_frame_ok = false;
+                    state.preview_clip_info_key = None;
+                    state.preview_clip_info = None;
                     if let Some(api) = state.preview_api.clone() {
                         load_preview_texture(ctx, &api, state);
                     }
@@ -1040,7 +1322,7 @@ pub fn show_preview_modal(ctx: &egui::Context, state: &mut UiState) {
                     rect.center(),
                     Align2::CENTER_CENTER,
                     if item.clip.is_some() {
-                        "CLIP — NO STILL FRAME"
+                        "CLIP — NO FRAME LOADED"
                     } else {
                         "NO IMAGE LOADED"
                     },
@@ -1057,7 +1339,7 @@ pub fn show_preview_modal(ctx: &egui::Context, state: &mut UiState) {
             theme::small_mono(ui, &state.preview_url);
 
             if let Some(clip) = &item.clip {
-                let dur = jf64(clip, &["duration_s", "duration"]).unwrap_or(0.0);
+                let dur = clip_duration_s(clip, state.preview_clip_info.as_ref());
                 ui.horizontal_wrapped(|ui| {
                     theme::status_badge(ui, &format!("{dur:.1}s"), theme::CYAN);
                     if let Some(pre) = jf64(clip, &["pre_s", "pre_roll_s"]) {
@@ -1076,17 +1358,45 @@ pub fn show_preview_modal(ctx: &egui::Context, state: &mut UiState) {
                         }
                     }
                 });
+                if let Some(info) = &state.preview_clip_info {
+                    let mut parts: Vec<String> = Vec::new();
+                    if let (Some(w), Some(h)) = (ji64(info, &["width"]), ji64(info, &["height"])) {
+                        parts.push(format!("{w}x{h}"));
+                    }
+                    if let Some(fps) = jf64(info, &["fps"]).filter(|f| *f > 0.0) {
+                        parts.push(format!("{fps:.0} fps"));
+                    }
+                    if let Some(codec) = jstr(info, &["codec"]) {
+                        parts.push(codec.to_string());
+                    }
+                    if !parts.is_empty() {
+                        theme::small_mono(ui, parts.join(" · "));
+                    }
+                }
                 if dur > 0.0 {
                     ui.horizontal(|ui| {
                         if ui.small_button("-10s").clicked() {
                             state.preview_pos_s = (state.preview_pos_s - 10.0).max(0.0);
+                            if let Some(api) = state.preview_api.clone() {
+                                ensure_clip_frame(ctx, &api, state);
+                            }
                         }
-                        ui.add(
+                        let slider = ui.add(
                             egui::Slider::new(&mut state.preview_pos_s, 0.0..=dur)
                                 .show_value(false),
                         );
+                        // Bucket check inside ensure_clip_frame limits
+                        // fetches to one per 0.1s step while dragging.
+                        if slider.changed() {
+                            if let Some(api) = state.preview_api.clone() {
+                                ensure_clip_frame(ctx, &api, state);
+                            }
+                        }
                         if ui.small_button("+10s").clicked() {
                             state.preview_pos_s = (state.preview_pos_s + 10.0).min(dur);
+                            if let Some(api) = state.preview_api.clone() {
+                                ensure_clip_frame(ctx, &api, state);
+                            }
                         }
                         theme::small_mono(
                             ui,
@@ -1102,7 +1412,11 @@ pub fn show_preview_modal(ctx: &egui::Context, state: &mut UiState) {
                     }
                     theme::small_mono(
                         ui,
-                        "inline clip decode pending backend frames endpoint — scrubber sets position only",
+                        if clip_cam_file(&item).is_some() {
+                            "inline scrubbing: drag the timeline to fetch frames (0.1s steps)"
+                        } else {
+                            "inline scrubbing unavailable: clip row has no cam/file — external play only"
+                        },
                     );
                 });
             }
@@ -1115,6 +1429,11 @@ pub fn show_preview_modal(ctx: &egui::Context, state: &mut UiState) {
         state.preview_tex = None;
         state.preview_items.clear();
         state.preview_idx = 0;
+        state.preview_clip_frame_key = None;
+        state.preview_clip_frame_ok = false;
+        state.preview_clip_frame_err_toasted.clear();
+        state.preview_clip_info_key = None;
+        state.preview_clip_info = None;
     }
 }
 
@@ -5572,7 +5891,7 @@ mod tests {
             retrain_ocr: true,
             retrain_anpr_detector: "plate.pt".into(),
             retrain_anpr_ocr: "ocr.pt".into(),
-            ..UiState::default()
+            ..Default::default()
         };
         let body = retrain_body(&state);
         assert_eq!(body["mode"], "anpr");
@@ -5582,5 +5901,110 @@ mod tests {
         assert_eq!(body["target"], "ocr");
         assert_eq!(body["detector"], "plate.pt");
         assert_eq!(body["ocr"], "ocr.pt");
+    }
+
+    fn clip_item(clip: Value, label: &str, play_url: &str) -> PreviewItem {
+        PreviewItem {
+            label: label.into(),
+            clip: Some(clip),
+            play_url: play_url.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clip_cam_file_from_canonical_row() {
+        // Shape built in show_clips_snaps: numeric cam_id, file, label=file.
+        let item = clip_item(
+            json!({"cam_id": 2, "file": "gate_20261218.mp4", "duration_s": 30.0}),
+            "gate_20261218.mp4",
+            "http://127.0.0.1:8090/clips/2/gate_20261218.mp4",
+        );
+        assert_eq!(
+            clip_cam_file(&item),
+            Some(("2".into(), "gate_20261218.mp4".into()))
+        );
+    }
+
+    #[test]
+    fn clip_cam_file_defensive_fallbacks() {
+        // String cam id + Windows path; extension-bearing path beats the
+        // extension-less display name that precedes it in field order
+        // only via `name` — here `file` is absent entirely.
+        let item = clip_item(
+            json!({"cam_id": "3", "name": "Gate incident",
+                   "path": "F:\\data\\clips\\3\\gate clip.mp4"}),
+            "Gate incident",
+            "",
+        );
+        assert_eq!(
+            clip_cam_file(&item),
+            Some(("3".into(), "gate clip.mp4".into()))
+        );
+        // Nothing usable in the JSON: parse cam/file out of play_url,
+        // percent-decoding so the rebuilt path is not double-encoded.
+        let item = clip_item(
+            json!({"duration_s": 12.0}),
+            "",
+            "http://127.0.0.1:8090/clips/1/my%20clip.mp4?dl=1",
+        );
+        assert_eq!(
+            clip_cam_file(&item),
+            Some(("1".into(), "my clip.mp4".into()))
+        );
+        // Cam in JSON, file only in the label.
+        let item = clip_item(json!({"camera_id": 0}), "only_label.mkv", "");
+        assert_eq!(
+            clip_cam_file(&item),
+            Some(("0".into(), "only_label.mkv".into()))
+        );
+        // No clip / no identity at all.
+        assert_eq!(clip_cam_file(&PreviewItem::default()), None);
+        assert_eq!(clip_cam_file(&clip_item(json!({}), "", "")), None);
+        // raw_file alone is not an identity (frames use the main file).
+        let item = clip_item(json!({"cam_id": 1, "raw_file": "raw.mp4"}), "", "");
+        assert_eq!(clip_cam_file(&item), None);
+    }
+
+    #[test]
+    fn clip_frame_path_and_bucket_logic() {
+        assert_eq!(clip_frame_bucket(0.0), 0);
+        assert_eq!(clip_frame_bucket(-3.0), 0);
+        assert_eq!(clip_frame_bucket(f64::NAN), 0);
+        assert_eq!(clip_frame_bucket(0.09), 0);
+        assert_eq!(clip_frame_bucket(0.1), 1);
+        assert_eq!(clip_frame_bucket(1.24), 12);
+        assert_eq!(clip_frame_bucket(1.29), 12);
+        assert_eq!(clip_frame_bucket(1.3), 13);
+        // Capped to the last in-range bucket at/past the duration.
+        assert_eq!(clip_frame_bucket_capped(30.0, 30.0), 299);
+        assert_eq!(clip_frame_bucket_capped(99.0, 30.04), 300);
+        assert_eq!(clip_frame_bucket_capped(5.0, 30.0), 50);
+        assert_eq!(clip_frame_bucket_capped(5.0, 0.0), 50);
+        assert_eq!(
+            clip_frame_path("2", "gate.mp4", 0.0),
+            "/api/clips/2/gate.mp4/frame?t=0.0&q=85"
+        );
+        // t is snapped down to the 0.1s bucket; segments are encoded.
+        assert_eq!(
+            clip_frame_path("2", "my clip #1.mp4", 12.37),
+            "/api/clips/2/my%20clip%20%231.mp4/frame?t=12.3&q=85"
+        );
+        assert_eq!(
+            clip_frame_path("2", "gate.mp4", -5.0),
+            "/api/clips/2/gate.mp4/frame?t=0.0&q=85"
+        );
+        assert_eq!(
+            clip_info_path("2", "my clip.mp4"),
+            "/api/clips/2/my%20clip.mp4/info"
+        );
+        // Duration: row wins, info fills in, else 0.
+        let info = json!({"duration_s": 42.5});
+        assert_eq!(
+            clip_duration_s(&json!({"duration_s": 30.0}), Some(&info)),
+            30.0
+        );
+        assert_eq!(clip_duration_s(&json!({}), Some(&info)), 42.5);
+        assert_eq!(clip_duration_s(&json!({}), None), 0.0);
     }
 }
