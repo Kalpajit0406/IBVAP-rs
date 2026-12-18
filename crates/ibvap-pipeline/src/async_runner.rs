@@ -112,6 +112,9 @@ pub struct PipelineMetrics {
     pub worker_bps: f64,
     pub muxer_tps: f64,
     pub snapshots_dropped: u64,
+    /// GPU->CPU watchdog state, surfaced by `/api/health`.
+    pub degraded: bool,
+    pub last_error: Option<String>,
 }
 
 pub struct AsyncPipelineHandle {
@@ -290,6 +293,9 @@ impl AsyncPipelineHandle {
                         m.snapshots_escalate_posture = pipeline.snapshots.escalate_posture;
                         m.anpr_writer_written = pipeline.anpr_writer.written;
                         m.face_writer_written = pipeline.face_writer.written;
+                        m.degraded = pipeline.is_degraded();
+                        m.last_error = pipeline.last_infer_error();
+                        m.active_provider = pipeline.mux.provider_name().to_string();
                         let be = &pipeline.behaviour;
                         m.behaviour = serde_json::json!({
                             "enabled": be.enabled,
@@ -407,8 +413,11 @@ fn apply_cmd(pipeline: &mut FullPipeline, cmd: PipelineCmd) -> bool {
                     let name = label
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(fallback);
+                    let thermal = ibvap_inference::is_thermal_name(&name)
+                        || ibvap_inference::is_thermal_name(&weights.to_string_lossy());
                     pipeline.mux.swap_detector(det);
                     pipeline.set_model_name(name.clone());
+                    pipeline.set_thermal(thermal);
                     Ok(name)
                 }
                 Err(e) => Err(format!(
