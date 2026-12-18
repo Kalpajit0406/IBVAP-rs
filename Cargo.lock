@@ -1842,11 +1842,26 @@ name = "ibvap-logic"
 version = "0.1.0"
 dependencies = [
  "ibvap-core",
+ "openh264",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
  "ureq",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "ibvap-overlay"
+version = "0.1.0"
+dependencies = [
+ "ibvap-capture",
+ "ibvap-core",
+ "ibvap-inference",
+ "ibvap-logic",
+ "ibvap-pipeline",
+ "image",
+ "serde_json",
  "windows 0.61.3",
 ]
 
