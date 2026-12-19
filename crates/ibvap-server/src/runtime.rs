@@ -175,7 +175,20 @@ impl RuntimeHub {
             det.batch
         );
 
+        // Secondary models (pose, weapon, ANPR, vehicle type, face) share the
+        // primary detector's provider. Their inference calls pad variable crop
+        // counts up to fixed batch buckets (see `ibvap_inference::padded_batch`)
+        // so the CUDA EP plans cuDNN kernels once per bucket instead of on
+        // every person/vehicle count, which used to stall the pipeline tick.
         let sec = SecondaryModels::load_from_dir(models_dir, Some(&cfg), det.provider);
+        println!(
+            "ibvap-server: secondary models pose={:?} weapon={:?} anpr={:?} vehicle_type={:?} face={:?}",
+            sec.pose.as_ref().map(|m| m.provider.name()),
+            sec.weapon.as_ref().map(|m| m.provider.name()),
+            sec.anpr.as_ref().map(|m| m.provider.name()),
+            sec.vehicle_cls.as_ref().map(|m| m.provider.name()),
+            sec.face.as_ref().map(|m| m.provider.name()),
+        );
         let wl = WatchlistStore::open(self.watchlists.lock().unwrap().path.clone());
         let shared_store = Arc::new(store);
         let shared_ev = Arc::new(Mutex::new(EvidenceChain::new(chain_path)));
@@ -657,7 +670,18 @@ impl RuntimeHub {
                 "kept": m.harvester_kept,
                 "pending": m.harvester_pending
             },
-            "geofence": {"crossings": m.geofence_crossings, "dwelling": m.geofence_dwelling}
+            "geofence": {
+                "crossings": m.geofence_crossings,
+                "dwelling": m.geofence_dwelling,
+                "active": m.geofence_active,
+                "active_breaches": m
+                    .geofence_active
+                    .values()
+                    .map(|per_cam| per_cam.values().filter(|v| **v).count())
+                    .sum::<usize>(),
+                "counts": m.geofence_counts,
+                "dwelling_tracks": m.geofence_dwelling_list
+            }
         })
     }
 
