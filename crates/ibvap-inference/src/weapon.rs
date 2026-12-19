@@ -156,7 +156,10 @@ impl WeaponDetector {
             }
 
             let (dims, data) = {
-                let view = ArrayView4::from_shape((n, 3, sz, sz), &self.tensor_buf[..n * plane])
+                // Always run the full fixed batch (see `fixed_batch_size`) so
+                // the CUDA EP does not re-plan kernels as the camera count changes.
+                let nb = crate::fixed_batch_size(n, self.max_batch);
+                let view = ArrayView4::from_shape((nb, 3, sz, sz), &self.tensor_buf[..nb * plane])
                     .map_err(|e| InferError::Ort(e.to_string()))?;
                 let input = ort::value::TensorRef::from_array_view(view)
                     .map_err(|e| InferError::Ort(e.to_string()))?;
