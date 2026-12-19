@@ -705,8 +705,21 @@ fn spawn_overlay(
     Ok(child.id())
 }
 
+/// Run the server at High process priority. It is a soft-real-time video
+/// pipeline (capture, inference, preview encoding, alerting): at Normal
+/// priority Windows starved its threads behind background work, stretching
+/// preview JPEG encodes 10x and collapsing 6-camera live FPS to ~2 per camera
+/// (see `ibvap_pipeline::raise_current_thread_priority`). Still below
+/// RealTime, so the OS and input handling stay responsive.
+fn raise_process_priority() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS};
+    // SAFETY: GetCurrentProcess returns a pseudo-handle for this process.
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
+}
+
 #[tokio::main]
 async fn main() {
+    raise_process_priority();
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str, default: &str| -> String {
         args.windows(2)
@@ -1027,6 +1040,81 @@ mod tests {
         assert_eq!(v["deleted"], id);
         let (_, v) = call(&app, "GET", "/api/fences", None, None).await;
         assert_eq!(v["fences"].as_array().unwrap().len(), 0);
+    }
+
+    /// Regression: a fence write that fails (disk full, permissions, locked
+    /// file) must NOT leave the in-memory list diverged from disk. Both
+    /// `POST /api/fences` and `DELETE /api/fences/{id}` used to mutate the
+    /// live state before persisting, so a 500 still changed what GET returned
+    /// and the fence vanished on the next restart.
+    #[tokio::test]
+    async fn fence_write_failure_leaves_memory_unchanged() {
+        let (state, dir) = test_state("fences-fail");
+        let tok = Some("test-token-0123456789abcdefghij");
+        let app = router(state.clone());
+        let good_path = state.inner.lock().unwrap().fences_path.clone();
+        // Seed one fence so there is something a failed write could clobber.
+        let fence = json!({
+            "cam_id": 0, "kind": "polygon", "points": [[0.1,0.1],[0.9,0.1],[0.9,0.9]],
+            "label": "Gate"
+        });
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/fences",
+            tok,
+            Some(json!({"fences": [fence.clone()]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        let (_, v) = call(&app, "GET", "/api/fences", None, None).await;
+        let id = v["fences"][0]["id"].as_str().unwrap().to_string();
+        let on_disk = std::fs::read_to_string(&good_path).unwrap();
+
+        // Make every subsequent write fail: the store's parent path is a file.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        state.inner.lock().unwrap().fences_path = blocker.join("fences.json");
+
+        // POST a different list -> 500, and memory still holds the seeded fence.
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/fences",
+            tok,
+            Some(json!({"fences": [{
+                "cam_id": 1, "kind": "polygon", "points": [[0.2,0.2],[0.8,0.2],[0.8,0.8]],
+                "label": "Replacement"
+            }]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(v["error"].as_str().unwrap().contains("could not save fences"));
+        let (_, v) = call(&app, "GET", "/api/fences", None, None).await;
+        let list = v["fences"].as_array().unwrap();
+        assert_eq!(list.len(), 1, "failed POST must not change the live list");
+        assert_eq!(list[0]["id"], id);
+        assert_eq!(list[0]["label"], "Gate");
+        // The real store file is untouched.
+        assert_eq!(std::fs::read_to_string(&good_path).unwrap(), on_disk);
+
+        // DELETE -> 500, and the fence is still listed and still on disk.
+        let (st, v) = call(&app, "DELETE", &format!("/api/fences/{id}"), tok, None).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(v["error"].as_str().unwrap().contains("could not save fences"));
+        let (_, v) = call(&app, "GET", "/api/fences", None, None).await;
+        assert_eq!(v["fences"].as_array().unwrap().len(), 1);
+        assert_eq!(v["fences"][0]["id"], id);
+        assert_eq!(std::fs::read_to_string(&good_path).unwrap(), on_disk);
+
+        // Once the store is writable again both operations go through.
+        state.inner.lock().unwrap().fences_path = good_path.clone();
+        let (st, _) = call(&app, "DELETE", &format!("/api/fences/{id}"), tok, None).await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        let (_, v) = call(&app, "GET", "/api/fences", None, None).await;
+        assert_eq!(v["fences"].as_array().unwrap().len(), 0);
+        let raw: Value = load_json(&good_path).unwrap();
+        assert_eq!(raw["fences"].as_array().unwrap().len(), 0);
     }
 
     #[tokio::test]
