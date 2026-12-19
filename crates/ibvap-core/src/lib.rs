@@ -140,15 +140,19 @@ pub const FENCE_INBOUND: &[&str] = &["", "a2b", "b2a"];
 pub const MAX_LOITER_S: f64 = 86400.0;
 pub const MAX_FOLLOW_S: f64 = 600.0;
 
+/// 24-hour `HH:MM`, the same shape as the reference's
+/// `^([01]\d|2[0-3]):[0-5]\d$`. The hour's first digit may be `2` (20:00–23:59);
+/// rejecting it made every evening arming window fail validation with a 400.
 fn is_hhmm(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 5
         && b[2] == b':'
-        && (b[0] == b'0' || b[0] == b'1')
+        && b[0].is_ascii_digit()
         && b[1].is_ascii_digit()
         && b[3].is_ascii_digit()
         && b[4].is_ascii_digit()
         && b[3] <= b'5'
+        && ((b[0] - b'0') * 10 + (b[1] - b'0')) < 24
 }
 
 /// Port of `GeoFenceEngine.validate` + `_validate_settings` from
@@ -657,5 +661,28 @@ mod tests {
     fn conf_floors() {
         assert_eq!(conf_floor(0, None), 0.30);
         assert_eq!(conf_floor(2, None), 0.40);
+    }
+    /// Regression: evening arming windows (20:00–23:59) were rejected with
+    /// "must be a 24-hour HH:MM time" because the hour's first digit could
+    /// only be 0 or 1 — so a POST /api/fences carrying a night window failed
+    /// with 400. Matches the reference regex `^([01]\d|2[0-3]):[0-5]\d$`.
+    #[test]
+    fn hhmm_accepts_evening_hours_and_rejects_out_of_range() {
+        for ok in ["00:00", "08:00", "19:59", "20:00", "23:59", "06:30"] {
+            assert!(is_hhmm(ok), "{ok} should be a valid HH:MM");
+        }
+        for bad in ["24:00", "25:10", "29:00", "20:60", "2:00", "20:0", "20-00", "ab:cd", " 8:00", ""] {
+            assert!(!is_hhmm(bad), "{bad} should be rejected");
+        }
+        let fences = serde_json::json!([{
+            "id": "f1", "cam_id": 0, "kind": "polygon", "points": [[0.1,0.1],[0.5,0.1],[0.5,0.5]],
+            "armed_from": "20:30", "armed_to": "23:15"
+        }]);
+        assert!(validate_fences(&fences).is_empty(), "{:?}", validate_fences(&fences));
+        let half = serde_json::json!([{
+            "id": "f2", "cam_id": 0, "kind": "polygon", "points": [[0.1,0.1],[0.5,0.1],[0.5,0.5]],
+            "armed_from": "20:30"
+        }]);
+        assert!(!validate_fences(&half).is_empty());
     }
 }

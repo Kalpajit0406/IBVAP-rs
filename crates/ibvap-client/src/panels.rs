@@ -1861,7 +1861,17 @@ fn draw_camera_tile(
             }
         });
     });
-    let (rect, resp) = ui.allocate_exact_size(tile_size, Sense::click());
+    // The tile being drawn on needs drag events too, so a tripwire can be
+    // drawn in one press-move-release motion (see the draft block below).
+    let drawing_here = state.draft.active && state.draft.cam_id == cam_id;
+    let (rect, resp) = ui.allocate_exact_size(
+        tile_size,
+        if drawing_here {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        },
+    );
     if resp.secondary_clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
             state.streams_menu = None;
@@ -1916,49 +1926,102 @@ fn draw_camera_tile(
         settings.show_skeletons,
         &state.active_breaches,
     );
-    if state.draft.active && state.draft.cam_id == cam_id {
+    if drawing_here {
         painter.rect_stroke(
             rect,
             egui::CornerRadius::same(3),
             Stroke::new(1.5_f32, theme::AMBER),
             egui::StrokeKind::Inside,
         );
-        let draft_pts: Vec<Pos2> = state
-            .draft
-            .points
-            .iter()
-            .map(|p| {
-                Pos2::new(
-                    rect.left() + p[0] as f32 * rect.width(),
-                    rect.top() + p[1] as f32 * rect.height(),
-                )
+        let is_line = state.draft.kind == "line";
+        // Tile rect -> normalised [0,1] fence coordinates (4-dp, like the
+        // reference) and back. The overlay painter uses the same rect, so a
+        // vertex always lands exactly under the cursor.
+        let norm = |pos: Pos2| -> [f64; 2] {
+            let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
+            let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) as f64;
+            [
+                (nx * 10000.0).round() / 10000.0,
+                (ny * 10000.0).round() / 10000.0,
+            ]
+        };
+        let to_pos = |p: &[f64; 2]| -> Pos2 {
+            Pos2::new(
+                rect.left() + p[0] as f32 * rect.width(),
+                rect.top() + p[1] as f32 * rect.height(),
+            )
+        };
+
+        // Place a vertex on PRESS, mirroring the reference client's tap-down
+        // handling. The old click-only path (`resp.clicked()`) never fired
+        // once the press moved more than a few px or was held a little, so
+        // press-drag-release — the natural gesture for "draw a line" — and
+        // slow taps silently placed nothing at all.
+        //
+        // Read the press from this frame's pointer BUTTON EVENTS rather than
+        // `pointer.primary_pressed()`: that flag is only true when the button
+        // is still down at the end of the frame, so an ordinary quick click
+        // (press and release landing in the same frame) was missed entirely.
+        // Events are queued since the previous frame, so a press within the
+        // tile is seen no matter how fast the click is.
+        let press = ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    pressed: true,
+                    button: egui::PointerButton::Primary,
+                    ..
+                } if rect.contains(*pos) => Some(*pos),
+                _ => None,
             })
-            .collect();
-        // Snap-to-close: hovering near the first polygon vertex previews
-        // the closing segment snapped onto it.
-        let hover = resp.hover_pos();
+        });
+        if let Some(pos) = press {
+            // Snap-to-close: pressing near the first vertex of a polygon
+            // with >= 3 points closes it instead of adding a duplicate.
+            let first = state.draft.points.first().map(to_pos);
+            if !is_line
+                && state.draft.points.len() >= 3
+                && first.map(|f| f.distance(pos) <= 14.0).unwrap_or(false)
+            {
+                ok_toast(state, "Polygon closed — Save Fence to store it");
+            } else if !is_line || state.draft.points.len() < 2 {
+                // A tripwire is two points; further presses are ignored.
+                state.draft.points.push(norm(pos));
+            }
+        }
+        // Tripwire drag: the press above placed point A; releasing after a
+        // drag places B, so a line can be drawn in one motion. A plain tap
+        // still places one vertex at a time (tap A, tap B), like the
+        // reference. Polygons only take the press vertex (a drag is not a
+        // rectangle gesture in the reference either).
+        if is_line
+            && resp.drag_stopped_by(egui::PointerButton::Primary)
+            && state.draft.points.len() == 1
+        {
+            if let Some(rel) = ui.input(|i| i.pointer.latest_pos()) {
+                let pos = Pos2::new(
+                    rel.x.clamp(rect.left(), rect.right()),
+                    rel.y.clamp(rect.top(), rect.bottom()),
+                );
+                let a = to_pos(&state.draft.points[0]);
+                if pos.distance(a) >= 10.0 {
+                    state.draft.points.push(norm(pos));
+                }
+            }
+        }
+
+        let draft_pts: Vec<Pos2> = state.draft.points.iter().map(&to_pos).collect();
+        // Follow the pointer both while hovering and while dragging (the
+        // preview segment from the last vertex to the cursor).
+        let hover = resp.interact_pointer_pos().or_else(|| resp.hover_pos());
         let snap = match (hover, draft_pts.first()) {
             (Some(h), Some(&first))
-                if state.draft.kind == "polygon"
-                    && draft_pts.len() >= 3
-                    && h.distance(first) <= 14.0 =>
+                if !is_line && draft_pts.len() >= 3 && h.distance(first) <= 14.0 =>
             {
                 Some(first)
             }
             _ => None,
         };
-        if resp.clicked() {
-            if snap.is_some() {
-                ok_toast(state, "Polygon closed — Save Fence to store it");
-            } else if let Some(pos) = resp.interact_pointer_pos() {
-                let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
-                let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) as f64;
-                state.draft.points.push([
-                    (nx * 10000.0).round() / 10000.0,
-                    (ny * 10000.0).round() / 10000.0,
-                ]);
-            }
-        }
         if draft_pts.len() >= 2 {
             painter.line(draft_pts.clone(), Stroke::new(2.0_f32, theme::PLATE));
         }

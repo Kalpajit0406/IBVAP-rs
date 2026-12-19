@@ -529,6 +529,10 @@ pub struct FullPipeline {
     last_risk_level: HashMap<i64, String>,
     model_name: String,
     pass_no: u64,
+    /// New face capture attempts run every Nth pass (`face.detect_every`),
+    /// mirroring the Python reference; already-finalized matches are read
+    /// back every pass through `fresh_hit`.
+    pub face_detect_every: u64,
     recent_anpr: VecDeque<serde_json::Value>,
     pub anpr_confirmed_total: u64,
 }
@@ -635,9 +639,15 @@ impl FullPipeline {
             last_risk_level: HashMap::new(),
             model_name: "yolo26n".into(),
             pass_no: 0,
+            face_detect_every: 1,
             recent_anpr: VecDeque::new(),
             anpr_confirmed_total: 0,
         };
+        out.face_detect_every = out
+            .cfg
+            .as_ref()
+            .map(|c| c.usize_path(&["face", "detect_every"], 2).max(1) as u64)
+            .unwrap_or(2);
         out.set_fences(fences);
         out
     }
@@ -817,6 +827,19 @@ impl FullPipeline {
         if self.mux.failover_events > self.secondary_failover_events {
             self.secondary_failover_events = self.mux.failover_events;
             self.reload_secondary_on_cpu();
+        }
+        // Face bursts whose window lapsed while they were off the due-list
+        // (window expiry, motion gate closed, person left the frame, camera
+        // dropped) must still finalize, or the burst's pictures are dropped
+        // silently. Runs on every pass — outside the capture pacing below —
+        // like the Python reference (`detector._face_pass`).
+        if self.models.face.is_some() {
+            let verdicts = self.person_arrivals.sweep_expired(now_s);
+            for v in verdicts {
+                if let Some(rec) = self.face_writer.flush_verdict(&v) {
+                    self.face_writer.record(&rec);
+                }
+            }
         }
         if tick_results.is_empty() {
             return Vec::new();
@@ -1092,38 +1115,70 @@ impl FullPipeline {
             let mut faces = Vec::new();
             if res.inferred {
                 if let Some(face_eng) = self.models.face.as_mut() {
-                    let persons: Vec<(i64, [f32; 4])> = res
+                    let persons_all: Vec<(i64, [f32; 4])> = res
                         .detections
                         .iter()
                         .filter(|d| d.class_id == 0)
                         .filter_map(|d| d.track_id.map(|t| (t, d.bbox)))
                         .collect();
-                    let t_f = Instant::now();
-                    let f_out = face_eng.identify_persons(&img, &persons);
-                    t_face += t_f.elapsed();
-                    if let Ok(captures) = f_out {
-                        for cap in captures {
-                            if let Some(v) = self.person_arrivals.record(
-                                cam_id,
-                                cap.hit.person_track,
-                                now_s,
-                                Some(&cap.hit),
-                            ) {
-                                if let Some(rec) = self.face_writer.flush_verdict(&v) {
-                                    self.face_writer.record(&rec);
+                    // Only tracks that still need readings for their current
+                    // burst are sent to the model, and only every Nth pass
+                    // (`face.detect_every`). Without this gate every inferred
+                    // pass re-ran the face model for every person, and an
+                    // already-finalized burst re-finalized on every pass —
+                    // flooding face_results with duplicate rows for one track
+                    // and keeping the GPU busy on people whose burst was done.
+                    let persons: Vec<(i64, [f32; 4])> = if self
+                        .pass_no
+                        .is_multiple_of(self.face_detect_every)
+                    {
+                        persons_all
+                            .iter()
+                            .copied()
+                            .filter(|(t, _)| self.person_arrivals.wants_capture(cam_id, *t, now_s))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !persons.is_empty() {
+                        let t_f = Instant::now();
+                        let f_out = face_eng.identify_persons(&img, &persons);
+                        t_face += t_f.elapsed();
+                        if let Ok(captures) = f_out {
+                            for cap in captures {
+                                if let Some(v) = self.person_arrivals.record(
+                                    cam_id,
+                                    cap.hit.person_track,
+                                    now_s,
+                                    Some(&cap.hit),
+                                ) {
+                                    if let Some(rec) = self.face_writer.flush_verdict(&v) {
+                                        self.face_writer.record(&rec);
+                                    }
                                 }
+                                let f_jpg = fast_encode_jpeg(&cap.face_crop, 88);
+                                let p_jpg =
+                                    cap.person_crop.as_ref().map(|p| fast_encode_jpeg(p, 85));
+                                self.face_writer.offer_candidate(
+                                    cam_id,
+                                    cap.hit.person_track,
+                                    &cap.hit,
+                                    f_jpg,
+                                    p_jpg,
+                                    now_s,
+                                );
+                                faces.push(cap.hit);
                             }
-                            let f_jpg = fast_encode_jpeg(&cap.face_crop, 88);
-                            let p_jpg = cap.person_crop.as_ref().map(|p| fast_encode_jpeg(p, 85));
-                            self.face_writer.offer_candidate(
-                                cam_id,
-                                cap.hit.person_track,
-                                &cap.hit,
-                                f_jpg,
-                                p_jpg,
-                                now_s,
-                            );
-                            faces.push(cap.hit);
+                        }
+                    }
+                    // Keep a finalized match's box/banner alive for hit_ttl_s
+                    // on tracks that were not surveyed this pass (pacing tick
+                    // or burst already done), like the Python reference.
+                    for (tid, _) in &persons_all {
+                        if !faces.iter().any(|f| f.person_track == *tid) {
+                            if let Some(fresh) = self.person_arrivals.fresh_hit(cam_id, *tid, now_s) {
+                                faces.push(fresh);
+                            }
                         }
                     }
                 }

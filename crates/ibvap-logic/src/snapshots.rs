@@ -542,6 +542,13 @@ impl PersonArrivalTracker {
             last_seen: now_s,
             done: false,
         });
+        // A burst finalizes exactly once. Callers are expected to gate on
+        // `wants_capture` (as the Python reference does), but a straggler
+        // record after `done` must not re-finalize the same burst and write a
+        // duplicate face_results row.
+        if st.done {
+            return None;
+        }
         st.attempts += 1;
         st.last_seen = now_s;
         if let Some(h) = hit {
@@ -657,8 +664,144 @@ impl PersonArrivalTracker {
             if c != cam_id {
                 return true;
             }
-            live_tracks.contains(&tid) || (now_s - st.last_seen <= grace)
+            if live_tracks.contains(&tid) {
+                // Keep the track alive while it is still being detected. The
+                // Python reference does the same; without it a track whose
+                // burst already finished was dropped `prune_grace_s` after its
+                // last capture even though the person never left, so the same
+                // track id re-opened a fresh burst and wrote duplicate rows.
+                st.last_seen = now_s;
+                return true;
+            }
+            // An unfinished burst is kept until `sweep_expired` finalizes it
+            // (attempt window + sweep grace). Dropping it here after the much
+            // shorter `prune_grace_s` lost the whole burst — and its pending
+            // best crop — whenever a person left the frame mid-burst.
+            !st.done || (now_s - st.last_seen <= grace)
         });
+    }
+}
+
+#[cfg(test)]
+mod face_arrival_tests {
+    use super::*;
+
+    fn hit(tid: i64, watch: bool) -> FaceHit {
+        FaceHit {
+            person_track: tid,
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            det_score: 0.9,
+            matched_id: watch.then(|| "alice".to_string()),
+            matched_name: watch.then(|| "Alice".to_string()),
+            similarity: if watch { 0.71 } else { 0.0 },
+            on_watchlist: watch,
+            trusted: true,
+            source: "face".to_string(),
+            quality: 0.8,
+        }
+    }
+
+    fn tracker(burst_n: usize, vote_min: usize, max_attempts: usize) -> PersonArrivalTracker {
+        let mut t = PersonArrivalTracker::from_config(None);
+        t.burst_n = burst_n;
+        t.vote_min = vote_min;
+        t.max_attempts = max_attempts;
+        t.window_s = 8.0;
+        t.sweep_grace_s = 1.0;
+        t.prune_grace_s = 2.0;
+        t
+    }
+
+    /// Regression: after a burst finalizes, `wants_capture` is false and a
+    /// straggler `record` must not re-finalize it. The engine called `record`
+    /// for every inferred pass on every track, so one track produced dozens of
+    /// duplicate face_results rows (59 votes for a 5-reading burst).
+    #[test]
+    fn done_burst_is_gated_and_record_never_finalizes_twice() {
+        let mut t = tracker(2, 2, 5);
+        assert!(t.wants_capture(4, 1, 100.0));
+        assert!(t.record(4, 1, 100.1, Some(&hit(1, true))).is_none());
+        assert!(t.wants_capture(4, 1, 100.2));
+        let v = t
+            .record(4, 1, 100.3, Some(&hit(1, true)))
+            .expect("second face-bearing reading finalizes the burst");
+        assert!(v.on_watchlist);
+        assert_eq!(v.matched_id.as_deref(), Some("alice"));
+        assert_eq!((v.votes, v.of), (2, 2));
+        // Burst is done: no more captures, no second verdict.
+        assert!(!t.wants_capture(4, 1, 100.4));
+        assert!(!t.wants_capture(4, 1, 130.0));
+        assert!(t.record(4, 1, 100.5, Some(&hit(1, true))).is_none());
+        assert!(t.sweep_expired(200.0).is_empty());
+        // A stray record after done must not bump the attempt counter either.
+        assert_eq!(t.state.get(&(4, 1)).unwrap().attempts, 2);
+    }
+
+    /// Regression: a burst that lapses (window expiry, motion gate closed,
+    /// person left frame) is finalized exactly once by `sweep_expired`.
+    #[test]
+    fn sweep_expired_finalizes_a_lapsed_burst_once() {
+        let mut t = tracker(5, 3, 15);
+        assert!(t.wants_capture(2, 7, 0.0));
+        assert!(t.record(2, 7, 0.2, Some(&hit(7, false))).is_none());
+        assert!(t.record(2, 7, 0.4, Some(&hit(7, false))).is_none());
+        // Still inside the window + grace: nothing to sweep yet.
+        assert!(t.sweep_expired(8.5).is_empty());
+        let vs = t.sweep_expired(9.5);
+        assert_eq!(vs.len(), 1);
+        assert_eq!((vs[0].cam_id, vs[0].track_id), (2, 7));
+        assert_eq!((vs[0].votes, vs[0].of), (2, 2));
+        assert!(!vs[0].on_watchlist);
+        // Once swept it is done: no repeat verdict, no capture, no record.
+        assert!(t.sweep_expired(20.0).is_empty());
+        assert!(!t.wants_capture(2, 7, 20.0));
+        assert!(t.record(2, 7, 20.1, Some(&hit(7, false))).is_none());
+    }
+
+    /// Regression: `prune` used to drop a missing track after 2 s even when
+    /// its burst was unfinished, so the burst never reached `sweep_expired`
+    /// and its pictures were lost. It must also keep a *live* track's state
+    /// (refreshing last_seen) so a finished burst is not re-opened for the
+    /// same track id while the person is still on screen.
+    #[test]
+    fn prune_keeps_unfinished_bursts_and_live_done_tracks() {
+        let mut t = tracker(5, 3, 15);
+        assert!(t.wants_capture(0, 9, 0.0));
+        assert!(t.record(0, 9, 0.2, Some(&hit(9, false))).is_none());
+        // Person gone at t=1; far past prune_grace_s (2 s) but the window
+        // (8 s + 1 s grace) has not elapsed: state must survive for the sweep.
+        t.prune(0, &HashSet::new(), 5.0);
+        assert!(t.state.contains_key(&(0, 9)));
+        let vs = t.sweep_expired(9.5);
+        assert_eq!(vs.len(), 1);
+        assert_eq!(vs[0].of, 1);
+        // Done and absent past grace: dropped on the next prune.
+        t.prune(0, &HashSet::new(), 10.0);
+        assert!(!t.state.contains_key(&(0, 9)), "absent past grace: dropped");
+
+        // A track that stays live is never dropped and its finished burst is
+        // never re-opened under the same track id.
+        assert!(t.wants_capture(0, 11, 20.0));
+        assert!(t.record(0, 11, 20.2, Some(&hit(11, false))).is_none());
+        t.prune(0, &HashSet::from([11]), 22.0);
+        assert_eq!(t.sweep_expired(29.0).len(), 0, "window refreshed while live");
+        let vs = t.sweep_expired(32.0);
+        assert_eq!(vs.len(), 1);
+        assert_eq!(vs[0].track_id, 11);
+        t.prune(0, &HashSet::from([11]), 40.0);
+        t.prune(0, &HashSet::from([11]), 60.0);
+        assert!(t.state.contains_key(&(0, 11)));
+        assert!(!t.wants_capture(0, 11, 60.0), "finished burst stays finished");
+        // Once the person leaves it is dropped after prune_grace_s.
+        t.prune(0, &HashSet::new(), 61.0);
+        assert!(t.state.contains_key(&(0, 11)), "within grace after leaving");
+        t.prune(0, &HashSet::new(), 63.0);
+        assert!(!t.state.contains_key(&(0, 11)), "gone past grace: dropped");
+
+        // Other cameras are untouched by a prune for cam 0.
+        assert!(t.wants_capture(1, 9, 0.0));
+        t.prune(0, &HashSet::new(), 100.0);
+        assert!(t.state.contains_key(&(1, 9)));
     }
 }
 
