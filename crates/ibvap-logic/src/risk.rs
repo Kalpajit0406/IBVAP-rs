@@ -41,15 +41,25 @@ impl RiskEngine {
             .map(|c| c.str_path(&["risk", "posture_aim_level"], "High"))
             .unwrap_or_else(|| "High".into());
         Self {
-            crit_thresh: cfg.map(|c| c.f64_path(&["risk", "threshold_critical"], 70.0)).unwrap_or(70.0),
-            high_thresh: cfg.map(|c| c.f64_path(&["risk", "threshold_high"], 50.0)).unwrap_or(50.0),
+            crit_thresh: cfg
+                .map(|c| c.f64_path(&["risk", "threshold_critical"], 70.0))
+                .unwrap_or(70.0),
+            high_thresh: cfg
+                .map(|c| c.f64_path(&["risk", "threshold_high"], 50.0))
+                .unwrap_or(50.0),
             score_can_reach_critical: cfg
                 .map(|c| c.bool_path(&["risk", "score_can_reach_critical"], false))
                 .unwrap_or(false),
             aim_only_critical: aim_level.eq_ignore_ascii_case("critical"),
-            w_zone: cfg.map(|c| c.f64_path(&["risk", "weights", "zone"], 0.40)).unwrap_or(0.40),
-            w_time: cfg.map(|c| c.f64_path(&["risk", "weights", "time_of_day"], 0.20)).unwrap_or(0.20),
-            w_beh: cfg.map(|c| c.f64_path(&["risk", "weights", "behaviour"], 0.40)).unwrap_or(0.40),
+            w_zone: cfg
+                .map(|c| c.f64_path(&["risk", "weights", "zone"], 0.40))
+                .unwrap_or(0.40),
+            w_time: cfg
+                .map(|c| c.f64_path(&["risk", "weights", "time_of_day"], 0.20))
+                .unwrap_or(0.20),
+            w_beh: cfg
+                .map(|c| c.f64_path(&["risk", "weights", "behaviour"], 0.40))
+                .unwrap_or(0.40),
         }
     }
 
@@ -75,7 +85,10 @@ impl RiskEngine {
         hour_0_23: u32,
     ) -> RiskAssessment {
         let persons = dets.iter().filter(|d| d.class_id == 0).count();
-        let vehicles = dets.iter().filter(|d| matches!(d.class_id, 2 | 3 | 5 | 7)).count();
+        let vehicles = dets
+            .iter()
+            .filter(|d| matches!(d.class_id, 2 | 3 | 5 | 7))
+            .count();
         let count = persons + vehicles;
 
         let zone = if count > 0 { zone_sensitivity } else { 0.0 };
@@ -83,7 +96,13 @@ impl RiskEngine {
         let beh = if count == 0 {
             0.0
         } else {
-            let base = if count == 1 { 0.3 } else if count <= 3 { 0.6 } else { 0.8 };
+            let base = if count == 1 {
+                0.3
+            } else if count <= 3 {
+                0.6
+            } else {
+                0.8
+            };
             let p_boost = postures
                 .values()
                 .map(|p| p.risk_weight() as f64)

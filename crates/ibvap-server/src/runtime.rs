@@ -151,14 +151,20 @@ impl RuntimeHub {
             Some(models_dir.join("yolo26m.onnx")),
         ];
         let Some(weights_path) = candidates.into_iter().flatten().find(|p| p.is_file()) else {
-            println!("ibvap-server: no primary ONNX weights found in {}; running API/relay mode", models_dir.display());
+            println!(
+                "ibvap-server: no primary ONNX weights found in {}; running API/relay mode",
+                models_dir.display()
+            );
             return;
         };
 
         let det = match Detector::load_batch_with_fallback(&weights_path, batch, preferred) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("ibvap-server: failed loading detector {}: {e}", weights_path.display());
+                eprintln!(
+                    "ibvap-server: failed loading detector {}: {e}",
+                    weights_path.display()
+                );
                 return;
             }
         };
@@ -227,7 +233,8 @@ impl RuntimeHub {
         // Alert sinks forwarder thread (Webhook, Syslog CEF, MQTT, Telegram, Local Audio).
         let sinks = build_sinks(Some(&cfg));
         if !sinks.is_empty() {
-            let mut states: Vec<SinkRunnerState> = sinks.into_iter().map(SinkRunnerState::new).collect();
+            let mut states: Vec<SinkRunnerState> =
+                sinks.into_iter().map(SinkRunnerState::new).collect();
             let stop_f = self.forwarder_stop.clone();
             let store_f = shared_store;
             std::thread::Builder::new()
@@ -287,8 +294,17 @@ impl RuntimeHub {
     }
 
     fn spawn_stream_worker(self: &Arc<Self>, cam_id: i64, s: &Value) {
-        let url = s.get("url").and_then(|v| v.as_str()).unwrap_or("ws").trim().to_string();
-        let decode_fps = s.get("decode_fps").and_then(|v| v.as_f64()).unwrap_or(24.0).clamp(1.0, 60.0);
+        let url = s
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ws")
+            .trim()
+            .to_string();
+        let decode_fps = s
+            .get("decode_fps")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(24.0)
+            .clamp(1.0, 60.0);
         let interval = Duration::from_millis((1000.0 / decode_fps).round() as u64);
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -342,7 +358,9 @@ impl RuntimeHub {
             || lower.starts_with("region:")
         {
             "screen"
-        } else if lower.is_empty() || matches!(lower.as_str(), "ws" | "phone" | "mobile" | "browser") {
+        } else if lower.is_empty()
+            || matches!(lower.as_str(), "ws" | "phone" | "mobile" | "browser")
+        {
             "phone"
         } else if lower.starts_with("webcam:") || url.chars().all(|c| c.is_ascii_digit()) {
             "webcam"
@@ -378,7 +396,11 @@ impl RuntimeHub {
                 } else if kind_c == "screen" {
                     Box::new(ScreenSource::new(cam_id, &url))
                 } else if kind_c == "webcam" {
-                    let idx = url.strip_prefix("webcam:").unwrap_or(&url).parse().unwrap_or(0);
+                    let idx = url
+                        .strip_prefix("webcam:")
+                        .unwrap_or(&url)
+                        .parse()
+                        .unwrap_or(0);
                     Box::new(MediaFoundationSource::open_webcam(cam_id, idx))
                 } else {
                     Box::new(MediaFoundationSource::open_file(cam_id, &url, true))
@@ -387,7 +409,13 @@ impl RuntimeHub {
                     let frame = src.next_frame();
                     let got_frame = frame.is_some();
                     if let Some(f) = frame {
-                        Self::maybe_encode_h264(&hub, &mut enc, cam_id, &f.image, seq * interval.as_millis() as u64);
+                        Self::maybe_encode_h264(
+                            &hub,
+                            &mut enc,
+                            cam_id,
+                            &f.image,
+                            seq * interval.as_millis() as u64,
+                        );
                         seq += 1;
                         hub.push_frame(cam_id, f.seq, f.image);
                     }
@@ -535,7 +563,10 @@ impl RuntimeHub {
                         println!("ibvap-server: detector swapped to {name}");
                     }
                     Err(e) => {
-                        eprintln!("ibvap-server: detector swap failed for {}: {e}", target.display());
+                        eprintln!(
+                            "ibvap-server: detector swap failed for {}: {e}",
+                            target.display()
+                        );
                         *err.lock().unwrap() = Some(e);
                     }
                 }
@@ -673,7 +704,11 @@ impl RuntimeHub {
         out
     }
 
-    pub fn clips_recorder_list(&self, cam_id: Option<i64>, limit: usize) -> Vec<ibvap_core::IncidentClip> {
+    pub fn clips_recorder_list(
+        &self,
+        cam_id: Option<i64>,
+        limit: usize,
+    ) -> Vec<ibvap_core::IncidentClip> {
         ibvap_logic::clips::list_clips(&self.clips_dir, cam_id, limit)
     }
 

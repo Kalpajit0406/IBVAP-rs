@@ -106,7 +106,11 @@ pub fn media_kind(url: &str) -> &'static str {
             "youtube-nocookie.com",
             "www.youtube-nocookie.com",
         ];
-        return if yt.contains(&host) { "youtube" } else { "http" };
+        return if yt.contains(&host) {
+            "youtube"
+        } else {
+            "http"
+        };
     }
     if u.starts_with("rtsp://") || u.starts_with("rtsps://") {
         return "rtsp";
@@ -153,7 +157,9 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
         let live_out = live_snap.get(&cid_num);
         let phone_st = s.runtime.phone_hub.stats(cid_num);
         let rtsp_st = s.runtime.rtsp_stats_for(cid_num);
-        let cm = metrics.as_ref().and_then(|m| m.camera_metrics.get(&cid_num));
+        let cm = metrics
+            .as_ref()
+            .and_then(|m| m.camera_metrics.get(&cid_num));
         let frames_rx = phone_st
             .frames_in
             .max(rtsp_st.as_ref().map(|x| x.frames_decoded).unwrap_or(0))
@@ -349,10 +355,14 @@ pub async fn devices(State(s): State<AppState>) -> Json<Value> {
         let cid = r["cam_id"].as_i64().unwrap_or(0);
         let st = s.runtime.phone_hub.stats(cid);
         let rtsp = s.runtime.rtsp_stats_for(cid);
-        let live = live_snap.contains_key(&cid) || st.connected || rtsp.as_ref().is_some_and(|x| x.frames_decoded > 0);
+        let live = live_snap.contains_key(&cid)
+            || st.connected
+            || rtsp.as_ref().is_some_and(|x| x.frames_decoded > 0);
         r["connected"] = json!(live);
         r["socket_open"] = json!(st.socket_open);
-        r["frames_received"] = json!(st.frames_in.max(rtsp.as_ref().map(|x| x.frames_decoded).unwrap_or(0)));
+        r["frames_received"] = json!(st
+            .frames_in
+            .max(rtsp.as_ref().map(|x| x.frames_decoded).unwrap_or(0)));
         r["state"] = json!(if live { "live" } else { "offline" });
     }
     Json(json!({"count": rows.len(), "devices": rows}))
@@ -402,7 +412,9 @@ fn registry_entries(g: &Inner) -> Map<String, Value> {
         _ => vec![],
     };
     for e in entries {
-        let Some(name) = e.get("name").and_then(|v| v.as_str()) else { continue };
+        let Some(name) = e.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
         out.insert(
             name.to_string(),
             json!({
@@ -459,7 +471,10 @@ pub async fn models(State(s): State<AppState>) -> Json<Value> {
             p.insert("name".into(), json!(name));
             p.insert(
                 "label".into(),
-                json!(v.get("label").and_then(|x| x.as_str()).unwrap_or(name.as_str())),
+                json!(v
+                    .get("label")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(name.as_str())),
             );
             // Config profiles in the Python app use `det_weights`; older
             // fixtures use `weights`. Expose both as `weights` for activation.
@@ -474,15 +489,24 @@ pub async fn models(State(s): State<AppState>) -> Json<Value> {
             p.insert("ref".into(), json!(entry.is_some()));
             p.insert(
                 "delta".into(),
-                entry.and_then(|e| e.get("delta")).cloned().unwrap_or(Value::Null),
+                entry
+                    .and_then(|e| e.get("delta"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
             );
             p.insert(
                 "base_mAP".into(),
-                entry.and_then(|e| e.get("base_mAP")).cloned().unwrap_or(Value::Null),
+                entry
+                    .and_then(|e| e.get("base_mAP"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
             );
             p.insert(
                 "ft_mAP".into(),
-                entry.and_then(|e| e.get("ft_mAP")).cloned().unwrap_or(Value::Null),
+                entry
+                    .and_then(|e| e.get("ft_mAP"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
             );
             p.insert(
                 "kind".into(),
@@ -514,14 +538,22 @@ pub async fn models(State(s): State<AppState>) -> Json<Value> {
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     for dir in [g.models_dir.clone(), PathBuf::from(".")] {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
-            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+            let ext = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .unwrap_or("")
+                .to_lowercase();
             if !matches!(ext.as_str(), "pt" | "engine" | "onnx") {
                 continue;
             }
-            let Some(name) = p.file_name().and_then(|x| x.to_str()) else { continue };
+            let Some(name) = p.file_name().and_then(|x| x.to_str()) else {
+                continue;
+            };
             if !seen.insert(name.to_string()) {
                 continue;
             }
@@ -556,9 +588,11 @@ pub async fn switch_model(
     Json(b): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     let mut g = s.inner.lock().unwrap();
-    let max_batch = g.cfg(
-        &["model", "max_batch"],
-    ).and_then(|v| v.as_u64()).unwrap_or(8).max(1) as usize;
+    let max_batch = g
+        .cfg(&["model", "max_batch"])
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8)
+        .max(1) as usize;
     if b.get("weights_ref").is_some() {
         let wref = b.get("weights_ref").and_then(|v| v.as_str()).unwrap_or("");
         let reg = registry_entries(&g);
@@ -566,13 +600,21 @@ pub async fn switch_model(
             return bad(format!("Unknown weights_ref '{wref}'"));
         };
         let Some(raw) = entry.get("weights").and_then(|v| v.as_str()) else {
-            return bad(format!("weights_ref '{wref}' has no weights path in registry.json"));
+            return bad(format!(
+                "weights_ref '{wref}' has no weights path in registry.json"
+            ));
         };
         let wpath = resolve_model_path(&g, raw);
         if !wpath.is_file() {
-            return bad(format!("weights file not found for weights_ref '{wref}': {}", wpath.display()));
+            return bad(format!(
+                "weights file not found for weights_ref '{wref}': {}",
+                wpath.display()
+            ));
         }
-        match s.runtime.swap_detector(wpath.clone(), max_batch, Some(wref.to_string())) {
+        match s
+            .runtime
+            .swap_detector(wpath.clone(), max_batch, Some(wref.to_string()))
+        {
             Ok(()) => {
                 g.switch_target = Some(wref.to_string());
                 (
@@ -583,7 +625,11 @@ pub async fn switch_model(
             Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e}))),
         }
     } else if b.get("weights").is_some() {
-        let weights = b.get("weights").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let weights = b
+            .get("weights")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
         if weights.is_empty() {
             return bad("weights must be a non-empty path");
         }
@@ -601,12 +647,17 @@ pub async fn switch_model(
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| stem(weights));
-        match s.runtime.swap_detector(wpath, max_batch, Some(name.clone())) {
+        match s
+            .runtime
+            .swap_detector(wpath, max_batch, Some(name.clone()))
+        {
             Ok(()) => {
                 g.switch_target = Some(weights.to_string());
                 (
                     StatusCode::ACCEPTED,
-                    Json(json!({"queued": name, "weights": weights, "pose_weights": pose, "switching": true})),
+                    Json(
+                        json!({"queued": name, "weights": weights, "pose_weights": pose, "switching": true}),
+                    ),
                 )
             }
             Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e}))),
@@ -644,13 +695,22 @@ pub async fn switch_model(
             ));
         }
         let Some(raw) = matched_weight else {
-            return bad(format!("profile '{profile}' has no weights configured in model_profiles"));
+            return bad(format!(
+                "profile '{profile}' has no weights configured in model_profiles"
+            ));
         };
         let wpath = resolve_model_path(&g, &raw);
         if !wpath.is_file() {
-            return bad(format!("weights file not found for profile '{profile}': {}", wpath.display()));
+            return bad(format!(
+                "weights file not found for profile '{profile}': {}",
+                wpath.display()
+            ));
         }
-        match s.runtime.swap_detector(wpath, matched_batch.unwrap_or(max_batch), Some(profile.clone())) {
+        match s.runtime.swap_detector(
+            wpath,
+            matched_batch.unwrap_or(max_batch),
+            Some(profile.clone()),
+        ) {
             Ok(()) => {
                 g.switch_target = Some(profile.clone());
                 (
@@ -733,7 +793,12 @@ pub async fn post_fences(
     g.fences.fences = parsed.clone();
     let text = match serde_json::to_string_pretty(&g.fences) {
         Ok(t) => t,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        }
     };
     if let Err(e) = atomic_write(&g.fences_path, &text) {
         return (
@@ -815,19 +880,41 @@ pub async fn ack_event(
         Ok(Json(v)) => v,
         Err(_) => return bad("operator is required"),
     };
-    let operator = b.get("operator").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let operator = b
+        .get("operator")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if operator.is_empty() {
         return bad("operator is required");
     }
-    let note = b.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let note = b
+        .get("note")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let g = s.inner.lock().unwrap();
     let Some(st) = g.store.as_ref() else {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "unknown event"})));
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "unknown event"})),
+        );
     };
     let row = match st.ack(&id, &operator, &note) {
         Ok(Some(r)) => r,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "unknown event"}))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "unknown event"})),
+            )
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        }
     };
     let already = row
         .get("ack_hash")
@@ -865,9 +952,24 @@ fn csv_field(s: &str) -> String {
 }
 
 const CSV_COLS: &[&str] = &[
-    "event_id", "ts_utc", "site_id", "post_name", "cam_id", "cam_name", "lat", "lon",
-    "severity", "category", "score", "persons", "vehicles", "ev_hash", "acked_at",
-    "acked_by", "ack_note", "details",
+    "event_id",
+    "ts_utc",
+    "site_id",
+    "post_name",
+    "cam_id",
+    "cam_name",
+    "lat",
+    "lon",
+    "severity",
+    "category",
+    "score",
+    "persons",
+    "vehicles",
+    "ev_hash",
+    "acked_at",
+    "acked_by",
+    "ack_note",
+    "details",
 ];
 
 fn cell(v: &Value, col: &str) -> String {
@@ -950,7 +1052,10 @@ pub async fn events_stream(
                             .unwrap_or_default()
                             .into_iter()
                             .filter(|r| {
-                                cursor.as_ref().map(|c| r["event_id"].as_str() != Some(c.as_str())).unwrap_or(true)
+                                cursor
+                                    .as_ref()
+                                    .map(|c| r["event_id"].as_str() != Some(c.as_str()))
+                                    .unwrap_or(true)
                             })
                             .collect()
                     }
@@ -1028,9 +1133,14 @@ fn is_ws(url: &str) -> bool {
 
 fn stream_public(g: &Inner, s: &Value) -> Value {
     let id = s.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-    let raw = s.get("url").and_then(|v| v.as_str()).unwrap_or("ws").to_string();
+    let raw = s
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ws")
+        .to_string();
     let ws = is_ws(&raw);
-    let ip = crate::runtime::effective_lan_ip(&g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1"));
+    let ip =
+        crate::runtime::effective_lan_ip(&g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1"));
     let https_port = g.https_port;
     json!({
         "id": id,
@@ -1079,7 +1189,10 @@ fn save_streams(g: &Inner) -> std::io::Result<()> {
     if let Some(parent) = g.streams_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&tmp, serde_json::to_string_pretty(&json!({"streams": g.streams})).unwrap_or_default())?;
+    std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(&json!({"streams": g.streams})).unwrap_or_default(),
+    )?;
     std::fs::rename(&tmp, &g.streams_path)
 }
 
@@ -1134,7 +1247,8 @@ fn upsert_stream(
     });
     let cam_id = match forced_id.or_else(|| {
         payload.get("id").and_then(|v| {
-            v.as_i64().or_else(|| v.as_str().and_then(|x| x.trim().parse::<i64>().ok()))
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|x| x.trim().parse::<i64>().ok()))
         })
     }) {
         Some(id) => id,
@@ -1152,15 +1266,17 @@ fn upsert_stream(
         }
     };
     payload["id"] = json!(cam_id);
-    let base = existing.clone().unwrap_or_else(|| json!({
-        "id": cam_id,
-        "name": cam_label(cam_id),
-        "url": "ws",
-        "zone_sensitivity": 0.6,
-        "transport": "tcp",
-        "decode_fps": 15.0,
-        "enabled": true,
-    }));
+    let base = existing.clone().unwrap_or_else(|| {
+        json!({
+            "id": cam_id,
+            "name": cam_label(cam_id),
+            "url": "ws",
+            "zone_sensitivity": 0.6,
+            "transport": "tcp",
+            "decode_fps": 15.0,
+            "enabled": true,
+        })
+    });
     let entry = json!({
         "id": cam_id,
         "name": payload.get("name").cloned().unwrap_or_else(|| base["name"].clone()),
@@ -1177,9 +1293,11 @@ fn upsert_stream(
             dst.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
-    g.streams.retain(|x| x.get("id").and_then(|v| v.as_i64()) != Some(cam_id));
+    g.streams
+        .retain(|x| x.get("id").and_then(|v| v.as_i64()) != Some(cam_id));
     g.streams.push(merged.clone());
-    g.streams.sort_by_key(|x| x.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
+    g.streams
+        .sort_by_key(|x| x.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
     if let Err(e) = save_streams(&g) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1204,7 +1322,8 @@ pub async fn delete_stream(
     let mut g = s.inner.lock().unwrap();
     let before = g.streams.len();
     if let Some(id) = parsed_id {
-        g.streams.retain(|x| x.get("id").and_then(|v| v.as_i64()) != Some(id));
+        g.streams
+            .retain(|x| x.get("id").and_then(|v| v.as_i64()) != Some(id));
         if let Some(mains) = g.layout.get_mut("mains").and_then(|m| m.as_array_mut()) {
             mains.retain(|m| m.as_i64() != Some(id));
         }
@@ -1220,11 +1339,17 @@ pub async fn delete_stream(
             Json(json!({"error": format!("{cam_id} does not exist")})),
         );
     }
-    (StatusCode::ACCEPTED, Json(json!({"deleted": parsed_id, "configured": configured})))
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"deleted": parsed_id, "configured": configured})),
+    )
 }
 
 fn pullable(url: &str) -> bool {
-    matches!(stream_type(url), "rtsp" | "http" | "youtube" | "file" | "webcam" | "screen")
+    matches!(
+        stream_type(url),
+        "rtsp" | "http" | "youtube" | "file" | "webcam" | "screen"
+    )
 }
 
 pub async fn reconnect(
@@ -1265,7 +1390,8 @@ async fn probe_media_frames(url: String) -> Result<(u32, u32), String> {
     #[cfg(windows)]
     {
         let joined = tokio::task::spawn_blocking(move || {
-            let mut src = ibvap_capture::webcam_file::MediaFoundationSource::open_file(0, &url, false);
+            let mut src =
+                ibvap_capture::webcam_file::MediaFoundationSource::open_file(0, &url, false);
             match src.next_frame() {
                 Some(f) => Ok((f.image.width(), f.image.height())),
                 None => {
@@ -1301,7 +1427,10 @@ pub async fn streams_probe(
         .unwrap_or_default();
     let u = url.trim();
     if u.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "URL is required"})));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "URL is required"})),
+        );
     }
     let lower = u.to_ascii_lowercase();
     if is_ws(u)
@@ -1329,7 +1458,8 @@ pub async fn streams_probe(
         let t0 = Instant::now();
         let timeout_s = {
             let g = s.inner.lock().unwrap();
-            g.cfg_f64(&["youtube", "resolve_timeout_s"], 20.0).clamp(1.0, 300.0)
+            g.cfg_f64(&["youtube", "resolve_timeout_s"], 20.0)
+                .clamp(1.0, 300.0)
         };
         let target = u.to_string();
         let probed = tokio::time::timeout(
@@ -1349,7 +1479,11 @@ pub async fn streams_probe(
                 let secs = (p.duration.max(0.0) as i64) % 60;
                 let note = format!(
                     "{} - {}{}",
-                    if title.is_empty() { "YouTube" } else { title.as_str() },
+                    if title.is_empty() {
+                        "YouTube"
+                    } else {
+                        title.as_str()
+                    },
                     quality,
                     if p.is_live {
                         " LIVE".to_string()
@@ -1413,11 +1547,8 @@ pub async fn streams_probe(
     if is_file || is_http {
         let t0 = Instant::now();
         let target = u.to_string();
-        let probed = tokio::time::timeout(
-            Duration::from_millis(6000),
-            probe_media_frames(target),
-        )
-        .await;
+        let probed =
+            tokio::time::timeout(Duration::from_millis(6000), probe_media_frames(target)).await;
         let codec = if is_file { "file" } else { "http" };
         return match probed {
             Ok(Ok((w, h))) => {
@@ -1467,7 +1598,8 @@ pub async fn streams_discover(State(_s): State<AppState>) -> Json<Value> {
 
 pub async fn mobile_info(State(s): State<AppState>) -> Json<Value> {
     let g = s.inner.lock().unwrap();
-    let lan_ip = crate::runtime::effective_lan_ip(&g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1"));
+    let lan_ip =
+        crate::runtime::effective_lan_ip(&g.cfg_str(&["cctv", "ingest", "lan_ip"], "127.0.0.1"));
     let http_port = g.http_port;
     let slots: Vec<Value> = g
         .streams
@@ -1494,10 +1626,7 @@ pub async fn mobile_info(State(s): State<AppState>) -> Json<Value> {
     }))
 }
 
-pub async fn layout(
-    State(s): State<AppState>,
-    Json(b): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+pub async fn layout(State(s): State<AppState>, Json(b): Json<Value>) -> (StatusCode, Json<Value>) {
     let mode = b.get("mode").and_then(|v| v.as_str()).unwrap_or("");
     if !matches!(mode, "grid" | "focus") {
         return bad("mode: grid|focus");
@@ -1550,7 +1679,9 @@ pub fn pool_items(pool: &std::path::Path) -> Vec<Value> {
     let mut order: Vec<String> = Vec::new();
     let mut by_id: HashMap<String, Value> = HashMap::new();
     for row in read_jsonl(&pool.join("manifest.jsonl")) {
-        let Some(id) = row.get("id").and_then(|v| v.as_str()).map(str::to_string) else { continue };
+        let Some(id) = row.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+            continue;
+        };
         if !by_id.contains_key(&id) {
             order.push(id.clone());
         }
@@ -1565,8 +1696,12 @@ pub fn pool_items(pool: &std::path::Path) -> Vec<Value> {
     }
     // Verdict replay: last valid verdict per id wins, corrected boxes applied.
     for row in read_jsonl(&pool.join("verdicts.jsonl")) {
-        let Some(id) = row.get("id").and_then(|v| v.as_str()) else { continue };
-        let Some(verdict) = row.get("verdict").and_then(|v| v.as_str()) else { continue };
+        let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(verdict) = row.get("verdict").and_then(|v| v.as_str()) else {
+            continue;
+        };
         if !matches!(verdict, "keep" | "drop" | "background") {
             continue;
         }
@@ -1583,12 +1718,16 @@ pub fn pool_items(pool: &std::path::Path) -> Vec<Value> {
             }
         }
     }
-    order.into_iter().filter_map(|id| by_id.remove(&id)).map(|mut it| {
-        if it.get("verdict").is_none() {
-            it["verdict"] = json!("pending");
-        }
-        it
-    }).collect()
+    order
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .map(|mut it| {
+            if it.get("verdict").is_none() {
+                it["verdict"] = json!("pending");
+            }
+            it
+        })
+        .collect()
 }
 
 pub async fn learn_pool(
@@ -1622,7 +1761,9 @@ pub async fn learn_pool(
 fn valid_item_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 pub async fn learn_review(
@@ -1634,10 +1775,16 @@ pub async fn learn_review(
         return bad("learning disabled");
     }
     let Ok(Json(b)) = body else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"errors": ["body must be a JSON object"]})));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"errors": ["body must be a JSON object"]})),
+        );
     };
     let Some(obj) = b.as_object() else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"errors": ["body must be a JSON object"]})));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"errors": ["body must be a JSON object"]})),
+        );
     };
     let mut errs: Vec<String> = Vec::new();
     let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1653,22 +1800,42 @@ pub async fn learn_review(
         Some(Value::Array(a)) => {
             let mut ok = true;
             for (i, bx) in a.iter().enumerate() {
-                let Some(bo) = bx.as_object() else { ok = false; break };
-                let cls_ok = bo.get("cls").map(|c| c.is_i64() || c.is_u64() || c.as_f64().map(|f| f.fract() == 0.0).unwrap_or(false)).unwrap_or(false);
+                let Some(bo) = bx.as_object() else {
+                    ok = false;
+                    break;
+                };
+                let cls_ok = bo
+                    .get("cls")
+                    .map(|c| {
+                        c.is_i64()
+                            || c.is_u64()
+                            || c.as_f64().map(|f| f.fract() == 0.0).unwrap_or(false)
+                    })
+                    .unwrap_or(false);
                 let xy_ok = bo
                     .get("xywhn")
                     .and_then(|x| x.as_array())
                     .map(|arr| {
                         arr.len() == 4
-                            && arr.iter().all(|v| v.as_f64().map(|f| (0.0..=1.0).contains(&f)).unwrap_or(false))
+                            && arr.iter().all(|v| {
+                                v.as_f64()
+                                    .map(|f| (0.0..=1.0).contains(&f))
+                                    .unwrap_or(false)
+                            })
                     })
                     .unwrap_or(false);
                 if !(cls_ok && xy_ok) {
-                    errs.push(format!("boxes[{i}]: must be {{cls: int, xywhn: [4 numbers in 0..1]}}"));
+                    errs.push(format!(
+                        "boxes[{i}]: must be {{cls: int, xywhn: [4 numbers in 0..1]}}"
+                    ));
                     ok = false;
                 }
             }
-            if ok { Value::Array(a.clone()) } else { Value::Null }
+            if ok {
+                Value::Array(a.clone())
+            } else {
+                Value::Null
+            }
         }
         Some(_) => {
             errs.push("boxes must be null or a list".into());
@@ -1697,7 +1864,10 @@ pub async fn learn_review(
             Json(json!({"error": format!("could not write verdict: {e}")})),
         );
     }
-    (StatusCode::ACCEPTED, Json(json!({"reviewed": id, "verdict": verdict})))
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"reviewed": id, "verdict": verdict})),
+    )
 }
 
 pub async fn learn_calibration(
@@ -1723,7 +1893,9 @@ pub async fn learn_calibration(
     if let Some(v) = b.get("cam_id") {
         if !v.is_null() {
             let ok = v.as_i64().is_some()
-                || v.as_str().map(|s| s.trim().parse::<i64>().is_ok()).unwrap_or(false);
+                || v.as_str()
+                    .map(|s| s.trim().parse::<i64>().is_ok())
+                    .unwrap_or(false);
             if !ok {
                 errs.push("cam_id: int or null".into());
             }
@@ -1740,15 +1912,15 @@ pub async fn learn_calibration(
     let person_delta = b.get("person_delta").and_then(|v| v.as_f64());
     let vehicle_delta = b.get("vehicle_delta").and_then(|v| v.as_f64());
     drop(g);
-    match s.runtime.calibrate(action, cam_id, person_delta, vehicle_delta) {
+    match s
+        .runtime
+        .calibrate(action, cam_id, person_delta, vehicle_delta)
+    {
         Ok(()) => (
             StatusCode::ACCEPTED,
             Json(json!({"queued": action, "cam_id": cam_id, "applied": true})),
         ),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": e})),
-        ),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e}))),
     }
 }
 
@@ -1833,7 +2005,14 @@ fn build_retrain_flags(
         return flags;
     }
     if mode == "anpr" {
-        flags.push(if anpr_target == "ocr" { "--ocr" } else { "--detector" }.into());
+        flags.push(
+            if anpr_target == "ocr" {
+                "--ocr"
+            } else {
+                "--detector"
+            }
+            .into(),
+        );
     }
     if dry_run {
         flags.push("--dry-run".into());
@@ -1877,12 +2056,23 @@ fn parse_train_result_line(line: &str) -> Option<Value> {
 /// Merge parsed RESULT fields into `last_train` without overwriting fields
 /// owned by the server (state, timestamps, exit code, log tail).
 fn merge_train_result(dst: &mut Map<String, Value>, parsed: &Value) {
-    let Some(src) = parsed.as_object() else { return };
+    let Some(src) = parsed.as_object() else {
+        return;
+    };
     for (k, v) in src {
         if !matches!(
             k.as_str(),
-            "state" | "mode" | "script" | "flags" | "started_at" | "started"
-                | "finished" | "finished_at" | "exit_code" | "log_tail" | "result"
+            "state"
+                | "mode"
+                | "script"
+                | "flags"
+                | "started_at"
+                | "started"
+                | "finished"
+                | "finished_at"
+                | "exit_code"
+                | "log_tail"
+                | "result"
         ) {
             dst.insert(k.clone(), v.clone());
         }

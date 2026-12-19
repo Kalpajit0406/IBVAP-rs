@@ -31,10 +31,21 @@ fn ccw(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
 
 fn side_of_line(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> i8 {
     let cross = ccw(a, b, p);
-    if cross > 1e-9 { 1 } else if cross < -1e-9 { -1 } else { 0 }
+    if cross > 1e-9 {
+        1
+    } else if cross < -1e-9 {
+        -1
+    } else {
+        0
+    }
 }
 
-pub fn crossing_dir(prev: [f64; 2], curr: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Option<&'static str> {
+pub fn crossing_dir(
+    prev: [f64; 2],
+    curr: [f64; 2],
+    a: [f64; 2],
+    b: [f64; 2],
+) -> Option<&'static str> {
     let s0 = side_of_line(a, b, prev);
     let s1 = side_of_line(a, b, curr);
     if s0 == 0 || s1 == 0 || s0 == s1 {
@@ -61,7 +72,10 @@ fn label_direction(fence: &Fence, dirn: &str) -> String {
 
 /// Check if fence is armed at local time (`now_s` epoch seconds).
 pub fn fence_armed_at(fence: &Fence, now_s: f64) -> bool {
-    if fence.armed_from.is_empty() || fence.armed_to.is_empty() || fence.armed_from == fence.armed_to {
+    if fence.armed_from.is_empty()
+        || fence.armed_to.is_empty()
+        || fence.armed_from == fence.armed_to
+    {
         return true;
     }
     let parse_hhmm = |s: &str| -> Option<i32> {
@@ -70,7 +84,8 @@ pub fn fence_armed_at(fence: &Fence, now_s: f64) -> bool {
         let m: i32 = mm.parse().ok()?;
         Some(h * 60 + m)
     };
-    let (Some(start), Some(end)) = (parse_hhmm(&fence.armed_from), parse_hhmm(&fence.armed_to)) else {
+    let (Some(start), Some(end)) = (parse_hhmm(&fence.armed_from), parse_hhmm(&fence.armed_to))
+    else {
         return true;
     };
     let now_m = local_minutes_of_day(now_s);
@@ -133,7 +148,9 @@ impl Default for GeoFenceEngine {
 impl GeoFenceEngine {
     pub fn from_config(cfg: Option<&Config>) -> Self {
         Self {
-            enabled: cfg.map(|c| c.bool_path(&["geofence", "enabled"], true)).unwrap_or(true),
+            enabled: cfg
+                .map(|c| c.bool_path(&["geofence", "enabled"], true))
+                .unwrap_or(true),
             reentry_cooldown_passes: cfg
                 .map(|c| c.usize_path(&["geofence", "reentry_cooldown_passes"], 8) as u64)
                 .unwrap_or(8)
@@ -202,7 +219,10 @@ impl GeoFenceEngine {
             let is_person = d.class_id == 0;
             let is_vehicle = matches!(d.class_id, 2 | 3 | 5 | 7);
 
-            for f in fences.iter().filter(|f| f.cam_id == cam_id && f.enabled && fence_armed_at(f, now_s)) {
+            for f in fences
+                .iter()
+                .filter(|f| f.cam_id == cam_id && f.enabled && fence_armed_at(f, now_s))
+            {
                 if !target_matches(f, d) {
                     continue;
                 }
@@ -231,7 +251,10 @@ impl GeoFenceEngine {
                                 elapsed_s: 0.0,
                                 leader_track: -1,
                             });
-                        } else if f.loiter_after_s > 0.0 && !zp.loiter_fired && (now_s - zp.entered_at) >= f.loiter_after_s {
+                        } else if f.loiter_after_s > 0.0
+                            && !zp.loiter_fired
+                            && (now_s - zp.entered_at) >= f.loiter_after_s
+                        {
                             zp.loiter_fired = true;
                             breaches.push(Breach {
                                 cam_id,
@@ -269,7 +292,9 @@ impl GeoFenceEngine {
                             break;
                         }
                     }
-                    let Some(raw_dir) = crossed_dirn else { continue };
+                    let Some(raw_dir) = crossed_dirn else {
+                        continue;
+                    };
                     if f.direction != "both" && f.direction != raw_dir {
                         continue;
                     }
@@ -326,9 +351,12 @@ impl GeoFenceEngine {
             }
         }
 
-        self.track_seen.retain(|&(c, t), _| c != cam_id || live_tids.contains(&t));
-        self.prev_gp.retain(|&(c, t), _| c != cam_id || live_tids.contains(&t));
-        self.zone_state.retain(|(c, _, t), _| *c != cam_id || live_tids.contains(t));
+        self.track_seen
+            .retain(|&(c, t), _| c != cam_id || live_tids.contains(&t));
+        self.prev_gp
+            .retain(|&(c, t), _| c != cam_id || live_tids.contains(&t));
+        self.zone_state
+            .retain(|(c, _, t), _| *c != cam_id || live_tids.contains(t));
         self.active_dwelling = self.zone_state.values().filter(|z| z.inside).count();
         breaches
     }
@@ -360,13 +388,47 @@ mod tests {
             track_id: Some(7),
         };
         // min_track_passes = 3
-        assert!(eng.evaluate(0, std::slice::from_ref(&f), std::slice::from_ref(&det), 1280.0, 720.0, 10.0).is_empty());
-        assert!(eng.evaluate(0, std::slice::from_ref(&f), std::slice::from_ref(&det), 1280.0, 720.0, 10.5).is_empty());
-        let b1 = eng.evaluate(0, std::slice::from_ref(&f), std::slice::from_ref(&det), 1280.0, 720.0, 11.0);
+        assert!(eng
+            .evaluate(
+                0,
+                std::slice::from_ref(&f),
+                std::slice::from_ref(&det),
+                1280.0,
+                720.0,
+                10.0
+            )
+            .is_empty());
+        assert!(eng
+            .evaluate(
+                0,
+                std::slice::from_ref(&f),
+                std::slice::from_ref(&det),
+                1280.0,
+                720.0,
+                10.5
+            )
+            .is_empty());
+        let b1 = eng.evaluate(
+            0,
+            std::slice::from_ref(&f),
+            std::slice::from_ref(&det),
+            1280.0,
+            720.0,
+            11.0,
+        );
         assert_eq!(b1.len(), 1);
         assert_eq!(b1[0].event, "breach");
         // Staying inside before 5s does not refire
-        assert!(eng.evaluate(0, std::slice::from_ref(&f), std::slice::from_ref(&det), 1280.0, 720.0, 14.0).is_empty());
+        assert!(eng
+            .evaluate(
+                0,
+                std::slice::from_ref(&f),
+                std::slice::from_ref(&det),
+                1280.0,
+                720.0,
+                14.0
+            )
+            .is_empty());
         // Past loiter_after_s fires loiter once
         let b2 = eng.evaluate(0, &[f], &[det], 1280.0, 720.0, 17.0);
         assert_eq!(b2.len(), 1);

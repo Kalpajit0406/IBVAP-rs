@@ -128,7 +128,10 @@ fn map_bbox(bbox: [f32; 4], sx: f32, sy: f32) -> [i32; 4] {
 /// inference frame size onto the overlay region size.
 pub fn build_scene(input: &SceneInput<'_>) -> Scene {
     let mut scene = Scene::default();
-    let (iw, ih) = (input.inference_size.0.max(1) as f32, input.inference_size.1.max(1) as f32);
+    let (iw, ih) = (
+        input.inference_size.0.max(1) as f32,
+        input.inference_size.1.max(1) as f32,
+    );
     let (ow, oh) = input.overlay_size;
     let sx = ow as f32 / iw;
     let sy = oh as f32 / ih;
@@ -147,9 +150,20 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
     // Trails: normalised ground points.
     for tr in input.trails {
         for pair in tr.points.windows(2) {
-            let a = ((pair[0][0] * ow as f32).round() as i32, (pair[0][1] * oh as f32).round() as i32);
-            let b = ((pair[1][0] * ow as f32).round() as i32, (pair[1][1] * oh as f32).round() as i32);
-            scene.lines.push(LineItem { a, b, color: C_TRAIL, thickness: 2 });
+            let a = (
+                (pair[0][0] * ow as f32).round() as i32,
+                (pair[0][1] * oh as f32).round() as i32,
+            );
+            let b = (
+                (pair[1][0] * ow as f32).round() as i32,
+                (pair[1][1] * oh as f32).round() as i32,
+            );
+            scene.lines.push(LineItem {
+                a,
+                b,
+                color: C_TRAIL,
+                thickness: 2,
+            });
         }
     }
 
@@ -168,7 +182,11 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
         };
         let color = if armed { C_ALERT } else { base };
         let rect = map_bbox(det.bbox, sx, sy);
-        scene.rects.push(RectItem { rect, color, thickness: 2 });
+        scene.rects.push(RectItem {
+            rect,
+            color,
+            thickness: 2,
+        });
         let post = input
             .postures
             .get(&tid)
@@ -212,7 +230,11 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
         }
         for j in &kp {
             if j[2] > 0.25 {
-                scene.dots.push(DotItem { at: px(j[0], j[1]), radius: 3, color });
+                scene.dots.push(DotItem {
+                    at: px(j[0], j[1]),
+                    radius: 3,
+                    color,
+                });
             }
         }
         if alert {
@@ -259,7 +281,11 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
             continue;
         }
         let rect = map_bbox(p.bbox, sx, sy);
-        scene.rects.push(RectItem { rect, color: C_PLATE, thickness: 2 });
+        scene.rects.push(RectItem {
+            rect,
+            color: C_PLATE,
+            thickness: 2,
+        });
         scene.labels.push(LabelItem {
             at: (rect[0].max(0), (rect[1] - 18).max(0)),
             text: format!("{} ({:.0}%)", p.text.trim(), p.conf * 100.0),
@@ -314,7 +340,13 @@ mod tests {
     use super::*;
 
     fn det(class_id: i64, label: &str, bbox: [f32; 4], track_id: Option<i64>) -> Detection {
-        Detection { class_id, label: label.into(), conf: 0.9, bbox, track_id }
+        Detection {
+            class_id,
+            label: label.into(),
+            conf: 0.9,
+            bbox,
+            track_id,
+        }
     }
 
     fn weapon(person_track: i64, confirmed: bool) -> WeaponHit {
@@ -327,7 +359,11 @@ mod tests {
         }
     }
 
-    fn base_scene(dets: &[Detection], postures: &HashMap<i64, PostureFlags>, weapons: &[WeaponHit]) -> Scene {
+    fn base_scene(
+        dets: &[Detection],
+        postures: &HashMap<i64, PostureFlags>,
+        weapons: &[WeaponHit],
+    ) -> Scene {
         build_scene(&SceneInput {
             detections: dets,
             trails: &[],
@@ -342,7 +378,11 @@ mod tests {
 
     #[test]
     fn maps_pixels_between_inference_and_overlay_scale() {
-        let s = base_scene(&[det(0, "person", [100.0, 50.0, 200.0, 150.0], Some(3))], &HashMap::new(), &[]);
+        let s = base_scene(
+            &[det(0, "person", [100.0, 50.0, 200.0, 150.0], Some(3))],
+            &HashMap::new(),
+            &[],
+        );
         assert_eq!(s.rects.len(), 1);
         assert_eq!(s.rects[0].rect, [200, 100, 400, 300]);
         assert_eq!(s.rects[0].color, C_PERSON);
@@ -365,7 +405,10 @@ mod tests {
         assert_eq!(by_rect(120).color, C_VEHICLE);
         assert_eq!(by_rect(400).color, C_OBJECT);
         assert_eq!(by_rect(600).color, C_ALERT, "armed track's box turns red");
-        assert!(s.labels.iter().any(|l| l.text.contains("#4 person") && l.text.contains("[GUN]")));
+        assert!(s
+            .labels
+            .iter()
+            .any(|l| l.text.contains("#4 person") && l.text.contains("[GUN]")));
         // Confirmed weapon, no posture anomaly -> "GUN DETECTED".
         let banner = s.banner.as_ref().expect("banner for confirmed weapon");
         assert_eq!(banner.text, "GUN DETECTED");
@@ -374,9 +417,17 @@ mod tests {
 
     #[test]
     fn unconfirmed_weapon_has_no_banner_and_anomaly_with_weapon_is_armed_threat() {
-        let s = base_scene(&[det(0, "person", [10.0, 10.0, 50.0, 90.0], Some(1))], &HashMap::new(), &[weapon(1, false)]);
+        let s = base_scene(
+            &[det(0, "person", [10.0, 10.0, 50.0, 90.0], Some(1))],
+            &HashMap::new(),
+            &[weapon(1, false)],
+        );
         assert!(s.banner.is_none());
-        let w = s.rects.iter().find(|r| r.rect == [20, 40, 60, 80]).expect("weapon box");
+        let w = s
+            .rects
+            .iter()
+            .find(|r| r.rect == [20, 40, 60, 80])
+            .expect("weapon box");
         assert_eq!(w.thickness, 2);
         assert_eq!(w.color, C_ALERT);
         // No [GUN] tag on an unconfirmed hit.
@@ -395,10 +446,22 @@ mod tests {
                 chest_aim: true,
             },
         );
-        let s = base_scene(&[det(0, "person", [10.0, 10.0, 50.0, 90.0], Some(1))], &post, &[weapon(1, true)]);
-        assert_eq!(s.banner.as_ref().unwrap().text, "ARMED THREAT \u{2014} GUN DETECTED");
+        let s = base_scene(
+            &[det(0, "person", [10.0, 10.0, 50.0, 90.0], Some(1))],
+            &post,
+            &[weapon(1, true)],
+        );
+        assert_eq!(
+            s.banner.as_ref().unwrap().text,
+            "ARMED THREAT \u{2014} GUN DETECTED"
+        );
         assert!(s.labels.iter().any(|l| l.text.contains("[GUN]")));
-        assert!(s.rects.iter().any(|r| r.thickness == 4 && r.color == C_ALERT), "confirmed weapon frame is thick");
+        assert!(
+            s.rects
+                .iter()
+                .any(|r| r.thickness == 4 && r.color == C_ALERT),
+            "confirmed weapon frame is thick"
+        );
     }
 
     #[test]
@@ -423,29 +486,59 @@ mod tests {
         let s = base_scene(&[], &post, &[]);
         // Visible edges: (0,1) and (0,5) only; scale x2.
         assert_eq!(s.lines.len(), 2, "{:?}", s.lines);
-        assert!(s.lines.iter().all(|l| l.color == C_SKELETON && l.thickness == 2));
-        assert!(s.lines.contains(&LineItem { a: (200, 200), b: (220, 180), color: C_SKELETON, thickness: 2 }));
-        assert!(s.lines.contains(&LineItem { a: (200, 200), b: (180, 300), color: C_SKELETON, thickness: 2 }));
+        assert!(s
+            .lines
+            .iter()
+            .all(|l| l.color == C_SKELETON && l.thickness == 2));
+        assert!(s.lines.contains(&LineItem {
+            a: (200, 200),
+            b: (220, 180),
+            color: C_SKELETON,
+            thickness: 2
+        }));
+        assert!(s.lines.contains(&LineItem {
+            a: (200, 200),
+            b: (180, 300),
+            color: C_SKELETON,
+            thickness: 2
+        }));
         // Dots for the 3 confident joints only.
         assert_eq!(s.dots.len(), 3);
-        assert!(s.dots.iter().all(|d| d.radius == 3 && d.color == C_SKELETON));
+        assert!(s
+            .dots
+            .iter()
+            .all(|d| d.radius == 3 && d.color == C_SKELETON));
         assert!(s.labels.is_empty(), "no posture label for a normal posture");
 
         flags.lying = true;
         post.insert(7, flags);
         let s = base_scene(&[], &post, &[]);
-        assert!(s.lines.iter().all(|l| l.color == C_ALERT), "anomalous posture skeleton turns red");
+        assert!(
+            s.lines.iter().all(|l| l.color == C_ALERT),
+            "anomalous posture skeleton turns red"
+        );
         assert!(s.dots.iter().all(|d| d.color == C_ALERT));
-        let lbl = s.labels.iter().find(|l| l.text.to_ascii_lowercase().contains("lying")).expect("posture label");
+        let lbl = s
+            .labels
+            .iter()
+            .find(|l| l.text.to_ascii_lowercase().contains("lying"))
+            .expect("posture label");
         assert_eq!(lbl.color, C_ALERT);
         // Top-most confident joint is kp[1] at (110, 90) -> overlay (220, 180);
         // the label sits 20 px above it.
-        assert_eq!(lbl.at, (220, 160), "label sits above the top-most confident joint");
+        assert_eq!(
+            lbl.at,
+            (220, 160),
+            "label sits above the top-most confident joint"
+        );
     }
 
     #[test]
     fn plates_trails_hud_and_hint() {
-        let trail = TrackTrail { track_id: 1, points: vec![[0.0, 1.0], [0.5, 0.5], [1.0, 1.0]] };
+        let trail = TrackTrail {
+            track_id: 1,
+            points: vec![[0.0, 1.0], [0.5, 0.5], [1.0, 1.0]],
+        };
         let plate = PlateReading {
             text: "ka01ab1234".into(),
             conf: 0.91,
@@ -457,7 +550,10 @@ mod tests {
             reads: 2,
             confirmed: true,
         };
-        let empty_plate = PlateReading { text: "  ".into(), ..plate.clone() };
+        let empty_plate = PlateReading {
+            text: "  ".into(),
+            ..plate.clone()
+        };
         let s = build_scene(&SceneInput {
             detections: &[],
             trails: &[trail],
@@ -475,15 +571,32 @@ mod tests {
         assert_eq!(s.lines[1].b, (1280, 720));
         assert!(s.lines.iter().all(|l| l.color == C_TRAIL));
         // Plate: scaled box, cyan, one label (blank plate ignored).
-        assert_eq!(s.rects, vec![RectItem { rect: [100, 200, 300, 260], color: C_PLATE, thickness: 2 }]);
-        let pl = s.labels.iter().find(|l| l.text.contains("ka01ab1234")).unwrap();
+        assert_eq!(
+            s.rects,
+            vec![RectItem {
+                rect: [100, 200, 300, 260],
+                color: C_PLATE,
+                thickness: 2
+            }]
+        );
+        let pl = s
+            .labels
+            .iter()
+            .find(|l| l.text.contains("ka01ab1234"))
+            .unwrap();
         assert!(pl.text.contains("91%"));
         assert_eq!(pl.at, (100, 182));
         assert_eq!(pl.color, C_PLATE);
-        assert_eq!(s.labels.iter().filter(|l| l.text.contains("91%")).count(), 1);
+        assert_eq!(
+            s.labels.iter().filter(|l| l.text.contains("91%")).count(),
+            1
+        );
         // HUD + hint.
         let hud = s.hud.as_ref().unwrap();
-        assert_eq!((hud.at, hud.text.as_str(), hud.bg), ((8, 8), "IBVAP overlay", Some(C_HUD_BG)));
+        assert_eq!(
+            (hud.at, hud.text.as_str(), hud.bg),
+            ((8, 8), "IBVAP overlay", Some(C_HUD_BG))
+        );
         let hint = s.hint.as_ref().unwrap();
         assert_eq!(hint.at, (8, 720 - 26));
         assert!(hint.text.contains("Esc"));

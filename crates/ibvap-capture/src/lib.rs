@@ -1,11 +1,14 @@
-
 //! Frame sources. RTSP (retina + openh264) is in `rtsp`; this crate ships the
 //! trait, a synthetic source (server MJPEG + tests), a JPEG-directory
 //! source, MJPEG multipart encoding, and RTSP credential redaction
 //! (rtsp_capture.redact parity).
 
 #[derive(Debug, Clone)]
-pub struct Frame { pub cam_id: i64, pub seq: u64, pub image: image::RgbImage }
+pub struct Frame {
+    pub cam_id: i64,
+    pub seq: u64,
+    pub image: image::RgbImage,
+}
 
 pub trait FrameSource {
     fn next_frame(&mut self) -> Option<Frame>;
@@ -17,9 +20,21 @@ pub trait FrameSource {
 
 /// Deterministic synthetic camera: gradient + moving box. Used so the
 /// server MJPEG path is real end-to-end before RTSP lands.
-pub struct SyntheticSource { pub cam_id: i64, seq: u64, pub w: u32, pub h: u32 }
+pub struct SyntheticSource {
+    pub cam_id: i64,
+    seq: u64,
+    pub w: u32,
+    pub h: u32,
+}
 impl SyntheticSource {
-    pub fn new(cam_id: i64) -> Self { Self { cam_id, seq: 0, w: 640, h: 360 } }
+    pub fn new(cam_id: i64) -> Self {
+        Self {
+            cam_id,
+            seq: 0,
+            w: 640,
+            h: 360,
+        }
+    }
 }
 impl FrameSource for SyntheticSource {
     fn next_frame(&mut self) -> Option<Frame> {
@@ -28,35 +43,66 @@ impl FrameSource for SyntheticSource {
             *p = image::Rgb([(x * 255 / self.w) as u8, (y * 255 / self.h) as u8, 64]);
         }
         let bx = ((self.seq * 7) % (self.w as u64 - 80)) as u32;
-        for y in 120..240 { for x in bx..bx + 60 {
-            img.put_pixel(x, y, image::Rgb([255, 255, 255]));
-        }}
+        for y in 120..240 {
+            for x in bx..bx + 60 {
+                img.put_pixel(x, y, image::Rgb([255, 255, 255]));
+            }
+        }
         self.seq += 1;
-        Some(Frame { cam_id: self.cam_id, seq: self.seq, image: img })
+        Some(Frame {
+            cam_id: self.cam_id,
+            seq: self.seq,
+            image: img,
+        })
     }
 }
 
 /// Directory of JPEGs as a camera (golden-set replay without ffmpeg).
-pub struct JpegDirSource { pub cam_id: i64, files: Vec<std::path::PathBuf>, idx: usize, seq: u64 }
+pub struct JpegDirSource {
+    pub cam_id: i64,
+    files: Vec<std::path::PathBuf>,
+    idx: usize,
+    seq: u64,
+}
 impl JpegDirSource {
     pub fn new(cam_id: i64, dir: &std::path::Path) -> std::io::Result<Self> {
         let mut files: Vec<_> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().map(|e| e == "jpg" || e == "jpeg").unwrap_or(false))
+            .filter(|p| {
+                p.extension()
+                    .map(|e| e == "jpg" || e == "jpeg")
+                    .unwrap_or(false)
+            })
             .collect();
         files.sort();
-        Ok(Self { cam_id, files, idx: 0, seq: 0 })
+        Ok(Self {
+            cam_id,
+            files,
+            idx: 0,
+            seq: 0,
+        })
     }
-    pub fn len(&self) -> usize { self.files.len() }
-    pub fn is_empty(&self) -> bool { self.files.is_empty() }
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
 }
 impl FrameSource for JpegDirSource {
     fn next_frame(&mut self) -> Option<Frame> {
-        if self.files.is_empty() { return None; }
+        if self.files.is_empty() {
+            return None;
+        }
         let path = &self.files[self.idx % self.files.len()];
-        self.idx += 1; self.seq += 1;
+        self.idx += 1;
+        self.seq += 1;
         let img = image::open(path).ok()?.to_rgb8();
-        Some(Frame { cam_id: self.cam_id, seq: self.seq, image: img })
+        Some(Frame {
+            cam_id: self.cam_id,
+            seq: self.seq,
+            image: img,
+        })
     }
 }
 
@@ -69,7 +115,11 @@ pub fn encode_jpeg(img: &image::RgbImage, quality: u8) -> Vec<u8> {
 
 /// One MJPEG multipart chunk (boundary "frame", as Python server emits).
 pub fn mjpeg_chunk(jpeg: &[u8]) -> Vec<u8> {
-    let mut out = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len()).into_bytes();
+    let mut out = format!(
+        "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        jpeg.len()
+    )
+    .into_bytes();
     out.extend_from_slice(jpeg);
     out.extend_from_slice(b"\r\n");
     out
@@ -102,9 +152,14 @@ mod tests {
     }
     #[test]
     fn redaction() {
-        assert_eq!(redact_url("rtsp://admin:s3cret@192.168.1.9:554/stream"),
-                   "rtsp://***@192.168.1.9:554/stream");
-        assert_eq!(redact_url("rtsp://192.168.1.9/stream"), "rtsp://192.168.1.9/stream");
+        assert_eq!(
+            redact_url("rtsp://admin:s3cret@192.168.1.9:554/stream"),
+            "rtsp://***@192.168.1.9:554/stream"
+        );
+        assert_eq!(
+            redact_url("rtsp://192.168.1.9/stream"),
+            "rtsp://192.168.1.9/stream"
+        );
     }
 }
 

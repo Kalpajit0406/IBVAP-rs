@@ -63,10 +63,18 @@ impl PoseEstimator {
         cfg: Option<&Config>,
         preferred: Provider,
     ) -> Result<Self, InferError> {
-        let imgsz = cfg.map(|c| c.usize_path(&["pose", "imgsz"], 256) as u32).unwrap_or(256);
-        let kp_conf = cfg.map(|c| c.f64_path(&["pose", "kp_conf"], 0.5) as f32).unwrap_or(0.5);
-        let max_batch = cfg.map(|c| c.usize_path(&["pose", "max_batch"], 24)).unwrap_or(24).max(1);
-        let (env, session, actual) = build_ort_session_with_fallback(weights, preferred, max_batch, imgsz)?;
+        let imgsz = cfg
+            .map(|c| c.usize_path(&["pose", "imgsz"], 256) as u32)
+            .unwrap_or(256);
+        let kp_conf = cfg
+            .map(|c| c.f64_path(&["pose", "kp_conf"], 0.5) as f32)
+            .unwrap_or(0.5);
+        let max_batch = cfg
+            .map(|c| c.usize_path(&["pose", "max_batch"], 24))
+            .unwrap_or(24)
+            .max(1);
+        let (env, session, actual) =
+            build_ort_session_with_fallback(weights, preferred, max_batch, imgsz)?;
         let plane = 3 * imgsz as usize * imgsz as usize;
         Ok(Self {
             _env: env,
@@ -105,7 +113,8 @@ impl PoseEstimator {
                     meta.push(None);
                     continue;
                 }
-                let crop = image::imageops::crop_imm(*frame, cx1, cy1, cx2 - cx1, cy2 - cy1).to_image();
+                let crop =
+                    image::imageops::crop_imm(*frame, cx1, cy1, cx2 - cx1, cy2 - cy1).to_image();
                 let (cw, ch) = crop.dimensions();
                 let plan = ResizePlan::new(cw, ch, s, s);
                 plan.stretch_into_nchw(&crop, &mut self.tensor_buf[idx * plane..(idx + 1) * plane]);
@@ -135,8 +144,12 @@ impl PoseEstimator {
             match dims.as_slice() {
                 [b, k, 57] => {
                     for (idx, m) in meta.iter().enumerate() {
-                        let Some((cam_id, tid, ox, oy, sx, sy)) = *m else { continue };
-                        if idx >= *b { break; }
+                        let Some((cam_id, tid, ox, oy, sx, sy)) = *m else {
+                            continue;
+                        };
+                        if idx >= *b {
+                            break;
+                        }
                         let slice = &data[idx * k * 57..(idx + 1) * k * 57];
                         // Pick highest-confidence person detection in this crop.
                         let mut best_row: Option<&[f32]> = None;
@@ -208,7 +221,10 @@ impl Default for PoseClassifier {
 
 impl PoseClassifier {
     pub fn from_config(cfg: Option<&Config>) -> Self {
-        let f = |k: &str, d: f32| cfg.map(|c| c.f64_path(&["pose", k], d as f64) as f32).unwrap_or(d);
+        let f = |k: &str, d: f32| {
+            cfg.map(|c| c.f64_path(&["pose", k], d as f64) as f32)
+                .unwrap_or(d)
+        };
         let u = |k: &str, d: usize| cfg.map(|c| c.usize_path(&["pose", k], d)).unwrap_or(d);
         let b = |k: &str, d: bool| cfg.map(|c| c.bool_path(&["pose", k], d)).unwrap_or(d);
         Self {
@@ -248,7 +264,15 @@ impl PoseClassifier {
             (n, 0, active || n >= self.hold_frames)
         } else {
             let n = off + 1;
-            (0, n, if n > self.release_frames { false } else { active })
+            (
+                0,
+                n,
+                if n > self.release_frames {
+                    false
+                } else {
+                    active
+                },
+            )
         };
         states.insert(name, (on2, off2, active2));
         active2
@@ -262,7 +286,11 @@ impl PoseClassifier {
             ..Default::default()
         };
         let pt = |i: usize| -> Option<(f32, f32)> {
-            if kp[i][2] > 0.0 { Some((kp[i][0], kp[i][1])) } else { None }
+            if kp[i][2] > 0.0 {
+                Some((kp[i][0], kp[i][1]))
+            } else {
+                None
+            }
         };
         let mid = |a: usize, b: usize| -> Option<(f32, f32)> {
             match (pt(a), pt(b)) {
@@ -283,7 +311,8 @@ impl PoseClassifier {
         };
         let kp_w = (max_x - min_x).max(0.0);
         let kp_h = (max_y - min_y).max(0.0);
-        let reliable = visible.len() >= self.min_visible_kp && kp_w.max(kp_h) >= self.min_skeleton_px;
+        let reliable =
+            visible.len() >= self.min_visible_kp && kp_w.max(kp_h) >= self.min_skeleton_px;
 
         let shoulders = mid(L_SHLDR, R_SHLDR);
         let hips = mid(L_HIP, R_HIP);
@@ -319,7 +348,9 @@ impl PoseClassifier {
         // Rule 2: Crouching
         let mut raw_crouch = false;
         let ankles: Vec<(f32, f32)> = [pt(L_ANKLE), pt(R_ANKLE)].into_iter().flatten().collect();
-        let both_legs = [L_HIP, R_HIP, L_KNEE, R_KNEE].iter().all(|&j| pt(j).is_some());
+        let both_legs = [L_HIP, R_HIP, L_KNEE, R_KNEE]
+            .iter()
+            .all(|&j| pt(j).is_some());
         if reliable && !flags.lying {
             if let (Some(t), Some(k), Some(s), Some(h)) = (torso, knees, shoulders, hips) {
                 let knee_drop = k.1 - h.1;
@@ -335,7 +366,9 @@ impl PoseClassifier {
                     && ankles.iter().all(|a| a.1 > k.1 + 0.25 * t)
                     && knee_drop < self.crouch_knee_ratio * t;
                 let compressed = baseline
-                    .map(|bl| t < bl * self.crouch_hip_ratio && knee_drop < self.crouch_knee_soft * bl)
+                    .map(|bl| {
+                        t < bl * self.crouch_hip_ratio && knee_drop < self.crouch_knee_soft * bl
+                    })
                     .unwrap_or(false);
                 raw_crouch = folded || compressed;
             }
@@ -354,7 +387,8 @@ impl PoseClassifier {
                     hist.push_back((n.0 - s.0) / sw);
                     if hist.len() >= (self.scan_window / 2).max(4) {
                         let mean = hist.iter().sum::<f32>() / hist.len() as f32;
-                        let var = hist.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / hist.len() as f32;
+                        let var = hist.iter().map(|v| (v - mean).powi(2)).sum::<f32>()
+                            / hist.len() as f32;
                         raw_scan = var.sqrt() > self.scan_std_ratio;
                     }
                 }
@@ -369,7 +403,11 @@ impl PoseClassifier {
             let margin = self.arms_up_margin * scale;
             let up_l = matches!((l_wrist, l_shldr), (Some(w), Some(s)) if w.1 < s.1 - margin);
             let up_r = matches!((r_wrist, r_shldr), (Some(w), Some(s)) if w.1 < s.1 - margin);
-            raw_arms = if self.arms_up_both { up_l && up_r } else { up_l || up_r };
+            raw_arms = if self.arms_up_both {
+                up_l && up_r
+            } else {
+                up_l || up_r
+            };
         }
         flags.arms_up = self.settle(key, "arms_up", raw_arms);
 
@@ -398,13 +436,19 @@ impl PoseClassifier {
                     && rw.0 <= sh_xmax + m;
                 let off_thighs = lw.1 < hip_y - body_h * self.aim_wrist_above_hip
                     && rw.1 < hip_y - body_h * self.aim_wrist_above_hip;
-                let elbows: Vec<(f32, f32)> = [pt(L_ELBOW), pt(R_ELBOW)].into_iter().flatten().collect();
+                let elbows: Vec<(f32, f32)> =
+                    [pt(L_ELBOW), pt(R_ELBOW)].into_iter().flatten().collect();
                 let arms_engaged = if elbows.is_empty() {
                     true
                 } else {
                     elbows.iter().any(|e| e.1 <= sh_y + body_h * 0.55)
                 };
-                raw_aim = in_band && wrists_level && wrists_close && wrists_centred && off_thighs && arms_engaged;
+                raw_aim = in_band
+                    && wrists_level
+                    && wrists_close
+                    && wrists_centred
+                    && off_thighs
+                    && arms_engaged;
             }
         }
         let streak = if raw_aim {
@@ -418,10 +462,14 @@ impl PoseClassifier {
     }
 
     pub fn flush_missing(&mut self, cam_id: i64, live_tracks: &HashSet<i64>) {
-        self.yaw_history.retain(|&(c, t), _| c != cam_id || live_tracks.contains(&t));
-        self.height_baseline.retain(|&(c, t), _| c != cam_id || live_tracks.contains(&t));
-        self.aim_streak.retain(|&(c, t), _| c != cam_id || live_tracks.contains(&t));
-        self.debounce.retain(|&(c, t), _| c != cam_id || live_tracks.contains(&t));
+        self.yaw_history
+            .retain(|&(c, t), _| c != cam_id || live_tracks.contains(&t));
+        self.height_baseline
+            .retain(|&(c, t), _| c != cam_id || live_tracks.contains(&t));
+        self.aim_streak
+            .retain(|&(c, t), _| c != cam_id || live_tracks.contains(&t));
+        self.debounce
+            .retain(|&(c, t), _| c != cam_id || live_tracks.contains(&t));
     }
 }
 

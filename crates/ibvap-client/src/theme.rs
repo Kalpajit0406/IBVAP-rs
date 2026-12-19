@@ -123,9 +123,10 @@ fn install_fonts(ctx: &egui::Context) {
 
     let mut mono = Vec::new();
     if let Some(bytes) = system_font("consola.ttf") {
-        fonts
-            .font_data
-            .insert("ibvap-consola".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            "ibvap-consola".into(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
         mono.push("ibvap-consola".to_string());
     }
     mono.extend(default_mono.iter().cloned());
@@ -222,12 +223,14 @@ pub fn apply(ctx: &egui::Context) {
     style
         .text_styles
         .insert(TextStyle::Button, FontId::new(12.0, bold_family()));
-    style
-        .text_styles
-        .insert(TextStyle::Small, FontId::new(11.0, FontFamily::Proportional));
-    style
-        .text_styles
-        .insert(TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace));
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new(11.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(12.0, FontFamily::Monospace),
+    );
     ctx.set_style(style);
 }
 
@@ -301,8 +304,8 @@ pub fn panel<R>(
         .corner_radius(CornerRadius::same(RADIUS))
         .show(ui, |ui| {
             ui.set_width((width - 2.0).max(0.0));
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
+            let (rect, _) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::hover());
             let p = ui.painter();
             p.rect_filled(rect, 0.0, SURFACE_ALT);
             p.rect_filled(
@@ -442,11 +445,7 @@ pub fn seg(ui: &mut Ui, label: &str, on: bool, accent: Color32) -> Response {
         .size(10.5)
         .color(if on { Color32::BLACK } else { MUTED });
     let btn = egui::Button::new(text)
-        .fill(if on {
-            accent
-        } else {
-            Color32::TRANSPARENT
-        })
+        .fill(if on { accent } else { Color32::TRANSPARENT })
         .stroke(if on {
             Stroke::NONE
         } else {

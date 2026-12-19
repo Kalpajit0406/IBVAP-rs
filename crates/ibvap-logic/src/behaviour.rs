@@ -114,7 +114,13 @@ impl BehaviourEngine {
     }
 
     /// Evaluate on inferred detection passes only (never carried-forward extrapolated frames).
-    pub fn evaluate(&mut self, cam_id: i64, dets: &[Detection], frame_h: f32, t: f64) -> Vec<BehaviourEvent> {
+    pub fn evaluate(
+        &mut self,
+        cam_id: i64,
+        dets: &[Detection],
+        frame_h: f32,
+        t: f64,
+    ) -> Vec<BehaviourEvent> {
         if !self.enabled {
             return Vec::new();
         }
@@ -129,12 +135,15 @@ impl BehaviourEngine {
             if h <= 1.0 || (frame_h > 0.0 && h < self.min_h_frac * frame_h) {
                 continue;
             }
-            let tr = self.tracks.entry((cam_id, tid)).or_insert_with(|| TrackHist {
-                armed: true,
-                alerted_at: -1e9,
-                running_until: -1e9,
-                ..Default::default()
-            });
+            let tr = self
+                .tracks
+                .entry((cam_id, tid))
+                .or_insert_with(|| TrackHist {
+                    armed: true,
+                    alerted_at: -1e9,
+                    running_until: -1e9,
+                    ..Default::default()
+                });
             tr.seen += 1;
             tr.last_t = t;
             people.push((tid, (d.bbox[0] + d.bbox[2]) * 0.5, d.bbox[3], h));
@@ -150,7 +159,12 @@ impl BehaviourEngine {
         out
     }
 
-    fn eval_running(&mut self, cam_id: i64, t: f64, people: &[(i64, f32, f32, f32)]) -> Vec<BehaviourEvent> {
+    fn eval_running(
+        &mut self,
+        cam_id: i64,
+        t: f64,
+        people: &[(i64, f32, f32, f32)],
+    ) -> Vec<BehaviourEvent> {
         let mut out = Vec::new();
         for &(tid, x, y, h) in people {
             let tr = self.tracks.get_mut(&(cam_id, tid)).unwrap();
@@ -166,7 +180,11 @@ impl BehaviourEngine {
                 }
             }
             tr.samples.push_back((t, x, y, h));
-            while tr.samples.front().is_some_and(|&(t0, _, _, _)| t - t0 > self.run_window) {
+            while tr
+                .samples
+                .front()
+                .is_some_and(|&(t0, _, _, _)| t - t0 > self.run_window)
+            {
                 tr.samples.pop_front();
             }
             let span = tr.samples.front().map(|s| t - s.0).unwrap_or(0.0);
@@ -246,15 +264,25 @@ impl BehaviourEngine {
         for (i, &(tid, _, _, _)) in mature.iter().enumerate() {
             comps.entry(find(&mut parent, i)).or_default().insert(tid);
         }
-        comps.into_values().filter(|c| c.len() >= self.grp_min).collect()
+        comps
+            .into_values()
+            .filter(|c| c.len() >= self.grp_min)
+            .collect()
     }
 
-    fn eval_grouping(&mut self, cam_id: i64, t: f64, people: &[(i64, f32, f32, f32)]) -> Vec<BehaviourEvent> {
+    fn eval_grouping(
+        &mut self,
+        cam_id: i64,
+        t: f64,
+        people: &[(i64, f32, f32, f32)],
+    ) -> Vec<BehaviourEvent> {
         let mature: Vec<_> = people
             .iter()
             .copied()
             .filter(|&(tid, _, _, _)| {
-                self.tracks.get(&(cam_id, tid)).is_some_and(|tr| tr.seen >= self.min_passes)
+                self.tracks
+                    .get(&(cam_id, tid))
+                    .is_some_and(|tr| tr.seen >= self.min_passes)
             })
             .collect();
         let mut unmatched = self.components(&mature);
@@ -325,7 +353,9 @@ impl BehaviourEngine {
     pub fn prune(&mut self, cam_id: i64, live_tracks: &HashSet<i64>) {
         let now = self.now_by_cam.get(&cam_id).copied();
         self.tracks.retain(|&(c, tid), tr| {
-            c != cam_id || live_tracks.contains(&tid) || now.is_none_or(|t| t - tr.last_t <= self.track_grace_s)
+            c != cam_id
+                || live_tracks.contains(&tid)
+                || now.is_none_or(|t| t - tr.last_t <= self.track_grace_s)
         });
     }
 

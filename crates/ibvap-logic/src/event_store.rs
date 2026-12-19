@@ -29,7 +29,10 @@ const DDL: &str = "CREATE TABLE IF NOT EXISTS events (
 )";
 
 fn now_s() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 fn random_u80() -> u128 {
@@ -42,7 +45,13 @@ fn random_u80() -> u128 {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut h = Sha256::new();
-    h.update(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).to_le_bytes());
+    h.update(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+            .to_le_bytes(),
+    );
     h.update(std::process::id().to_le_bytes());
     h.update(n.to_le_bytes());
     h.update((&n as *const u64 as usize).to_le_bytes());
@@ -63,7 +72,10 @@ pub fn new_event_id() -> String {
     } else {
         let mut r = mono.1 + 1;
         let mut m = mono.0;
-        if r >= (1u128 << 80) { m += 1; r = random_u80(); }
+        if r >= (1u128 << 80) {
+            m += 1;
+            r = random_u80();
+        }
         *mono = (m, r);
         *mono
     };
@@ -83,7 +95,10 @@ pub fn iso_utc(ts: f64) -> String {
     // the sub-millisecond digits entirely and rounds the ms the wrong way.
     let mut secs = ts.floor() as i64;
     let mut micros = ((ts - ts.floor()) * 1_000_000.0).round() as i64;
-    if micros >= 1_000_000 { secs += 1; micros -= 1_000_000; }
+    if micros >= 1_000_000 {
+        secs += 1;
+        micros -= 1_000_000;
+    }
     let ms = (micros / 1000).rem_euclid(1000);
     let (y, mo, d, h, mi, s) = civil_from_unix(secs);
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}+00:00")
@@ -103,7 +118,14 @@ fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+    (
+        y,
+        m,
+        d,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
 }
 
 fn cell_to_json(v: rusqlite::types::Value) -> Value {
@@ -120,12 +142,18 @@ fn cell_to_json(v: rusqlite::types::Value) -> Value {
 fn row_to_json(row: &rusqlite::Row<'_>, cols: &[String]) -> Value {
     let mut m = serde_json::Map::new();
     for (i, name) in cols.iter().enumerate() {
-        let v = row.get::<_, rusqlite::types::Value>(i).map(cell_to_json).unwrap_or(Value::Null);
+        let v = row
+            .get::<_, rusqlite::types::Value>(i)
+            .map(cell_to_json)
+            .unwrap_or(Value::Null);
         m.insert(name.clone(), v);
     }
     let mut obj = Value::Object(m);
     // details is a JSON string column in SQLite; the API returns it decoded.
-    let decoded = obj.get("details").and_then(|d| d.as_str()).and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let decoded = obj
+        .get("details")
+        .and_then(|d| d.as_str())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
     obj["details"] = decoded.unwrap_or_else(|| json!({}));
     obj
 }
@@ -154,7 +182,9 @@ pub struct Query {
 impl EventStore {
     pub fn open(path: &str, site: Option<&Value>) -> rusqlite::Result<Self> {
         if let Some(parent) = std::path::Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
         }
         let conn = Connection::open(path)?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -166,10 +196,21 @@ impl EventStore {
             rows.filter_map(|r| r.ok()).collect()
         };
         for (col, typ) in [
-            ("event_id", "TEXT"), ("ts_utc", "TEXT"), ("severity", "TEXT"), ("category", "TEXT"),
-            ("site_id", "TEXT"), ("post_name", "TEXT"), ("cam_name", "TEXT"), ("lat", "REAL"),
-            ("lon", "REAL"), ("acked_at", "REAL"), ("acked_by", "TEXT"), ("ack_note", "TEXT"),
-            ("ack_hash", "TEXT"), ("schema_version", "INTEGER"), ("producer", "TEXT"),
+            ("event_id", "TEXT"),
+            ("ts_utc", "TEXT"),
+            ("severity", "TEXT"),
+            ("category", "TEXT"),
+            ("site_id", "TEXT"),
+            ("post_name", "TEXT"),
+            ("cam_name", "TEXT"),
+            ("lat", "REAL"),
+            ("lon", "REAL"),
+            ("acked_at", "REAL"),
+            ("acked_by", "TEXT"),
+            ("ack_note", "TEXT"),
+            ("ack_hash", "TEXT"),
+            ("schema_version", "INTEGER"),
+            ("producer", "TEXT"),
         ] {
             if !have.iter().any(|c| c == col) {
                 conn.execute_batch(&format!("ALTER TABLE events ADD COLUMN {col} {typ}"))?;
@@ -178,9 +219,17 @@ impl EventStore {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS ix_events_ts ON events(ts);
              CREATE INDEX IF NOT EXISTS ix_events_unsynced ON events(synced) WHERE synced = 0;
-             CREATE INDEX IF NOT EXISTS ix_events_event_id ON events(event_id);")?;
-        let name = |k: &str| site.and_then(|s| s.get(k)).and_then(|v| v.as_str()).map(str::to_string);
-        let producer = format!("ibvap@{}", std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into()));
+             CREATE INDEX IF NOT EXISTS ix_events_event_id ON events(event_id);",
+        )?;
+        let name = |k: &str| {
+            site.and_then(|s| s.get(k))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let producer = format!(
+            "ibvap@{}",
+            std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into())
+        );
         Ok(Self {
             conn: Mutex::new(conn),
             site_id: name("site_id"),
@@ -191,11 +240,25 @@ impl EventStore {
 
     /// Record one event. Returns its ULID `event_id` (Python `EventStore.log`).
     #[allow(clippy::too_many_arguments)]
-    pub fn log(&self, cam_id: i64, severity: &str, score: f64, persons: i64, vehicles: i64,
-               details: &Value, ev_hash: Option<&str>, category: &str) -> rusqlite::Result<String> {
+    pub fn log(
+        &self,
+        cam_id: i64,
+        severity: &str,
+        score: f64,
+        persons: i64,
+        vehicles: i64,
+        details: &Value,
+        ev_hash: Option<&str>,
+        category: &str,
+    ) -> rusqlite::Result<String> {
         let eid = new_event_id();
         let ts = now_s();
-        let legacy = match category { "intrusion" => "Breach", "posture" => "Posture", "plate" => "Plate", _ => severity };
+        let legacy = match category {
+            "intrusion" => "Breach",
+            "posture" => "Posture",
+            "plate" => "Plate",
+            _ => severity,
+        };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO events (event_id, ts, ts_utc, cam_id, cam_name, lat, lon, site_id, post_name,
@@ -221,34 +284,75 @@ impl EventStore {
         let mut sql = String::from("SELECT * FROM events");
         let mut where_: Vec<String> = Vec::new();
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        if let Some(c) = q.cam_id { where_.push("cam_id = ?".into()); args.push(Box::new(c)); }
-        if let Some(v) = q.level.as_ref().filter(|s| !s.is_empty()) { where_.push("level = ?".into()); args.push(Box::new(v.clone())); }
-        if let Some(v) = q.severity.as_ref().filter(|s| !s.is_empty()) { where_.push("severity = ?".into()); args.push(Box::new(v.clone())); }
-        if let Some(v) = q.category.as_ref().filter(|s| !s.is_empty()) { where_.push("category = ?".into()); args.push(Box::new(v.clone())); }
-        if let Some(v) = q.since { where_.push("ts >= ?".into()); args.push(Box::new(v)); }
-        if let Some(v) = q.until { where_.push("ts <= ?".into()); args.push(Box::new(v)); }
+        if let Some(c) = q.cam_id {
+            where_.push("cam_id = ?".into());
+            args.push(Box::new(c));
+        }
+        if let Some(v) = q.level.as_ref().filter(|s| !s.is_empty()) {
+            where_.push("level = ?".into());
+            args.push(Box::new(v.clone()));
+        }
+        if let Some(v) = q.severity.as_ref().filter(|s| !s.is_empty()) {
+            where_.push("severity = ?".into());
+            args.push(Box::new(v.clone()));
+        }
+        if let Some(v) = q.category.as_ref().filter(|s| !s.is_empty()) {
+            where_.push("category = ?".into());
+            args.push(Box::new(v.clone()));
+        }
+        if let Some(v) = q.since {
+            where_.push("ts >= ?".into());
+            args.push(Box::new(v));
+        }
+        if let Some(v) = q.until {
+            where_.push("ts <= ?".into());
+            args.push(Box::new(v));
+        }
         let mut asc = q.ascending;
         if let Some(v) = q.since_id.as_ref().filter(|s| !s.is_empty()) {
-            where_.push("event_id > ?".into()); args.push(Box::new(v.clone())); asc = true;
+            where_.push("event_id > ?".into());
+            args.push(Box::new(v.clone()));
+            asc = true;
         }
-        if !where_.is_empty() { sql.push_str(" WHERE "); sql.push_str(&where_.join(" AND ")); }
-        sql.push_str(if asc { " ORDER BY event_id ASC LIMIT ?" } else { " ORDER BY event_id DESC LIMIT ?" });
+        if !where_.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&where_.join(" AND "));
+        }
+        sql.push_str(if asc {
+            " ORDER BY event_id ASC LIMIT ?"
+        } else {
+            " ORDER BY event_id DESC LIMIT ?"
+        });
         args.push(Box::new(limit));
-        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref() as &dyn rusqlite::ToSql).collect();
+        let refs: Vec<&dyn rusqlite::ToSql> = args
+            .iter()
+            .map(|b| b.as_ref() as &dyn rusqlite::ToSql)
+            .collect();
         self.select(&sql, &refs)
     }
 
-    pub fn counts_by_level(&self, since: Option<f64>) -> rusqlite::Result<serde_json::Map<String, Value>> {
+    pub fn counts_by_level(
+        &self,
+        since: Option<f64>,
+    ) -> rusqlite::Result<serde_json::Map<String, Value>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = serde_json::Map::new();
         let mut push = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<()> {
             let mut st = conn.prepare(sql)?;
-            let rows = st.query_map(args, |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)))?;
-            for r in rows { let (k, n) = r?; out.insert(k.unwrap_or_else(|| "?".into()), json!(n)); }
+            let rows = st.query_map(args, |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (k, n) = r?;
+                out.insert(k.unwrap_or_else(|| "?".into()), json!(n));
+            }
             Ok(())
         };
         if let Some(s) = since {
-            push("SELECT level, COUNT(*) FROM events WHERE ts >= ? GROUP BY level", &[&s])?;
+            push(
+                "SELECT level, COUNT(*) FROM events WHERE ts >= ? GROUP BY level",
+                &[&s],
+            )?;
         } else {
             push("SELECT level, COUNT(*) FROM events GROUP BY level", &[])?;
         }
@@ -262,13 +366,20 @@ impl EventStore {
             let mut m = serde_json::Map::new();
             let sql = if since.is_some() {
                 format!("SELECT {field}, COUNT(*) FROM events WHERE ts >= ? GROUP BY {field}")
-            } else { format!("SELECT {field}, COUNT(*) FROM events GROUP BY {field}") };
+            } else {
+                format!("SELECT {field}, COUNT(*) FROM events GROUP BY {field}")
+            };
             let mut st = conn.prepare(&sql)?;
-            let map_row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?));
+            let map_row =
+                |r: &rusqlite::Row<'_>| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?));
             let rows: Vec<_> = if let Some(s) = since {
                 st.query_map([s], map_row)?.filter_map(|r| r.ok()).collect()
-            } else { st.query_map([], map_row)?.filter_map(|r| r.ok()).collect() };
-            for (k, n) in rows { m.insert(k.unwrap_or_else(|| "?".into()), json!(n)); }
+            } else {
+                st.query_map([], map_row)?.filter_map(|r| r.ok()).collect()
+            };
+            for (k, n) in rows {
+                m.insert(k.unwrap_or_else(|| "?".into()), json!(n));
+            }
             out.insert(field.to_string(), Value::Object(m));
         }
         Ok(Value::Object(out))
@@ -276,7 +387,12 @@ impl EventStore {
 
     /// Persist an acknowledgement. The first ack stands; returns the updated
     /// row, or None if the event id is unknown (Python `EventStore.ack`).
-    pub fn ack(&self, event_id: &str, operator: &str, note: &str) -> rusqlite::Result<Option<Value>> {
+    pub fn ack(
+        &self,
+        event_id: &str,
+        operator: &str,
+        note: &str,
+    ) -> rusqlite::Result<Option<Value>> {
         let now = now_s();
         let op: String = operator.chars().take(120).collect();
         let note: String = note.chars().take(500).collect();
@@ -287,12 +403,16 @@ impl EventStore {
         )?;
         let mut st = conn.prepare("SELECT * FROM events WHERE event_id=?")?;
         let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
-        st.query_row([event_id], |r| Ok(row_to_json(r, &cols))).optional()
+        st.query_row([event_id], |r| Ok(row_to_json(r, &cols)))
+            .optional()
     }
 
     pub fn set_ack_hash(&self, event_id: &str, ack_hash: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute("UPDATE events SET ack_hash=? WHERE event_id=?", params![ack_hash, event_id])?;
+        conn.execute(
+            "UPDATE events SET ack_hash=? WHERE event_id=?",
+            params![ack_hash, event_id],
+        )?;
         Ok(())
     }
 
@@ -308,13 +428,20 @@ impl EventStore {
 
     pub fn mark_synced(&self, event_id: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute("UPDATE events SET synced=1 WHERE event_id=?", params![event_id])?;
+        conn.execute(
+            "UPDATE events SET synced=1 WHERE event_id=?",
+            params![event_id],
+        )?;
         Ok(())
     }
 
     pub fn unsynced_count(&self) -> rusqlite::Result<i64> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row("SELECT COUNT(*) FROM events WHERE COALESCE(synced, 0) = 0", [], |r| r.get(0))
+        conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE COALESCE(synced, 0) = 0",
+            [],
+            |r| r.get(0),
+        )
     }
 
     pub fn prune(&self, retention_days: f64, max_rows: i64) -> rusqlite::Result<usize> {
@@ -385,11 +512,39 @@ mod tests {
     #[test]
     fn log_query_cursor_ack_and_counts() {
         let path = tmp_db("main");
-        let store = EventStore::open(&path, Some(&json!({"site_id": "S1", "post_name": "Gate"}))).unwrap();
-        let e1 = store.log(0, "High", 64.0, 1, 0, &json!({"level": "High"}), Some("h1"), "risk").unwrap();
-        let e2 = store.log(1, "Critical", 94.0, 0, 0, &json!({"type": "breach"}), Some("h2"), "intrusion").unwrap();
+        let store =
+            EventStore::open(&path, Some(&json!({"site_id": "S1", "post_name": "Gate"}))).unwrap();
+        let e1 = store
+            .log(
+                0,
+                "High",
+                64.0,
+                1,
+                0,
+                &json!({"level": "High"}),
+                Some("h1"),
+                "risk",
+            )
+            .unwrap();
+        let e2 = store
+            .log(
+                1,
+                "Critical",
+                94.0,
+                0,
+                0,
+                &json!({"type": "breach"}),
+                Some("h2"),
+                "intrusion",
+            )
+            .unwrap();
         assert!(e2 > e1);
-        let all = store.query(&Query { limit: 100, ..Default::default() }).unwrap();
+        let all = store
+            .query(&Query {
+                limit: 100,
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(all.len(), 2);
         // Default order is newest-first by ULID.
         assert_eq!(all[0]["event_id"], e2.as_str());
@@ -397,11 +552,24 @@ mod tests {
         assert_eq!(all[0]["details"]["type"], "breach");
         assert_eq!(all[0]["site_id"], "S1");
         // Cursor: everything after e1, oldest-first.
-        let after = store.query(&Query { limit: 100, since_id: Some(e1.clone()), ..Default::default() }).unwrap();
+        let after = store
+            .query(&Query {
+                limit: 100,
+                since_id: Some(e1.clone()),
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0]["event_id"], e2.as_str());
         // Filters.
-        let cam1 = store.query(&Query { limit: 100, cam_id: Some(1), severity: Some("Critical".into()), ..Default::default() }).unwrap();
+        let cam1 = store
+            .query(&Query {
+                limit: 100,
+                cam_id: Some(1),
+                severity: Some("Critical".into()),
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(cam1.len(), 1);
         assert_eq!(store.counts_by_level(None).unwrap()["High"], 1);
         assert_eq!(store.counts_by_level(None).unwrap()["Breach"], 1);
@@ -416,7 +584,13 @@ mod tests {
         assert_eq!(again["acked_by"], "operator-1");
         assert!(store.ack("NOPE", "x", "").unwrap().is_none());
         store.set_ack_hash(&e2, "ackhash").unwrap();
-        let row = store.query(&Query { limit: 1, ..Default::default() }).unwrap().remove(0);
+        let row = store
+            .query(&Query {
+                limit: 1,
+                ..Default::default()
+            })
+            .unwrap()
+            .remove(0);
         assert_eq!(row["ack_hash"], "ackhash");
         let p = event_payload(&row);
         assert_eq!(p["schema"], "ibvap.event/2");
@@ -441,7 +615,12 @@ mod tests {
                 INSERT INTO events (ts, cam_id, level, score, details) VALUES (100.0, 0, 'High', 50.0, '{\"a\":1}');").unwrap();
         }
         let store = EventStore::open(&path, None).unwrap();
-        let rows = store.query(&Query { limit: 10, ..Default::default() }).unwrap();
+        let rows = store
+            .query(&Query {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["details"]["a"], 1);
         assert!(rows[0].get("severity").is_some());
@@ -452,9 +631,15 @@ mod tests {
     fn unsynced_mark_and_prune() {
         let path = tmp_db("sync_prune");
         let store = EventStore::open(&path, None).unwrap();
-        let e1 = store.log(0, "Medium", 35.0, 1, 0, &json!({}), None, "risk").unwrap();
-        let e2 = store.log(0, "High", 65.0, 2, 0, &json!({}), None, "risk").unwrap();
-        let e3 = store.log(1, "Critical", 92.0, 1, 1, &json!({}), None, "weapon").unwrap();
+        let e1 = store
+            .log(0, "Medium", 35.0, 1, 0, &json!({}), None, "risk")
+            .unwrap();
+        let e2 = store
+            .log(0, "High", 65.0, 2, 0, &json!({}), None, "risk")
+            .unwrap();
+        let e3 = store
+            .log(1, "Critical", 92.0, 1, 1, &json!({}), None, "weapon")
+            .unwrap();
         assert_eq!(store.unsynced_count().unwrap(), 3);
         let pending = store.unsynced(10).unwrap();
         assert_eq!(pending.len(), 3);
@@ -465,7 +650,16 @@ mod tests {
         assert_eq!(pending2[1]["event_id"], e3.as_str());
         let removed = store.prune(0.0, 2).unwrap();
         assert_eq!(removed, 1);
-        assert_eq!(store.query(&Query { limit: 10, ..Default::default() }).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .query(&Query {
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            2
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
     }

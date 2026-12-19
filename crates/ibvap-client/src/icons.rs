@@ -2,7 +2,9 @@
 //! Material icons; egui ships no icon font, so the same glyphs (navigation
 //! rail, header, alarm banner, menus) are painted as strokes here and scale
 //! with the caller's rect.
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui};
+use eframe::egui::{
+    self, Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code)]
@@ -54,7 +56,8 @@ pub fn icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Response {
 pub fn paint(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
     let p = ui.painter();
     let s = Stroke::new((rect.width() * 0.085).clamp(1.15, 1.8), color);
-    let pt = |x: f32, y: f32| -> Pos2 { rect.min + egui::vec2(x * rect.width(), y * rect.height()) };
+    let pt =
+        |x: f32, y: f32| -> Pos2 { rect.min + egui::vec2(x * rect.width(), y * rect.height()) };
     let line = |pts: &[(f32, f32)]| {
         let v: Vec<Pos2> = pts.iter().map(|&(x, y)| pt(x, y)).collect();
         if v.len() >= 2 {
@@ -146,10 +149,23 @@ pub fn paint(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
             line(&[(0.3, 0.76), (0.7, 0.76)]);
         }
         Icon::Photos => {
-            line(&[(0.08, 0.28), (0.08, 0.12), (0.24, 0.12), (0.9, 0.12), (0.9, 0.74), (0.76, 0.74)]);
+            line(&[
+                (0.08, 0.28),
+                (0.08, 0.12),
+                (0.24, 0.12),
+                (0.9, 0.12),
+                (0.9, 0.74),
+                (0.76, 0.74),
+            ]);
             rrect(0.08, 0.28, 0.74, 0.88);
             dot(0.26, 0.44, 0.055);
-            poly(&[(0.13, 0.8), (0.33, 0.56), (0.46, 0.7), (0.55, 0.62), (0.7, 0.8)]);
+            poly(&[
+                (0.13, 0.8),
+                (0.33, 0.56),
+                (0.46, 0.7),
+                (0.55, 0.62),
+                (0.7, 0.8),
+            ]);
         }
         Icon::Car => {
             poly(&[
@@ -258,7 +274,14 @@ pub fn paint(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Inbox => {
             rrect(0.1, 0.22, 0.9, 0.8);
-            line(&[(0.1, 0.56), (0.32, 0.56), (0.4, 0.68), (0.6, 0.68), (0.68, 0.56), (0.9, 0.56)]);
+            line(&[
+                (0.1, 0.56),
+                (0.32, 0.56),
+                (0.4, 0.68),
+                (0.6, 0.68),
+                (0.68, 0.56),
+                (0.9, 0.56),
+            ]);
         }
         Icon::Plus => {
             line(&[(0.5, 0.2), (0.5, 0.8)]);

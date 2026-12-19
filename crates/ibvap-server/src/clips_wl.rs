@@ -29,7 +29,12 @@ pub async fn post_watchlist(
         "face_vip" => WatchlistKind::FaceVip,
         _ => return bad("kind must be plate_bolo|plate_whitelist|face_bolo|face_vip"),
     };
-    let value = body.get("value").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let value = body
+        .get("value")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if value.is_empty() {
         return bad("value is required");
     }
@@ -43,10 +48,25 @@ pub async fn post_watchlist(
         id,
         kind,
         value,
-        label: body.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        severity: body.get("severity").and_then(|v| v.as_str()).unwrap_or("Critical").to_string(),
-        enabled: body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
-        notes: body.get("notes").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        label: body
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        severity: body
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Critical")
+            .to_string(),
+        enabled: body
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        notes: body
+            .get("notes")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         created_at: now_s(),
     };
     let mut wl = s.runtime.watchlists.lock().unwrap();
@@ -88,7 +108,11 @@ pub async fn list_clips(
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let cam_id = q.get("cam_id").and_then(|v| v.parse::<i64>().ok());
-    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).clamp(1, 500);
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 500);
     let clips = s.runtime.clips_recorder_list(cam_id, limit);
     Json(json!({ "count": clips.len(), "clips": clips }))
 }
@@ -103,7 +127,9 @@ pub async fn serve_clip(
     };
     let valid_name = !name.is_empty()
         && name.ends_with(".mp4")
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     if !valid_name {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
@@ -119,21 +145,32 @@ pub async fn serve_clip(
     if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         if let Some(spec) = range_val.strip_prefix("bytes=") {
             if let Some((start_s, end_s)) = spec.split_once('-') {
-                let start = start_s.parse::<u64>().unwrap_or(0).min(total.saturating_sub(1));
+                let start = start_s
+                    .parse::<u64>()
+                    .unwrap_or(0)
+                    .min(total.saturating_sub(1));
                 let end = if end_s.is_empty() {
                     total.saturating_sub(1)
                 } else {
-                    end_s.parse::<u64>().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))
+                    end_s
+                        .parse::<u64>()
+                        .unwrap_or(total.saturating_sub(1))
+                        .min(total.saturating_sub(1))
                 };
                 if start <= end && total > 0 {
                     let len = (end - start + 1) as usize;
                     let mut buf = vec![0u8; len];
-                    if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
+                    if file.seek(SeekFrom::Start(start)).is_ok()
+                        && file.read_exact(&mut buf).is_ok()
+                    {
                         return Response::builder()
                             .status(StatusCode::PARTIAL_CONTENT)
                             .header(header::CONTENT_TYPE, "video/mp4")
                             .header(header::ACCEPT_RANGES, "bytes")
-                            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
                             .header(header::CONTENT_LENGTH, len)
                             .body(Body::from(buf))
                             .unwrap();
@@ -160,7 +197,9 @@ fn clip_path(s: &AppState, cam: &str, name: &str) -> Option<std::path::PathBuf> 
     let cam_id = cam.parse::<i64>().ok()?;
     let valid_name = !name.is_empty()
         && name.ends_with(".mp4")
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     if !valid_name {
         return None;
     }
@@ -170,13 +209,18 @@ fn clip_path(s: &AppState, cam: &str, name: &str) -> Option<std::path::PathBuf> 
 
 /// `GET /api/clips/{cam_id}/{file}/info` — container facts for the clip
 /// scrubber (`duration_s`, `frame_count`, `keyframes_s`, ...). No decoding.
-pub async fn clip_info(State(s): State<AppState>, Path((cam, file)): Path<(String, String)>) -> Response {
+pub async fn clip_info(
+    State(s): State<AppState>,
+    Path((cam, file)): Path<(String, String)>,
+) -> Response {
     let Some(path) = clip_path(&s, &cam, &file) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
     let res = tokio::task::spawn_blocking(move || ibvap_logic::read_clip_info(&path)).await;
     match res {
-        Ok(Ok(info)) => Json(serde_json::to_value(info).unwrap_or_else(|_| json!({}))).into_response(),
+        Ok(Ok(info)) => {
+            Json(serde_json::to_value(info).unwrap_or_else(|_| json!({}))).into_response()
+        }
         Ok(Err(e)) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({"error": format!("could not parse clip: {e}")})),
@@ -232,7 +276,12 @@ pub async fn clip_frame(
         let frame = frame.ok_or_else(|| "no frame decoded at this position".to_string())?;
         let img = image::RgbImage::from_raw(frame.width, frame.height, frame.rgb)
             .ok_or_else(|| "decoded frame had the wrong RGB size".to_string())?;
-        Ok::<_, String>((info, frame.ts_s, frame.index, ibvap_capture::fast_encode_jpeg(&img, quality)))
+        Ok::<_, String>((
+            info,
+            frame.ts_s,
+            frame.index,
+            ibvap_capture::fast_encode_jpeg(&img, quality),
+        ))
     })
     .await;
     match res {
@@ -247,10 +296,19 @@ pub async fn clip_frame(
             }
             let mut resp = jpeg_response(jpg);
             let h = resp.headers_mut();
-            h.insert(header::CACHE_CONTROL, "private, max-age=60".parse().unwrap());
+            h.insert(
+                header::CACHE_CONTROL,
+                "private, max-age=60".parse().unwrap(),
+            );
             h.insert("x-clip-ts-s", format!("{ts_s:.3}").parse().unwrap());
-            h.insert("x-clip-frame-index", (index as u64).to_string().parse().unwrap());
-            h.insert("x-clip-duration-s", format!("{:.3}", info.duration_s).parse().unwrap());
+            h.insert(
+                "x-clip-frame-index",
+                (index as u64).to_string().parse().unwrap(),
+            );
+            h.insert(
+                "x-clip-duration-s",
+                format!("{:.3}", info.duration_s).parse().unwrap(),
+            );
             resp
         }
         Ok(Err(e)) => (
@@ -279,7 +337,11 @@ pub async fn health(State(s): State<AppState>) -> Json<Value> {
     let m = s.runtime.metrics();
     let (uptime_s, stream_count, unsynced) = {
         let g = s.inner.lock().unwrap();
-        let u = g.store.as_ref().and_then(|st| st.unsynced_count().ok()).unwrap_or(0);
+        let u = g
+            .store
+            .as_ref()
+            .and_then(|st| st.unsynced_count().ok())
+            .unwrap_or(0);
         (g.started.elapsed().as_secs_f64(), g.streams.len(), u)
     };
     Json(json!({

@@ -205,11 +205,13 @@ impl AsyncPipelineHandle {
                             m.active_provider = pipeline.mux.provider_name().to_string();
                             for item in &batch {
                                 m.total_events += item.events_emitted.len() as u64;
-                                let h = m.camera_health.entry(item.cam_id).or_insert_with(|| CameraHealth {
-                                    cam_id: item.cam_id,
-                                    name: format!("cam{}", item.cam_id),
-                                    kind: "stream".into(),
-                                    ..Default::default()
+                                let h = m.camera_health.entry(item.cam_id).or_insert_with(|| {
+                                    CameraHealth {
+                                        cam_id: item.cam_id,
+                                        name: format!("cam{}", item.cam_id),
+                                        kind: "stream".into(),
+                                        ..Default::default()
+                                    }
                                 });
                                 h.live = true;
                                 h.frames_in += 1;
@@ -344,7 +346,9 @@ impl AsyncPipelineHandle {
     }
 
     pub fn push_frame(&self, cam_id: i64, seq: u64, image: RgbImage) {
-        let _ = self.tx.try_send(PipelineCmd::PushFrame { cam_id, seq, image });
+        let _ = self
+            .tx
+            .try_send(PipelineCmd::PushFrame { cam_id, seq, image });
     }
 
     pub fn push_h264(&self, cam_id: i64, packet: H264Packet) {
@@ -392,7 +396,13 @@ fn apply_cmd(pipeline: &mut FullPipeline, cmd: PipelineCmd) -> bool {
             cfg,
             provider,
         } => {
-            if let Ok(eng) = FaceEngine::load(&det_weights, &rec_weights, &gallery_path, cfg.as_ref(), provider) {
+            if let Ok(eng) = FaceEngine::load(
+                &det_weights,
+                &rec_weights,
+                &gallery_path,
+                cfg.as_ref(),
+                provider,
+            ) {
                 pipeline.models.face = Some(eng);
             }
         }
@@ -410,9 +420,7 @@ fn apply_cmd(pipeline: &mut FullPipeline, cmd: PipelineCmd) -> bool {
                         .and_then(|s| s.to_str())
                         .unwrap_or("detector")
                         .to_string();
-                    let name = label
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(fallback);
+                    let name = label.filter(|s| !s.trim().is_empty()).unwrap_or(fallback);
                     let thermal = ibvap_inference::is_thermal_name(&name)
                         || ibvap_inference::is_thermal_name(&weights.to_string_lossy());
                     pipeline.mux.swap_detector(det);
@@ -476,9 +484,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let det = Detector::load_batch_with_fallback(&model_path, 1, Provider::Cpu).ok()?;
-        let store = Arc::new(
-            EventStore::open(&tmp.join("events.db").to_string_lossy(), None).unwrap(),
-        );
+        let store =
+            Arc::new(EventStore::open(&tmp.join("events.db").to_string_lossy(), None).unwrap());
         let ev = Arc::new(Mutex::new(EvidenceChain::new(tmp.join("evidence.jsonl"))));
         let wl = WatchlistStore::open(tmp.join("watchlists.json"));
         let pipe = FullPipeline::new(

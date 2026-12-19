@@ -17,7 +17,7 @@ use managers::{ServerManager, TunnelManager};
 use panels::UiState;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -580,14 +580,11 @@ pub(crate) fn cam_label(cam_id: i64) -> String {
 /// first: `WEAPON CAM-02`, `BREACH CAM-00`, `CRIMINAL CAM-03`, `CRITICAL …`,
 /// then `HIGH …` / `POSTURE …`. Sources are the live websocket feed metadata
 /// and `/status.meta` (the reference's `ThreatPicture.from`).
-fn threat_reasons(
-    feeds: &HashMap<i64, live_ws::CameraFeed>,
-    data: &PolledData,
-) -> Vec<String> {
+fn threat_reasons(feeds: &HashMap<i64, live_ws::CameraFeed>, data: &PolledData) -> Vec<String> {
     let mut crit: Vec<String> = Vec::new();
     let mut high: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    let mut push = |list: &mut Vec<String>, seen: &mut Vec<String>, s: String| {
+    let push = |list: &mut Vec<String>, seen: &mut Vec<String>, s: String| {
         if !seen.contains(&s) {
             seen.push(s.clone());
             list.push(s);
@@ -596,7 +593,9 @@ fn threat_reasons(
     let mut cams: Vec<i64> = feeds.keys().copied().collect();
     cams.sort_unstable();
     for cam in cams {
-        let Some(feed) = feeds.get(&cam) else { continue };
+        let Some(feed) = feeds.get(&cam) else {
+            continue;
+        };
         let Some(meta) = &feed.meta else { continue };
         let label = cam_label(cam);
         let level = meta.risk.level.as_str();
@@ -621,12 +620,18 @@ fn threat_reasons(
         let mut keys: Vec<i64> = meta.keys().filter_map(|k| k.parse::<i64>().ok()).collect();
         keys.sort_unstable();
         for id in keys {
-            let Some(m) = meta.get(&id.to_string()) else { continue };
+            let Some(m) = meta.get(&id.to_string()) else {
+                continue;
+            };
             let label = cam_label(id);
             let level = m["level"].as_str().unwrap_or("Normal");
-            let weapon = m["weapon"].as_bool().unwrap_or(false) || m["armed"].as_bool().unwrap_or(false);
+            let weapon =
+                m["weapon"].as_bool().unwrap_or(false) || m["armed"].as_bool().unwrap_or(false);
             let breach = m["breach"].as_bool().unwrap_or(false);
-            let anomalies = m["anomalies"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+            let anomalies = m["anomalies"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
             if weapon {
                 push(&mut crit, &mut seen, format!("WEAPON {label}"));
             }
@@ -826,7 +831,11 @@ fn banner_button(ui: &mut egui::Ui, label: &str, filled: bool) -> egui::Response
         .color(if filled { dark } else { Color32::WHITE });
     ui.add(
         egui::Button::new(text)
-            .fill(if filled { Color32::WHITE } else { Color32::TRANSPARENT })
+            .fill(if filled {
+                Color32::WHITE
+            } else {
+                Color32::TRANSPARENT
+            })
             .stroke(Stroke::new(1.0_f32, Color32::WHITE)),
     )
 }
@@ -840,11 +849,7 @@ fn footer_item(ui: &mut egui::Ui, key: &str, value: &str, color: Option<Color32>
             .color(theme::FAINT),
     );
     ui.add_space(5.0);
-    ui.label(theme::data(
-        value,
-        10.5,
-        color.unwrap_or(theme::MUTED),
-    ));
+    ui.label(theme::data(value, 10.5, color.unwrap_or(theme::MUTED)));
     ui.add_space(18.0);
 }
 
@@ -912,6 +917,7 @@ struct IbvapApp {
     server_mgr: ServerManager,
     tunnel_mgr: TunnelManager,
     sound_flag: Arc<AtomicBool>,
+    poll_ms: Arc<AtomicU32>,
     stop_poller: Arc<AtomicBool>,
     worker_gen: u64,
     show_alerts: bool,
@@ -937,6 +943,9 @@ impl IbvapApp {
         let polled = Arc::new(Mutex::new(PolledData::default()));
         let force_refresh = Arc::new(AtomicBool::new(true));
         let sound_flag = Arc::new(AtomicBool::new(settings.sound_alarm));
+        let poll_ms = Arc::new(AtomicU32::new(
+            (settings.poll_secs * 1000.0).round().clamp(200.0, 10_000.0) as u32,
+        ));
         let stop_poller = Arc::new(AtomicBool::new(false));
 
         let mut server_mgr = ServerManager::default();
@@ -949,8 +958,8 @@ impl IbvapApp {
             polled.clone(),
             force_refresh.clone(),
             sound_flag.clone(),
+            poll_ms.clone(),
             stop_poller.clone(),
-            settings.poll_secs,
         );
 
         Self {
@@ -965,6 +974,7 @@ impl IbvapApp {
             server_mgr,
             tunnel_mgr: TunnelManager::default(),
             sound_flag,
+            poll_ms,
             stop_poller,
             worker_gen: 0,
             show_alerts: false,
@@ -1019,8 +1029,8 @@ impl IbvapApp {
             self.polled.clone(),
             self.force_refresh.clone(),
             self.sound_flag.clone(),
+            self.poll_ms.clone(),
             stop,
-            self.settings.poll_secs,
         );
         self.ui_state.toast = Some((
             format!(
@@ -1036,15 +1046,19 @@ impl IbvapApp {
         polled: Arc<Mutex<PolledData>>,
         force_refresh: Arc<AtomicBool>,
         sound_flag: Arc<AtomicBool>,
+        poll_ms: Arc<AtomicU32>,
         stop: Arc<AtomicBool>,
-        poll_secs: f32,
     ) {
-        let interval = Duration::from_secs_f32(poll_secs.clamp(0.2, 10.0));
         std::thread::Builder::new()
             .name("client-poller".into())
             .spawn(move || {
                 let mut tick: u64 = 0;
                 while !stop.load(Ordering::Relaxed) {
+                    // Read the interval every tick so the Settings slider takes
+                    // effect without restarting the poller.
+                    let interval = Duration::from_millis(
+                        poll_ms.load(Ordering::Relaxed).clamp(200, 10_000) as u64,
+                    );
                     let forced = force_refresh.swap(false, Ordering::Relaxed);
                     match api.get_json_timed("/status") {
                         Ok((st, latency_ms)) => {
@@ -1193,8 +1207,7 @@ impl IbvapApp {
             == Some("running");
         // A managed child that is alive but has not answered `/status` yet is
         // still booting: show the orange "Starting Backend…" pill for a while.
-        let is_starting =
-            backend_running && backend_managed && !link_up && backend_up < 25;
+        let is_starting = backend_running && backend_managed && !link_up && backend_up < 25;
 
         let reasons = threat_reasons(feeds, data);
         let (lvl_label, lvl_color): (&str, Color32) = if link_up {
@@ -1326,10 +1339,8 @@ impl IbvapApp {
                                 ui.set_width(250.0 - 28.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
-                                    let (bar, _) = ui.allocate_exact_size(
-                                        egui::vec2(4.0, 34.0),
-                                        Sense::hover(),
-                                    );
+                                    let (bar, _) = ui
+                                        .allocate_exact_size(egui::vec2(4.0, 34.0), Sense::hover());
                                     ui.painter().rect_filled(bar, 0.0, lvl_color);
                                     ui.add_space(10.0);
                                     let inner = ui
@@ -1509,7 +1520,12 @@ impl IbvapApp {
                                                 .color(theme::GREEN),
                                         );
                                         ui.add_space(4.0);
-                                        icons::icon(ui, icons::Icon::ChevronDown, 12.0, theme::GREEN);
+                                        icons::icon(
+                                            ui,
+                                            icons::Icon::ChevronDown,
+                                            12.0,
+                                            theme::GREEN,
+                                        );
                                     },
                                 );
                                 let resp = resp
@@ -1517,14 +1533,14 @@ impl IbvapApp {
                                     .on_hover_text("Backend Controls");
                                 if resp.clicked() {
                                     menu_toggle = true;
-                                    menu_anchor =
-                                        Some(egui::pos2(resp.rect.left(), resp.rect.bottom() + 2.0));
+                                    menu_anchor = Some(egui::pos2(
+                                        resp.rect.left(),
+                                        resp.rect.bottom() + 2.0,
+                                    ));
                                 }
                             } else {
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    egui::vec2(158.0, 30.0),
-                                    Sense::click(),
-                                );
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(egui::vec2(158.0, 30.0), Sense::click());
                                 let fill = if resp.is_pointer_button_down_on() {
                                     theme::GREEN.gamma_multiply(0.82)
                                 } else if resp.hovered() {
@@ -2196,11 +2212,7 @@ impl IbvapApp {
                             egui::vec2(bw, 13.0),
                         );
                         p.rect_filled(br, CornerRadius::same(7), theme::RED);
-                        p.galley(
-                            br.center() - galley.size() * 0.5,
-                            galley,
-                            Color32::WHITE,
-                        );
+                        p.galley(br.center() - galley.size() * 0.5, galley, Color32::WHITE);
                     }
                     let p = ui.painter();
                     p.text(
@@ -2305,7 +2317,9 @@ impl IbvapApp {
                             .color(theme::TEXT),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::icon_button(ui, icons::Icon::Close, 14.0, theme::MUTED, "Close").clicked() {
+                        if theme::icon_button(ui, icons::Icon::Close, 14.0, theme::MUTED, "Close")
+                            .clicked()
+                        {
                             close = true;
                         }
                     });
@@ -2357,7 +2371,10 @@ impl IbvapApp {
                                     theme::status_badge(ui, sev, theme::severity_color(sev));
                                     ui.label(
                                         RichText::new(
-                                            ev["category"].as_str().unwrap_or("event").to_uppercase(),
+                                            ev["category"]
+                                                .as_str()
+                                                .unwrap_or("event")
+                                                .to_uppercase(),
                                         )
                                         .family(theme::bold_family())
                                         .size(11.0)
@@ -2495,7 +2512,15 @@ impl IbvapApp {
                                     .color(theme::TEXT),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if theme::icon_button(ui, icons::Icon::Close, 14.0, theme::MUTED, "Close").clicked() {
+                                if theme::icon_button(
+                                    ui,
+                                    icons::Icon::Close,
+                                    14.0,
+                                    theme::MUTED,
+                                    "Close",
+                                )
+                                .clicked()
+                                {
                                     cancel = true;
                                 }
                             });
@@ -2532,7 +2557,9 @@ impl IbvapApp {
                     })
                     .show(ui, |ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::filled_button(ui, "CONNECT", theme::CYAN, Color32::BLACK).clicked() {
+                            if theme::filled_button(ui, "CONNECT", theme::CYAN, Color32::BLACK)
+                                .clicked()
+                            {
                                 apply = true;
                             }
                             ui.add_space(4.0);
@@ -2540,7 +2567,9 @@ impl IbvapApp {
                                 cancel = true;
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                if theme::link_button(ui, "USE LOCAL DEFAULT", theme::MUTED).clicked() {
+                                if theme::link_button(ui, "USE LOCAL DEFAULT", theme::MUTED)
+                                    .clicked()
+                                {
                                     dialog.url = DEFAULT_SERVER_URL.to_string();
                                 }
                             });
@@ -2819,6 +2848,12 @@ impl eframe::App for IbvapApp {
         self.reconnect_if_settings_changed();
         self.sound_flag
             .store(self.settings.sound_alarm, Ordering::Relaxed);
+        self.poll_ms.store(
+            (self.settings.poll_secs * 1000.0)
+                .round()
+                .clamp(200.0, 10_000.0) as u32,
+            Ordering::Relaxed,
+        );
         ctx.request_repaint_after(Duration::from_millis(33));
 
         // Ctrl+1..9 destination shortcuts, plus F5 / Ctrl+K /
@@ -3000,6 +3035,10 @@ impl eframe::App for IbvapApp {
                 }
             });
 
+        if self.ui_state.open_console {
+            self.ui_state.open_console = false;
+            self.show_console = true;
+        }
         panels::show_preview_modal(ctx, &mut self.ui_state);
         self.show_console_modal(ctx);
         self.show_server_dialog(ctx);

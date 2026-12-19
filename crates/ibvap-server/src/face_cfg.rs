@@ -316,7 +316,9 @@ pub async fn face_enroll(
         }
         let ctx = resolve_face_pack(
             gallery_path.parent().unwrap_or(FsPath::new(".")),
-            gal.get("model_pack").and_then(|v| v.as_str()).unwrap_or(&pack),
+            gal.get("model_pack")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&pack),
             &models_dir,
         )
         .map(|(d, r)| (d, r, config_from_json(&g.cfg_json)));
@@ -334,13 +336,9 @@ pub async fn face_enroll(
 
     let mut reloaded = false;
     if let Some((det, rec, cfg)) = reload_ctx {
-        reloaded = s.runtime.reload_gallery(
-            det,
-            rec,
-            gallery_path,
-            Some(cfg),
-            Provider::Cpu,
-        );
+        reloaded = s
+            .runtime
+            .reload_gallery(det, rec, gallery_path, Some(cfg), Provider::Cpu);
     }
     (
         StatusCode::CREATED,
@@ -417,7 +415,9 @@ pub async fn face_delete(
     };
     let mut reloaded = false;
     if let Some((det, rec, cfg)) = reload_ctx {
-        reloaded = s.runtime.reload_gallery(det, rec, gallery_path, Some(cfg), Provider::Cpu);
+        reloaded = s
+            .runtime
+            .reload_gallery(det, rec, gallery_path, Some(cfg), Provider::Cpu);
     }
     (
         StatusCode::OK,
@@ -427,13 +427,21 @@ pub async fn face_delete(
 
 // ───────────────────────────── Config API ─────────────────────────────
 
-fn check_range(section: &str, obj: &Map<String, Value>, key: &str, lo: f64, hi: f64) -> Result<(), String> {
+fn check_range(
+    section: &str,
+    obj: &Map<String, Value>,
+    key: &str,
+    lo: f64,
+    hi: f64,
+) -> Result<(), String> {
     let Some(v) = obj.get(key) else { return Ok(()) };
     let Some(x) = v.as_f64() else {
         return Err(format!("{section}.{key} must be a number"));
     };
     if !(lo..=hi).contains(&x) {
-        return Err(format!("{section}.{key} must be between {lo} and {hi} (got {x})"));
+        return Err(format!(
+            "{section}.{key} must be between {lo} and {hi} (got {x})"
+        ));
     }
     Ok(())
 }
@@ -445,18 +453,31 @@ fn check_bool(section: &str, obj: &Map<String, Value>, key: &str) -> Result<(), 
     }
 }
 
-fn check_int(section: &str, obj: &Map<String, Value>, key: &str, min: i64, max: i64) -> Result<(), String> {
+fn check_int(
+    section: &str,
+    obj: &Map<String, Value>,
+    key: &str,
+    min: i64,
+    max: i64,
+) -> Result<(), String> {
     let Some(v) = obj.get(key) else { return Ok(()) };
     let Some(n) = v.as_i64() else {
         return Err(format!("{section}.{key} must be an integer"));
     };
     if n < min || n > max {
-        return Err(format!("{section}.{key} must be between {min} and {max} (got {n})"));
+        return Err(format!(
+            "{section}.{key} must be between {min} and {max} (got {n})"
+        ));
     }
     Ok(())
 }
 
-fn check_str(section: &str, obj: &Map<String, Value>, key: &str, non_empty: bool) -> Result<(), String> {
+fn check_str(
+    section: &str,
+    obj: &Map<String, Value>,
+    key: &str,
+    non_empty: bool,
+) -> Result<(), String> {
     match obj.get(key) {
         None => Ok(()),
         Some(Value::String(s)) if !non_empty || !s.trim().is_empty() => Ok(()),
@@ -481,7 +502,9 @@ pub fn validate_section(section: &str, value: &Value) -> Result<(), String> {
                 obj.get("threshold_critical").and_then(|v| v.as_f64()),
             ) {
                 if cr <= hi {
-                    return Err("risk.threshold_critical must be greater than risk.threshold_high".into());
+                    return Err(
+                        "risk.threshold_critical must be greater than risk.threshold_high".into(),
+                    );
                 }
             }
             if let Some(w) = obj.get("weights") {
@@ -511,7 +534,16 @@ pub fn validate_section(section: &str, value: &Value) -> Result<(), String> {
             check_int("pose", obj, "max_batch", 1, 256)?;
             check_int("pose", obj, "max_persons", 1, 512)?;
             check_int("pose", obj, "imgsz", 64, 4096)?;
-            for k in ["lying_ratio", "crouch_ratio", "aim_band_above", "aim_band_below", "aim_wrist_sep", "aim_wrist_level", "aim_center_margin", "aim_wrist_above_hip"] {
+            for k in [
+                "lying_ratio",
+                "crouch_ratio",
+                "aim_band_above",
+                "aim_band_below",
+                "aim_wrist_sep",
+                "aim_wrist_level",
+                "aim_center_margin",
+                "aim_wrist_above_hip",
+            ] {
                 check_range("pose", obj, k, 0.0, 5.0)?;
             }
             check_int("pose", obj, "aim_hold_frames", 0, 100)?;
@@ -650,7 +682,9 @@ pub async fn post_config(
         if let Err(e) = std::fs::copy(&cfg_path, &bak) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("could not write config backup {}: {e}", bak.display()) })),
+                Json(
+                    json!({ "error": format!("could not write config backup {}: {e}", bak.display()) }),
+                ),
             );
         }
     }

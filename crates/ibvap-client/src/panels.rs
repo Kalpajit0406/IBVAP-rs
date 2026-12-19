@@ -1,12 +1,12 @@
 //! IBVAP command-center panels: mosaic monitor, alerts, fences, cameras,
 //! models, snapshots/clips, ANPR, faces, evidence and learning/settings.
 use crate::client::{ApiClient, ClientSettings};
+use crate::icons::{self, Icon};
 use crate::live_ws::{decode_jpeg_to_egui, draw_overlays_active, CameraFeed};
 use crate::managers::{
     detect_cloudflared_path, qr_matrix, ExposeTarget, ServerManager, TunnelConfig, TunnelKind,
     TunnelManager,
 };
-use crate::icons::{self, Icon};
 use crate::theme;
 use eframe::egui::{
     self, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
@@ -406,8 +406,13 @@ fn ji64(v: &Value, keys: &[&str]) -> Option<i64> {
 /// Media path for a row file field: absolute/server paths pass through,
 /// bare filenames get `{prefix}/{cam}/{file}`.
 fn media_path(prefix: &str, cam: i64, file: &str) -> String {
-    if file.starts_with('/') || file.contains('/') {
-        format!("/{}", file.trim_start_matches('/'))
+    // Server result rows carry `file` as `{cam_id}/{name}.jpg`, while the
+    // media routes are `{prefix}/{cam_id}/{name}`; an absolute path is
+    // already complete.
+    if file.starts_with('/') {
+        file.to_string()
+    } else if file.contains('/') {
+        format!("{prefix}/{}", file.trim_start_matches('/'))
     } else {
         format!("{prefix}/{cam}/{file}")
     }
@@ -415,10 +420,8 @@ fn media_path(prefix: &str, cam: i64, file: &str) -> String {
 
 pub struct UiState {
     pub draft: FenceDraft,
-    pub ack_event_id: Option<String>,
     pub ack_operator: String,
     pub ack_note: String,
-    pub filter_severity: String,
     pub new_stream_name: String,
     pub new_stream_url: String,
     pub probe_result: String,
@@ -457,8 +460,6 @@ pub struct UiState {
     pub stream_edit_id: Option<i64>,
     pub edit_stream_name: String,
     pub edit_stream_url: String,
-    pub snap_cam_filter: String,
-    pub snap_reason: String,
     pub clip_cam_filter: String,
     pub clip_reason: String,
     pub review_id: Option<String>,
@@ -530,7 +531,10 @@ pub struct UiState {
     pub retrain_anpr_detector: String,
     pub retrain_anpr_ocr: String,
     // Evidence.
-    pub evidence_expanded: Vec<String>,
+    pub ev_level: Option<String>,
+    pub ev_cam: Option<i64>,
+    pub ev_verify: Option<Value>,
+    pub ev_verify_err: String,
     pub evidence_recent: Option<Value>,
     pub evidence_recent_loaded: bool,
     pub evidence_recent_err: String,
@@ -539,6 +543,13 @@ pub struct UiState {
     pub enroll_name: String,
     pub enroll_image_path: String,
     pub confirm_delete_face: Option<String>,
+    // Chip filters for the ANPR / Faces / Snapshots result grids.
+    pub anpr_cam: Option<i64>,
+    pub anpr_type: Option<String>,
+    pub face_cam: Option<i64>,
+    pub face_filter: Option<bool>,
+    pub snap_cam: Option<i64>,
+    pub snap_reason_sel: Option<String>,
     // Settings: server paths / lifecycle / pipeline config.
     pub server_config_path: String,
     pub server_models_dir: String,
@@ -546,7 +557,8 @@ pub struct UiState {
     pub server_port: u16,
     pub server_https_port: u16,
     pub server_paths_synced: bool,
-    pub confirm_shutdown: bool,
+    pub show_token: bool,
+    pub open_console: bool,
     pub confirm_restart: bool,
     pub config_sections: Vec<(String, String)>,
     pub config_other: Value,
@@ -560,10 +572,8 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             draft: FenceDraft::default(),
-            ack_event_id: None,
             ack_operator: "operator".into(),
             ack_note: String::new(),
-            filter_severity: "all".into(),
             new_stream_name: String::new(),
             new_stream_url: "rtsp://".into(),
             probe_result: String::new(),
@@ -598,8 +608,6 @@ impl Default for UiState {
             stream_edit_id: None,
             edit_stream_name: String::new(),
             edit_stream_url: String::new(),
-            snap_cam_filter: String::new(),
-            snap_reason: String::new(),
             clip_cam_filter: String::new(),
             clip_reason: String::new(),
             review_id: None,
@@ -655,7 +663,10 @@ impl Default for UiState {
             confirm_retrain: false,
             retrain_anpr_detector: String::new(),
             retrain_anpr_ocr: String::new(),
-            evidence_expanded: Vec::new(),
+            ev_level: None,
+            ev_cam: None,
+            ev_verify: None,
+            ev_verify_err: String::new(),
             evidence_recent: None,
             evidence_recent_loaded: false,
             evidence_recent_err: String::new(),
@@ -663,13 +674,20 @@ impl Default for UiState {
             enroll_name: String::new(),
             enroll_image_path: String::new(),
             confirm_delete_face: None,
+            anpr_cam: None,
+            anpr_type: None,
+            face_cam: None,
+            face_filter: None,
+            snap_cam: None,
+            snap_reason_sel: None,
             server_config_path: "config.yaml".into(),
             server_models_dir: "models".into(),
             server_data_dir: "data".into(),
             server_port: 8090,
             server_https_port: 8443,
             server_paths_synced: false,
-            confirm_shutdown: false,
+            show_token: false,
+            open_console: false,
             confirm_restart: false,
             config_sections: Vec::new(),
             config_other: json!({}),
@@ -827,6 +845,49 @@ fn thumb(
             );
             resp
         }
+    }
+}
+
+/// Result-grid geometry shared by the ANPR / Faces / Snapshots panels: a
+/// responsive grid of tiles with `max_w` cross-axis extent and the reference
+/// 16:11 aspect ratio, `gap` spacing. Calls `add_tile(ui, index, tile_w,
+/// tile_h)` for each item inside a top-down cell of exactly that size.
+fn result_grid(
+    ui: &mut egui::Ui,
+    count: usize,
+    max_w: f32,
+    gap: f32,
+    add_tile: &mut dyn FnMut(&mut egui::Ui, usize, f32, f32),
+) {
+    if count == 0 {
+        return;
+    }
+    let avail = ui.available_width().max(160.0);
+    let cols = (((avail + gap) / (max_w + gap)).floor() as usize).max(1);
+    let tw = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+    let th = (tw * 11.0 / 16.0).max(84.0);
+    let mut i = 0;
+    while i < count {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for j in 0..cols {
+                let idx = i + j;
+                if idx >= count {
+                    break;
+                }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(tw, th),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(tw);
+                        ui.set_min_height(th);
+                        add_tile(ui, idx, tw, th);
+                    },
+                );
+            }
+        });
+        ui.add_space(gap);
+        i += cols;
     }
 }
 
@@ -2146,7 +2207,10 @@ fn fence_settings_summary(f: &Fence) -> String {
 
 /// `CAM-xx` plus the device label when it adds information.
 fn cam_display_name(status: Option<&Value>, id: i64) -> String {
-    if let Some(devs) = status.and_then(|s| s.get("devices")).and_then(|d| d.as_array()) {
+    if let Some(devs) = status
+        .and_then(|s| s.get("devices"))
+        .and_then(|d| d.as_array())
+    {
         for d in devs {
             let did = d["cam_id"].as_i64().or_else(|| d["id"].as_i64());
             if did == Some(id) {
@@ -2246,7 +2310,7 @@ fn monitor_menu_row(
 ) -> egui::Response {
     let row = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
         .inner_margin(egui::Margin {
             left: 8,
             right: 8,
@@ -2269,7 +2333,7 @@ fn monitor_menu_row(
     if resp.hovered() {
         ui.painter().rect_filled(
             resp.rect,
-            egui::CornerRadius::same(theme::RADIUS as u8),
+            egui::CornerRadius::same(theme::RADIUS),
             theme::tint(Color32::WHITE, 0.05),
         );
     }
@@ -2304,7 +2368,7 @@ fn cam_readout_chip(
     let resp = egui::Frame::new()
         .fill(theme::tint(c, if c == theme::GREEN { 0.08 } else { 0.20 }))
         .stroke(Stroke::new(1.0_f32, theme::tint(c, 0.70)))
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
         .inner_margin(egui::Margin {
             left: 6,
             right: 6,
@@ -2331,14 +2395,6 @@ fn cam_readout_chip(
         .on_hover_text(tip)
 }
 
-fn info_text(v: &Value) -> String {
-    match v {
-        Value::Null => "\u{2014}".into(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
 // ── Monitor / Overview ────────────────────────────────────────────────────
 
 /// `HH:MM` (24-hour) validation for fence arming times.
@@ -2347,7 +2403,11 @@ fn hhmm_ok(s: &str) -> bool {
     if b.len() != 5 || b[2] != b':' {
         return false;
     }
-    if !(b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[3].is_ascii_digit() && b[4].is_ascii_digit()) {
+    if !(b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit())
+    {
         return false;
     }
     let hh = (b[0] - b'0') * 10 + (b[1] - b'0');
@@ -2514,7 +2574,7 @@ fn ack_pending_rows(api: &ApiClient, state: &mut UiState, events: Option<&Value>
 fn alert_ack_pill(ui: &mut egui::Ui) -> egui::Response {
     let resp = egui::Frame::new()
         .fill(theme::RED)
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
         .inner_margin(egui::Margin {
             left: 6,
             right: 6,
@@ -2552,7 +2612,7 @@ fn alert_filter_toggle(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Respon
         } else {
             Stroke::new(1.0_f32, theme::BORDER)
         })
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8));
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS));
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -2573,13 +2633,17 @@ fn side_outline_button(
     };
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(w, 30.0),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
     p.rect_filled(
         rect,
-        egui::CornerRadius::same(theme::RADIUS as u8),
+        egui::CornerRadius::same(theme::RADIUS),
         if accent && enabled {
             theme::tint(theme::AMBER, 0.12)
         } else if hovered {
@@ -2590,7 +2654,7 @@ fn side_outline_button(
     );
     p.rect_stroke(
         rect,
-        egui::CornerRadius::same(theme::RADIUS as u8),
+        egui::CornerRadius::same(theme::RADIUS),
         Stroke::new(1.0_f32, stroke_c),
         egui::StrokeKind::Inside,
     );
@@ -2618,7 +2682,11 @@ fn fence_kind_pill(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(width, 30.0),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let p = ui.painter();
     let fill = if on {
@@ -2630,7 +2698,7 @@ fn fence_kind_pill(
     };
     p.rect(
         rect,
-        egui::CornerRadius::same(theme::RADIUS as u8),
+        egui::CornerRadius::same(theme::RADIUS),
         fill,
         Stroke::new(1.0_f32, theme::BORDER),
         egui::StrokeKind::Inside,
@@ -2655,7 +2723,7 @@ fn review_mini_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::R
     let p = ui.painter();
     p.rect_filled(
         rect,
-        egui::CornerRadius::same(theme::RADIUS as u8),
+        egui::CornerRadius::same(theme::RADIUS),
         if resp.hovered() {
             theme::tint(color, 0.22)
         } else {
@@ -2664,7 +2732,7 @@ fn review_mini_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::R
     );
     p.rect_stroke(
         rect,
-        egui::CornerRadius::same(theme::RADIUS as u8),
+        egui::CornerRadius::same(theme::RADIUS),
         Stroke::new(1.0_f32, theme::BORDER),
         egui::StrokeKind::Inside,
     );
@@ -2681,7 +2749,11 @@ fn review_mini_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::R
 /// Model switcher chip used over the mosaic and on the Overview panel.
 fn model_chip_button(ui: &mut egui::Ui, chip: &ModelChip, switching: bool) -> egui::Response {
     let (fill, stroke, fg) = if chip.active {
-        let c = if switching { theme::AMBER } else { theme::GREEN };
+        let c = if switching {
+            theme::AMBER
+        } else {
+            theme::GREEN
+        };
         (c, Stroke::NONE, Color32::BLACK)
     } else {
         (
@@ -2693,7 +2765,7 @@ fn model_chip_button(ui: &mut egui::Ui, chip: &ModelChip, switching: bool) -> eg
     let resp = egui::Frame::new()
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
         .inner_margin(egui::Margin {
             left: 10,
             right: 10,
@@ -2713,7 +2785,7 @@ fn model_chip_button(ui: &mut egui::Ui, chip: &ModelChip, switching: bool) -> eg
                     let sign = if d >= 0.0 { "+" } else { "" };
                     egui::Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(0x22, 0xC5, 0x5E, 0x33))
-                        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
                         .inner_margin(egui::Margin {
                             left: 5,
                             right: 5,
@@ -2739,7 +2811,7 @@ fn model_chip_button(ui: &mut egui::Ui, chip: &ModelChip, switching: bool) -> eg
     if !chip.active && resp.hovered() {
         ui.painter().rect_filled(
             resp.rect,
-            egui::CornerRadius::same(theme::RADIUS as u8),
+            egui::CornerRadius::same(theme::RADIUS),
             theme::tint(Color32::WHITE, 0.06),
         );
     }
@@ -2747,7 +2819,12 @@ fn model_chip_button(ui: &mut egui::Ui, chip: &ModelChip, switching: bool) -> eg
 }
 
 /// Text action in the draw bar (`UNDO PT` / `SAVE` / `CANCEL`).
-fn draw_bar_action(ui: &mut egui::Ui, label: &str, enabled: bool, color: Color32) -> egui::Response {
+fn draw_bar_action(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    color: Color32,
+) -> egui::Response {
     let text = RichText::new(theme::tracked(label))
         .family(theme::bold_family())
         .size(10.0)
@@ -2912,10 +2989,10 @@ pub fn show_monitor(
         Stroke::new(1.0_f32, theme::BORDER),
     );
 
-    if status.is_none() {
+    let Some(status) = status else {
         refresh_needed |= crate::offline_card(ui, error);
         return refresh_needed;
-    }
+    };
 
     refresh_needed |= monitor_layout_bar(
         ui,
@@ -2945,7 +3022,15 @@ pub fn show_monitor(
     if state.draft.active {
         refresh_needed |= monitor_draw_bar(ui, api, state, fences);
     }
-    refresh_needed |= monitor_popups(ctx, api, state, status, &cam_ids, &layout_mode, &mains);
+    refresh_needed |= monitor_popups(
+        ctx,
+        api,
+        state,
+        Some(status),
+        &cam_ids,
+        &layout_mode,
+        &mains,
+    );
     refresh_needed
 }
 
@@ -3104,11 +3189,8 @@ fn monitor_alerts(
                                         col,
                                     ));
                                     let ty = t_rect.center().y - galley.size().y * 0.5;
-                                    ui.painter().galley(
-                                        egui::pos2(t_rect.left(), ty),
-                                        galley,
-                                        col,
-                                    );
+                                    ui.painter()
+                                        .galley(egui::pos2(t_rect.left(), ty), galley, col);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 0.0;
                                         ui.add_space(8.0);
@@ -3130,7 +3212,8 @@ fn monitor_alerts(
                                             }
                                             ui.add_space(6.0);
                                         } else if acked {
-                                            let ic = icons::icon(ui, Icon::Check, 12.0, theme::FAINT);
+                                            let ic =
+                                                icons::icon(ui, Icon::Check, 12.0, theme::FAINT);
                                             if let Some(t) = acked_at {
                                                 ic.on_hover_text(format!(
                                                     "Acknowledged {}",
@@ -3145,12 +3228,13 @@ fn monitor_alerts(
                                 if !detail.is_empty() {
                                     ui.add_space(2.0);
                                     let dw = (inner_w - 19.0).max(40.0);
-                                    let galley = ui
-                                        .painter()
-                                        .layout_job(alert_detail_job(detail, dw));
+                                    let galley =
+                                        ui.painter().layout_job(alert_detail_job(detail, dw));
                                     let h = galley.size().y;
-                                    let (drect, _) = ui
-                                        .allocate_exact_size(egui::vec2(inner_w, h), Sense::hover());
+                                    let (drect, _) = ui.allocate_exact_size(
+                                        egui::vec2(inner_w, h),
+                                        Sense::hover(),
+                                    );
                                     ui.painter().galley(
                                         egui::pos2(drect.left() + 19.0, drect.top()),
                                         galley,
@@ -3161,8 +3245,14 @@ fn monitor_alerts(
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
                                         ui.add_space(19.0);
-                                        let r =
-                                            thumb(ui, ctx, api, state, url, egui::vec2(156.0, 88.0));
+                                        let r = thumb(
+                                            ui,
+                                            ctx,
+                                            api,
+                                            state,
+                                            url,
+                                            egui::vec2(156.0, 88.0),
+                                        );
                                         if r.clicked() {
                                             open_preview(
                                                 ctx,
@@ -3219,7 +3309,7 @@ fn monitor_popups(
                 egui::Frame::new()
                     .fill(Color32::from_rgb(0x1E, 0x29, 0x3B))
                     .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS))
                     .inner_margin(egui::Margin::same(4))
                     .show(ui, |ui| {
                         ui.set_min_width(214.0);
@@ -3275,7 +3365,7 @@ fn monitor_popups(
                     egui::Frame::new()
                         .fill(Color32::from_rgb(0x1E, 0x29, 0x3B))
                         .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
                         .inner_margin(egui::Margin::same(4))
                         .show(ui, |ui| {
                             ui.set_min_width(214.0);
@@ -3341,7 +3431,10 @@ fn monitor_popups(
                 Some("reconnect") => {
                     match api.post_json(&format!("/api/reconnect/{id}"), &json!({})) {
                         Ok(_) => {
-                            ok_toast(state, format!("{} reconnect requested.", crate::cam_label(id)));
+                            ok_toast(
+                                state,
+                                format!("{} reconnect requested.", crate::cam_label(id)),
+                            );
                             refresh = true;
                         }
                         Err(e) => err_toast(state, format!("Reconnect failed: {e}")),
@@ -4013,7 +4106,10 @@ fn monitor_fences(
 /// `POST /api/learn/review` for one candidate; errors are toasted, not
 /// optimistically removed (the next poll drops it once the server agrees).
 fn review_candidate(api: &ApiClient, state: &mut UiState, id: &str, verdict: &str) -> bool {
-    match api.post_json("/api/learn/review", &json!({ "id": id, "verdict": verdict })) {
+    match api.post_json(
+        "/api/learn/review",
+        &json!({ "id": id, "verdict": verdict }),
+    ) {
         Ok(_) => true,
         Err(e) => {
             err_toast(state, format!("Review not saved: {e}"));
@@ -4165,7 +4261,7 @@ fn monitor_learning(
                                         if id.is_empty() {
                                             continue;
                                         }
-                                        let url = format!("/learn/thumb/{id}");
+                                        let url = format!("/learn/thumb/{id}.jpg");
                                         ui.vertical(|ui| {
                                             ui.spacing_mut().item_spacing.y = 2.0;
                                             let r = thumb(
@@ -4245,25 +4341,6 @@ fn monitor_learning(
                 }
             }
 
-            // ── adaptive calibration + training status ────────────────
-            ui.add_space(8.0);
-            theme::divider(ui);
-            ui.add_space(8.0);
-            theme::field_label(ui, "Adaptive calibration");
-            ui.add_space(4.0);
-            refresh |= calibration_controls(ui, api, state);
-            ui.add_space(8.0);
-            theme::divider(ui);
-            ui.add_space(8.0);
-            theme::field_label(ui, "Training");
-            ui.add_space(4.0);
-            show_train_status(ui, status);
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Open Settings for box review.")
-                    .size(11.0)
-                    .color(theme::MUTED),
-            );
         });
     refresh |= retrain_confirm_window(ctx, api, state);
     refresh
@@ -4284,11 +4361,7 @@ fn cam_condition(
             meta.risk.level.clone()
         };
         let weapon = !meta.weapons.is_empty() || meta.risk.weapon;
-        let persons = meta
-            .detections
-            .iter()
-            .filter(|d| d.class_id == 0)
-            .count() as i64;
+        let persons = meta.detections.iter().filter(|d| d.class_id == 0).count() as i64;
         let vehicles = meta
             .detections
             .iter()
@@ -4329,7 +4402,7 @@ fn streams_button(ui: &mut egui::Ui) -> egui::Response {
     let resp = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::new(1.0_f32, theme::BORDER))
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS as u8))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
         .inner_margin(egui::Margin {
             left: 10,
             right: 10,
@@ -4351,7 +4424,7 @@ fn streams_button(ui: &mut egui::Ui) -> egui::Response {
     if resp.hovered() {
         ui.painter().rect_filled(
             resp.rect,
-            egui::CornerRadius::same(theme::RADIUS as u8),
+            egui::CornerRadius::same(theme::RADIUS),
             theme::tint(Color32::WHITE, 0.06),
         );
     }
@@ -4614,11 +4687,13 @@ fn monitor_stage(
                         });
                         return;
                     }
-                    let avail = ui.available_size();
                     egui::ScrollArea::vertical()
                         .id_salt("mosaic_stage_scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            let gap = 6.0_f32;
+                            let header_h = 24.0_f32;
+                            let avail_w = ui.available_width();
                             let focus_ids: Vec<i64> = mains
                                 .iter()
                                 .copied()
@@ -4632,55 +4707,53 @@ fn monitor_stage(
                                     .filter(|c| feeds.contains_key(c) && !main_ids.contains(c))
                                     .collect();
                                 let strip_w = if rest_ids.is_empty() { 0.0 } else { 190.0 };
-                                let main_w =
-                                    (ui.available_width() - strip_w - 12.0).max(260.0);
+                                let main_w = (avail_w - strip_w - 12.0).max(260.0);
                                 let mcols = if main_ids.len() <= 1 { 1 } else { 2 };
+                                let cw = ((main_w - gap * (mcols as f32 - 1.0)) / mcols as f32)
+                                    .max(120.0);
+                                let ch = cw * 9.0 / 16.0 + header_h;
                                 ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
                                     ui.vertical(|ui| {
+                                        ui.set_width(main_w);
                                         ui.set_max_width(main_w);
-                                        egui::Grid::new("focus_mains_grid")
-                                            .spacing([6.0, 6.0])
-                                            .show(ui, |ui| {
-                                                for (i, cid) in main_ids.iter().enumerate() {
-                                                    let tw = (main_w
-                                                        - if mcols == 2 { 6.0 } else { 0.0 })
-                                                        / mcols as f32;
+                                        ui.spacing_mut().item_spacing.y = gap;
+                                        for row in main_ids.chunks(mcols) {
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                for cid in row {
                                                     let feed = feeds.get(cid);
-                                                    let cell_w =
-                                                        ui.available_width().min(tw);
-                                                    refresh_needed |= draw_camera_tile(
-                                                        ui,
-                                                        ctx,
-                                                        *cid,
-                                                        feed,
-                                                        fences,
-                                                        settings,
-                                                        state,
-                                                        api,
-                                                        textures,
-                                                        Vec2::new(
-                                                            cell_w,
-                                                            cell_w * 9.0 / 16.0,
-                                                        ),
-                                                        layout_mode,
-                                                        mains,
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(cw, ch),
+                                                        Layout::top_down(Align::Min),
+                                                        |ui| {
+                                                            ui.set_width(cw);
+                                                            refresh_needed |= draw_camera_tile(
+                                                                ui,
+                                                                ctx,
+                                                                *cid,
+                                                                feed,
+                                                                fences,
+                                                                settings,
+                                                                state,
+                                                                api,
+                                                                textures,
+                                                                Vec2::new(cw, cw * 9.0 / 16.0),
+                                                                layout_mode,
+                                                                mains,
+                                                            );
+                                                        },
                                                     );
-                                                    if (i + 1) % mcols == 0 {
-                                                        ui.end_row();
-                                                    }
                                                 }
                                             });
+                                        }
                                     });
                                     if !rest_ids.is_empty() {
                                         ui.vertical(|ui| {
-                                            ui.set_width(
-                                                strip_w.min(ui.available_width()).max(130.0),
-                                            );
+                                            ui.set_width(strip_w);
+                                            ui.set_max_width(strip_w);
                                             for cid in &rest_ids {
                                                 let feed = feeds.get(cid);
-                                                let sw = ui
-                                                    .available_width()
-                                                    .min(strip_w.max(130.0));
                                                 refresh_needed |= draw_camera_tile(
                                                     ui,
                                                     ctx,
@@ -4691,7 +4764,7 @@ fn monitor_stage(
                                                     state,
                                                     api,
                                                     textures,
-                                                    Vec2::new(sw, sw * 9.0 / 16.0),
+                                                    Vec2::new(strip_w, strip_w * 9.0 / 16.0),
                                                     layout_mode,
                                                     mains,
                                                 );
@@ -4714,34 +4787,40 @@ fn monitor_stage(
                                 } else {
                                     4
                                 };
-                                let tile_w = ((avail.x - 16.0 - (cols as f32 - 1.0) * 6.0)
-                                    / cols as f32)
+                                let cw = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
                                     .max(180.0);
-                                let tile_h = (tile_w * 9.0 / 16.0).max(120.0);
-                                egui::Grid::new("live_mosaic_grid")
-                                    .spacing([6.0, 6.0])
-                                    .show(ui, |ui| {
-                                        for (idx, cam_id) in tile_ids.iter().enumerate() {
+                                let th = (cw * 9.0 / 16.0).max(120.0);
+                                let ch = th + header_h;
+                                for row in tile_ids.chunks(cols) {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for cam_id in row {
                                             let feed = feeds.get(cam_id);
-                                            refresh_needed |= draw_camera_tile(
-                                                ui,
-                                                ctx,
-                                                *cam_id,
-                                                feed,
-                                                fences,
-                                                settings,
-                                                state,
-                                                api,
-                                                textures,
-                                                Vec2::new(tile_w, tile_h),
-                                                layout_mode,
-                                                mains,
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(cw, ch),
+                                                Layout::top_down(Align::Min),
+                                                |ui| {
+                                                    ui.set_width(cw);
+                                                    refresh_needed |= draw_camera_tile(
+                                                        ui,
+                                                        ctx,
+                                                        *cam_id,
+                                                        feed,
+                                                        fences,
+                                                        settings,
+                                                        state,
+                                                        api,
+                                                        textures,
+                                                        Vec2::new(cw, th),
+                                                        layout_mode,
+                                                        mains,
+                                                    );
+                                                },
                                             );
-                                            if (idx + 1) % cols == 0 {
-                                                ui.end_row();
-                                            }
                                         }
                                     });
+                                    ui.add_space(gap);
+                                }
                             }
                         });
                 });
@@ -4804,17 +4883,13 @@ fn monitor_draw_bar(
                             fence_reset_settings(state);
                         }
                         ui.add_space(14.0);
-                        let can_save = n >= need
-                            && fence_settings_error(&state.draft).is_none();
-                        if draw_bar_action(ui, "Save", can_save, theme::GREEN).clicked()
-                            && can_save
+                        let can_save = n >= need && fence_settings_error(&state.draft).is_none();
+                        if draw_bar_action(ui, "Save", can_save, theme::GREEN).clicked() && can_save
                         {
                             refresh |= save_fences(api, fences, state);
                         }
                         ui.add_space(14.0);
-                        if draw_bar_action(ui, "Undo pt", n > 0, theme::AMBER).clicked()
-                            && n > 0
-                        {
+                        if draw_bar_action(ui, "Undo pt", n > 0, theme::AMBER).clicked() && n > 0 {
                             state.draft.points.pop();
                         }
                     });
@@ -5876,7 +5951,7 @@ pub fn show_cameras(
             } else {
                 theme::empty_state(ui, "Loading streams...");
             }
-        
+
             });
 });
     show_connect_mobile_dialog(ctx, mobile_info, state);
@@ -6056,181 +6131,301 @@ pub fn show_models(
         .id_salt("models_scroll")
         .show(ui, |ui| {
             theme::panel(ui, "Active Surveillance Model", None, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("Active: {}", m["active"].as_str().unwrap_or("?")))
-                        .strong()
-                        .color(theme::TEXT),
-                );
-                if m["switching"].as_bool().unwrap_or(false) {
-                    ui.add(egui::Spinner::new().size(14.0));
-                    theme::status_badge(ui, "SWITCHING", theme::AMBER);
-                    if let Some(t) = m["switch_target"].as_str() {
-                        theme::small_mono(ui, format!("→ {t}"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Active: {}", m["active"].as_str().unwrap_or("?")))
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    if m["switching"].as_bool().unwrap_or(false) {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        theme::status_badge(ui, "SWITCHING", theme::AMBER);
+                        if let Some(t) = m["switch_target"].as_str() {
+                            theme::small_mono(ui, format!("→ {t}"));
+                        }
+                    }
+                    if let Some(e) = m["switch_error"].as_str().filter(|s| !s.is_empty()) {
+                        theme::status_badge(ui, "SWITCH FAILED", theme::RED);
+                        ui.label(RichText::new(e).color(theme::RED).size(11.5));
+                    }
+                    for (key, label) in [
+                        ("anpr_active", "ANPR"),
+                        ("weapon_active", "Weapon"),
+                        ("face_active", "Face"),
+                        ("vehicle_type_active", "Vehicle"),
+                    ] {
+                        let enabled = m[key]["enabled"].as_bool().unwrap_or(false);
+                        let loaded = m[key]["loaded"].as_bool().unwrap_or(false);
+                        if enabled || loaded {
+                            theme::status_badge(
+                                ui,
+                                &format!(
+                                    "{} {}",
+                                    label,
+                                    if enabled && loaded {
+                                        "ON"
+                                    } else if loaded {
+                                        "LOADED"
+                                    } else {
+                                        "OFF"
+                                    }
+                                ),
+                                if enabled && loaded {
+                                    theme::GREEN
+                                } else {
+                                    theme::MUTED
+                                },
+                            );
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                if let Some(profs) = m["profiles"].as_object() {
+                    for (name, p) in profs {
+                        theme::card(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(p["label"].as_str().unwrap_or(name.as_str()))
+                                        .strong()
+                                        .color(theme::TEXT),
+                                );
+                                theme::small_mono(ui, name);
+                                if p["ref"].as_bool().unwrap_or(false) {
+                                    theme::status_badge(ui, "REGISTRY", theme::CYAN);
+                                }
+                                let delta = p["delta"].as_f64().or_else(|| {
+                                    Some(p["ft_mAP"].as_f64()? - p["base_mAP"].as_f64()?)
+                                });
+                                if let Some(d) = delta {
+                                    let col = if d >= 0.0 { theme::GREEN } else { theme::RED };
+                                    theme::status_badge(ui, &format!("{:+.3} mAP", d), col);
+                                }
+                                if let Some(w) = p["weights"].as_str() {
+                                    theme::small_mono(ui, w);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button("Activate").clicked() {
+                                        let configured = p["configured"].as_bool().unwrap_or(false);
+                                        let body = if configured && p["weights"].is_string() {
+                                            json!({ "profile": name })
+                                        } else {
+                                            json!({ "weights_ref": name })
+                                        };
+                                        match api.post_json("/api/switch-model", &body) {
+                                            Ok(_) => {
+                                                ok_toast(
+                                                    state,
+                                                    format!("Switching model to {name}"),
+                                                );
+                                                refresh = true;
+                                            }
+                                            Err(e) => err_toast(state, e),
+                                        }
+                                    }
+                                });
+                            });
+                        });
                     }
                 }
-                if let Some(e) = m["switch_error"].as_str().filter(|s| !s.is_empty()) {
-                    theme::status_badge(ui, "SWITCH FAILED", theme::RED);
-                    ui.label(RichText::new(e).color(theme::RED).size(11.5));
-                }
-                for (key, label) in [
-                    ("anpr_active", "ANPR"),
-                    ("weapon_active", "Weapon"),
-                    ("face_active", "Face"),
-                    ("vehicle_type_active", "Vehicle"),
-                ] {
-                    let enabled = m[key]["enabled"].as_bool().unwrap_or(false);
-                    let loaded = m[key]["loaded"].as_bool().unwrap_or(false);
-                    if enabled || loaded {
-                        theme::status_badge(
-                            ui,
-                            &format!(
-                                "{} {}",
-                                label,
-                                if enabled && loaded {
-                                    "ON"
-                                } else if loaded {
-                                    "LOADED"
-                                } else {
-                                    "OFF"
-                                }
-                            ),
-                            if enabled && loaded {
-                                theme::GREEN
-                            } else {
-                                theme::MUTED
-                            },
+
+                ui.add_space(6.0);
+            });
+            ui.add_space(12.0);
+
+            // ── Continually learned & thermal models (registry) ────────
+            let reg: Vec<(String, Value)> = m["registry"]
+                .as_object()
+                .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            theme::panel(
+                ui,
+                &format!("Continually Learned & Thermal Models ({})", reg.len()),
+                None,
+                |ui| {
+                    if reg.is_empty() {
+                        ui.label(
+                            RichText::new("No custom fine-tuned models registered yet.")
+                                .size(12.0)
+                                .color(theme::MUTED),
                         );
                     }
-                }
-            });
-            ui.add_space(4.0);
-            if let Some(profs) = m["profiles"].as_object() {
-                for (name, p) in profs {
-                    theme::card(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(p["label"].as_str().unwrap_or(name.as_str()))
-                                    .strong()
-                                    .color(theme::TEXT),
-                            );
-                            theme::small_mono(ui, name);
-                            if p["ref"].as_bool().unwrap_or(false) {
-                                theme::status_badge(ui, "REGISTRY", theme::CYAN);
-                            }
-                            let delta = p["delta"]
-                                .as_f64()
-                                .or_else(|| Some(p["ft_mAP"].as_f64()? - p["base_mAP"].as_f64()?));
-                            if let Some(d) = delta {
-                                let col = if d >= 0.0 { theme::GREEN } else { theme::RED };
-                                theme::status_badge(ui, &format!("{:+.3} mAP", d), col);
-                            }
-                            if let Some(w) = p["weights"].as_str() {
-                                theme::small_mono(ui, w);
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Activate").clicked() {
-                                    let configured = p["configured"].as_bool().unwrap_or(false);
-                                    let body = if configured && p["weights"].is_string() {
-                                        json!({ "profile": name })
-                                    } else {
-                                        json!({ "weights_ref": name })
-                                    };
-                                    match api.post_json("/api/switch-model", &body) {
-                                        Ok(_) => {
-                                            ok_toast(state, format!("Switching model to {name}"));
-                                            refresh = true;
-                                        }
-                                        Err(e) => err_toast(state, e),
-                                    }
-                                }
-                            });
-                        });
-                    });
-                }
-            }
-
-            ui.add_space(6.0);
-            
-            });
-theme::panel(ui, "Specialized Sub-Models (Weapons, ANPR, Posture)", None, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                model_subcard(
-                    ui,
-                    "Weapon",
-                    m.get("weapon_active"),
-                    find_registry_entry(m, &["weapon"]),
-                    status.as_ref().and_then(|s| s.get("weapon")),
-                );
-                model_subcard(
-                    ui,
-                    "ANPR",
-                    m.get("anpr_active"),
-                    find_registry_entry(m, &["anpr", "plate"]),
-                    status.as_ref().and_then(|s| s.get("anpr")),
-                );
-                model_subcard(
-                    ui,
-                    "Posture",
-                    m.get("posture_active").or_else(|| m.get("pose_active")),
-                    find_registry_entry(m, &["posture", "pose"]),
-                    status.as_ref().and_then(|s| {
-                        s.get("posture")
-                            .or_else(|| s.get("pose"))
-                            .or_else(|| s.get("behaviour"))
-                    }),
-                );
-            });
-
-            ui.add_space(6.0);
-            
-            });
-theme::panel(ui, "Model Training & Fine-Tuning Studio", None, |ui| {
-            theme::card(ui, |ui| {
-                refresh |= retrain_controls(ui, api, state, false);
-                ui.add_space(4.0);
-                show_train_status(ui, status.as_ref());
-            });
-
-            ui.add_space(6.0);
-            
-            });
-theme::panel(ui, &format!("All Model Files & Future Weights Scanner ({} files in models/)", m["files"].as_array().map(|a| a.len()).unwrap_or(0)), None, |ui| {
-            if let Some(files) = m["files"].as_array() {
-                if files.is_empty() {
-                    theme::empty_state(ui, "No weight files found in models directory");
-                }
-                for f in files {
-                    let fname = f["filename"].as_str().unwrap_or("?");
-                    let size_mb = f["size_mb"].as_f64().unwrap_or(0.0);
-                    theme::card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            theme::mono(ui, fname);
-                            theme::small_mono(ui, format!("{:.1} MB", size_mb));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Activate").clicked() {
-                                    match api.post_json(
-                                        "/api/switch-model",
-                                        &json!({ "weights": fname }),
-                                    ) {
-                                        Ok(_) => {
-                                            ok_toast(
-                                                state,
-                                                format!("Switching weights to {fname}"),
+                    let active_name = m["active"].as_str().unwrap_or("");
+                    for (name, item) in &reg {
+                        let label = item["label"].as_str().unwrap_or(name.as_str());
+                        let is_active =
+                            name == active_name || item["weights"].as_str() == Some(active_name);
+                        let base = item["base_mAP"].as_f64();
+                        let ft = item["ft_mAP"].as_f64();
+                        let delta = item["delta"].as_f64().or_else(|| Some(ft? - base?));
+                        theme::card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(label).strong().size(13.0).color(
+                                            if is_active { theme::GREEN } else { theme::TEXT },
+                                        ));
+                                        if let Some(d) = delta {
+                                            theme::status_badge(
+                                                ui,
+                                                &format!(
+                                                    "{}{:.1} mAP",
+                                                    if d >= 0.0 { "+" } else { "" },
+                                                    d * 100.0
+                                                ),
+                                                if d >= 0.0 { theme::GREEN } else { theme::RED },
                                             );
-                                            refresh = true;
                                         }
-                                        Err(e) => err_toast(state, e),
+                                    });
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Dataset: {}  •  Base: {} → Fine-Tuned: {}",
+                                            item["dataset"].as_str().unwrap_or("Custom Harvest"),
+                                            base.map(|v| format!("{:.1}%", v * 100.0))
+                                                .unwrap_or_else(|| "-".into()),
+                                            ft.map(|v| format!("{:.1}%", v * 100.0))
+                                                .unwrap_or_else(|| "-".into()),
+                                        ))
+                                        .size(11.0)
+                                        .color(theme::MUTED),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let text = RichText::new(if is_active {
+                                        "Active"
+                                    } else {
+                                        "Hot-Swap"
+                                    })
+                                    .size(11.0)
+                                    .color(if is_active {
+                                        theme::GREEN
+                                    } else {
+                                        Color32::BLACK
+                                    });
+                                    let btn = egui::Button::new(text)
+                                        .fill(if is_active {
+                                            theme::tint(theme::GREEN, 0.2)
+                                        } else {
+                                            theme::GREEN
+                                        })
+                                        .stroke(Stroke::NONE);
+                                    if ui.add_enabled(!is_active, btn).clicked() {
+                                        match api.post_json(
+                                            "/api/switch-model",
+                                            &json!({ "weights_ref": name }),
+                                        ) {
+                                            Ok(_) => {
+                                                ok_toast(
+                                                    state,
+                                                    format!("Switching model to {name}"),
+                                                );
+                                                refresh = true;
+                                            }
+                                            Err(e) => err_toast(state, e),
+                                        }
                                     }
-                                }
+                                });
                             });
                         });
+                        ui.add_space(6.0);
+                    }
+                },
+            );
+            ui.add_space(12.0);
+
+            theme::panel(
+                ui,
+                "Specialized Sub-Models (Weapons, ANPR, Posture)",
+                None,
+                |ui| {
+                    // The reference stacks the three sub-model cards in a
+                    // column; a wrapped row clipped the third card.
+                    ui.vertical(|ui| {
+                        model_subcard(
+                            ui,
+                            "Weapon",
+                            m.get("weapon_active"),
+                            find_registry_entry(m, &["weapon"]),
+                            status.as_ref().and_then(|s| s.get("weapon")),
+                        );
+                        ui.add_space(10.0);
+                        model_subcard(
+                            ui,
+                            "ANPR",
+                            m.get("anpr_active"),
+                            find_registry_entry(m, &["anpr", "plate"]),
+                            status.as_ref().and_then(|s| s.get("anpr")),
+                        );
+                        ui.add_space(10.0);
+                        model_subcard(
+                            ui,
+                            "Posture",
+                            m.get("posture_active").or_else(|| m.get("pose_active")),
+                            find_registry_entry(m, &["posture", "pose"]),
+                            status.as_ref().and_then(|s| {
+                                s.get("posture")
+                                    .or_else(|| s.get("pose"))
+                                    .or_else(|| s.get("behaviour"))
+                            }),
+                        );
                     });
-                }
-            }
-        
+
+                    ui.add_space(6.0);
+                },
+            );
+            ui.add_space(12.0);
+            theme::panel(
+                ui,
+                &format!(
+                    "All Model Files & Future Weights Scanner ({} files in models/)",
+                    m["files"].as_array().map(|a| a.len()).unwrap_or(0)
+                ),
+                None,
+                |ui| {
+                    if let Some(files) = m["files"].as_array() {
+                        if files.is_empty() {
+                            theme::empty_state(ui, "No weight files found in models directory");
+                        }
+                        for f in files {
+                            let fname = f["filename"].as_str().unwrap_or("?");
+                            let size_mb = f["size_mb"].as_f64().unwrap_or(0.0);
+                            theme::card(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    theme::mono(ui, fname);
+                                    theme::small_mono(ui, format!("{:.1} MB", size_mb));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.button("Activate").clicked() {
+                                            match api.post_json(
+                                                "/api/switch-model",
+                                                &json!({ "weights": fname }),
+                                            ) {
+                                                Ok(_) => {
+                                                    ok_toast(
+                                                        state,
+                                                        format!("Switching weights to {fname}"),
+                                                    );
+                                                    refresh = true;
+                                                }
+                                                Err(e) => err_toast(state, e),
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    }
+                },
+            );
+            ui.add_space(12.0);
+            theme::panel(ui, "Model Training & Fine-Tuning Studio", None, |ui| {
+                theme::card(ui, |ui| {
+                    refresh |= retrain_controls(ui, api, state, false);
+                    ui.add_space(4.0);
+                    show_train_status(ui, status.as_ref());
+                });
+
+                ui.add_space(6.0);
             });
-});
+        });
     refresh
 }
 
@@ -6274,6 +6469,10 @@ fn reveal_local_file(path: Option<&str>, state: &mut UiState) {
     );
 }
 
+/// Snapshots destination: the reference `SnapshotsPanel` result grid (camera
+/// and reason filter chips, one tile per intrusion snapshot, tile click opens
+/// the annotated/raw viewer) followed by the incident-clip list whose Preview
+/// button opens the frame scrubber (`/api/clips/{cam}/{file}/frame|info`).
 pub fn show_clips_snaps(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -6283,90 +6482,303 @@ pub fn show_clips_snaps(
     evidence: Option<&Value>,
     state: &mut UiState,
 ) -> bool {
-    theme::panel(
-        ui,
-        &format!(
-            "Snapshots & Incident Clips ({} clips · {} snapshots)",
-            clips
-                .and_then(|v| v["clips"].as_array())
-                .map(|a| a.len())
-                .unwrap_or(0),
-            snapshots
+    egui::ScrollArea::vertical()
+        .id_salt("clips_snaps_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // ── Snapshots grid (reference SnapshotsPanel) ─────────────────
+            let snaps: Vec<Value> = snapshots
                 .and_then(|v| v["snapshots"].as_array())
-                .map(|a| a.len())
-                .unwrap_or(0)
-        ),
-        None,
-        |ui| {
-    ui.horizontal_wrapped(|ui| {
-        if let Some(ev) = evidence {
-            let ok = ev["ok"].as_bool().unwrap_or(false);
-            theme::status_badge(
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            let cams: Vec<i64> = snaps
+                .iter()
+                .filter_map(|s| s["cam_id"].as_i64())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let reasons: Vec<String> = snaps
+                .iter()
+                .filter_map(|s| s["reason"].as_str())
+                .filter(|r| !r.is_empty())
+                .map(str::to_string)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let tag_color = |reason: &str| match reason {
+                "weapon" | "breach" => theme::RED,
+                "posture" => theme::AMBER,
+                _ => theme::CYAN,
+            };
+            let filtered: Vec<&Value> = snaps
+                .iter()
+                .filter(|s| {
+                    if let Some(c) = state.snap_cam {
+                        if s["cam_id"].as_i64() != Some(c) {
+                            return false;
+                        }
+                    }
+                    if let Some(r) = &state.snap_reason_sel {
+                        if s["reason"].as_str() != Some(r.as_str()) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+            theme::panel(
                 ui,
-                &format!(
-                    "SHA-256 CHAIN {} ({} records)",
-                    if ok { "VERIFIED" } else { "TAMPERED" },
-                    ev["records"].as_i64().unwrap_or(0)
-                ),
-                if ok { theme::GREEN } else { theme::RED },
+                &format!("Snapshots  ({}/{})", filtered.len(), snaps.len()),
+                None,
+                |ui| {
+                    if !snaps.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            if ref_chip(ui, "All cams", state.snap_cam.is_none(), theme::GREEN)
+                                .clicked()
+                            {
+                                state.snap_cam = None;
+                            }
+                            for c in &cams {
+                                if ref_chip(
+                                    ui,
+                                    &format!("CAM-{:02}", c + 1),
+                                    state.snap_cam == Some(*c),
+                                    theme::GREEN,
+                                )
+                                .clicked()
+                                {
+                                    state.snap_cam = Some(*c);
+                                }
+                            }
+                            ui.add_space(8.0);
+                            if ref_chip(
+                                ui,
+                                "All",
+                                state.snap_reason_sel.is_none(),
+                                theme::GREEN,
+                            )
+                            .clicked()
+                            {
+                                state.snap_reason_sel = None;
+                            }
+                            for r in &reasons {
+                                if ref_chip(
+                                    ui,
+                                    r,
+                                    state.snap_reason_sel.as_deref() == Some(r.as_str()),
+                                    tag_color(r),
+                                )
+                                .clicked()
+                                {
+                                    state.snap_reason_sel = Some(r.clone());
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        theme::divider(ui);
+                        ui.add_space(8.0);
+                    }
+                    if snapshots.is_none() {
+                        theme::empty_state(ui, "Loading snapshots...");
+                        return;
+                    }
+                    if snaps.is_empty() {
+                        theme::empty_state(
+                            ui,
+                            "No snapshots.\nThey appear on a fence breach, a weapon, or a crouch / lying.",
+                        );
+                        return;
+                    }
+                    if filtered.is_empty() {
+                        theme::empty_state(ui, "No snapshots match these filters.");
+                        return;
+                    }
+                    let items: Vec<PreviewItem> = filtered
+                        .iter()
+                        .map(|s| {
+                            let cam = ji64(s, &["cam_id"]).unwrap_or(0);
+                            let file = jstr(s, &["file", "raw_file"]).unwrap_or("");
+                            let url = if file.is_empty() {
+                                String::new()
+                            } else {
+                                media_path("/snap", cam, file)
+                            };
+                            let reason = s["reason"].as_str().unwrap_or("");
+                            let detail = s["detail"].as_str().unwrap_or("");
+                            let mut label = format!(
+                                "CAM-{:02} · {}",
+                                cam + 1,
+                                if reason.is_empty() {
+                                    "snapshot".to_string()
+                                } else {
+                                    reason.to_uppercase()
+                                }
+                            );
+                            if !detail.is_empty() {
+                                label.push_str(&format!(" · {detail}"));
+                            }
+                            PreviewItem {
+                                url: url.clone(),
+                                raw_url: jstr(s, &["raw_file", "file"])
+                                    .map(|f| media_path("/snap", cam, f)),
+                                label,
+                                play_url: format!("{}{}", api.base, url),
+                                event_id: jstr(s, &["event_id", "id"]).map(str::to_string),
+                                acked: jstr(s, &["acked_by"]).is_some(),
+                                ..Default::default()
+                            }
+                        })
+                        .collect();
+                    let mut clicked: Option<usize> = None;
+                    result_grid(ui, filtered.len(), 280.0, 12.0, &mut |ui, idx, tw, th| {
+                        let s = filtered[idx];
+                        let item = &items[idx];
+                        let cam = s["cam_id"].as_i64().unwrap_or(0);
+                        let reason = s["reason"].as_str().unwrap_or("");
+                        let detail = s["detail"].as_str().unwrap_or("");
+                        let ts = s["ts"].as_f64().unwrap_or(0.0);
+                        egui::Frame::new()
+                            .fill(theme::SURFACE_ALT)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                            .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+                            .inner_margin(egui::Margin::same(0))
+                            .show(ui, |ui| {
+                                ui.set_width(tw);
+                                let img_h = (th - 46.0).max(40.0);
+                                let resp = if item.url.is_empty() {
+                                    let (rect, r) =
+                                        ui.allocate_exact_size(Vec2::new(tw, img_h), Sense::click());
+                                    ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+                                    r
+                                } else {
+                                    thumb(ui, ctx, api, state, &item.url, Vec2::new(tw, img_h))
+                                };
+                                if resp.clicked() {
+                                    clicked = Some(idx);
+                                }
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(8.0);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new(format!("CAM-{:02}", cam + 1))
+                                            .size(11.0)
+                                            .strong()
+                                            .color(theme::TEXT),
+                                    );
+                                    let mut label = reason.to_uppercase();
+                                    if !detail.is_empty() {
+                                        label.push_str(&format!(" · {detail}"));
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(label)
+                                                .size(10.0)
+                                                .strong()
+                                                .color(tag_color(reason)),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(hms(ts)).size(10.0).color(theme::MUTED),
+                                        );
+                                    });
+                                });
+                            });
+                    });
+                    if let Some(idx) = clicked {
+                        open_preview_list(ctx, api, state, items, idx);
+                    }
+                },
             );
-        } else {
-            theme::status_badge(ui, "CHAIN UNKNOWN", theme::MUTED);
-        }
-    });
-    ui.add_space(4.0);
-    ui.columns(2, |cols| {
-        theme::section_header(&mut cols[0], "Incident Clips");
-        cols[0].horizontal_wrapped(|ui| {
-            theme::field_label(ui, "cam");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.clip_cam_filter)
-                    .hint_text("all")
-                    .desired_width(42.0),
-            );
-            theme::field_label(ui, "reason");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.clip_reason)
-                    .hint_text("filter")
-                    .desired_width(100.0),
-            );
-            if ui.small_button("Clear").clicked() {
-                state.clip_cam_filter.clear();
-                state.clip_reason.clear();
-            }
-        });
-        if let Some(arr) = clips.and_then(|v| v["clips"].as_array()) {
-            let filtered: Vec<&Value> = arr
+            ui.add_space(12.0);
+
+            // ── Incident clips (source of the frame scrubber) ─────────────
+            let clip_arr: Vec<Value> = clips
+                .and_then(|v| v["clips"].as_array())
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            let clip_filtered: Vec<&Value> = clip_arr
                 .iter()
                 .filter(|c| matches_filters(&state.clip_cam_filter, &state.clip_reason, c))
                 .collect();
-            theme::small_mono(
-                &mut cols[0],
-                format!("{} / {} clips", filtered.len(), arr.len()),
-            );
-            let clip_items: Vec<PreviewItem> = filtered
-                .iter()
-                .map(|c| {
-                    let cam = ji64(c, &["cam_id"]).unwrap_or(0);
-                    let file = jstr(c, &["file"]).unwrap_or("");
-                    PreviewItem {
-                        url: jstr(c, &["thumb", "poster", "snap", "snapshot"])
-                            .map(|f| media_path("/snap", cam, f))
-                            .unwrap_or_default(),
-                        label: file.to_string(),
-                        raw_url: jstr(c, &["raw_file"]).map(|f| media_path("/clips", cam, f)),
-                        event_id: jstr(c, &["event_id", "id"]).map(str::to_string),
-                        acked: jstr(c, &["acked_by"]).is_some(),
-                        clip: Some((*c).clone()),
-                        play_url: format!("{}/clips/{cam}/{file}", api.base),
+            theme::panel(
+                ui,
+                &format!(
+                    "Incident Clips  ({}/{})",
+                    clip_filtered.len(),
+                    clip_arr.len()
+                ),
+                None,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(ev) = evidence {
+                            let ok = ev["ok"].as_bool().unwrap_or(false);
+                            theme::status_badge(
+                                ui,
+                                &format!(
+                                    "SHA-256 CHAIN {} ({} records)",
+                                    if ok { "VERIFIED" } else { "TAMPERED" },
+                                    ev["records"].as_i64().unwrap_or(0)
+                                ),
+                                if ok { theme::GREEN } else { theme::RED },
+                            );
+                        } else {
+                            theme::status_badge(ui, "CHAIN UNKNOWN", theme::MUTED);
+                        }
+                        theme::field_label(ui, "cam");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.clip_cam_filter)
+                                .hint_text("all")
+                                .desired_width(42.0),
+                        );
+                        theme::field_label(ui, "reason");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.clip_reason)
+                                .hint_text("filter")
+                                .desired_width(100.0),
+                        );
+                        if ui.small_button("Clear").clicked() {
+                            state.clip_cam_filter.clear();
+                            state.clip_reason.clear();
+                        }
+                    });
+                    theme::small_mono(ui, "Preview opens the clip frame scrubber (drag the timeline to fetch frames at 0.1s steps)");
+                    if clips.is_none() {
+                        ui.label("Loading clips...");
+                        return;
                     }
-                })
-                .collect();
-            egui::ScrollArea::vertical()
-                .id_salt("clips_scroll")
-                .max_height(620.0)
-                .show(&mut cols[0], |ui| {
-                    for (idx, c) in filtered.iter().enumerate() {
+                    if clip_arr.is_empty() {
+                        theme::empty_state(ui, "No incident clips recorded yet.");
+                        return;
+                    }
+                    if clip_filtered.is_empty() {
+                        theme::empty_state(ui, "No clips match these filters.");
+                        return;
+                    }
+                    let clip_items: Vec<PreviewItem> = clip_filtered
+                        .iter()
+                        .map(|c| {
+                            let cam = ji64(c, &["cam_id"]).unwrap_or(0);
+                            let file = jstr(c, &["file"]).unwrap_or("");
+                            PreviewItem {
+                                url: jstr(c, &["thumb", "poster", "snap", "snapshot"])
+                                    .map(|f| media_path("/snap", cam, f))
+                                    .unwrap_or_default(),
+                                label: file.to_string(),
+                                raw_url: jstr(c, &["raw_file"])
+                                    .map(|f| media_path("/clips", cam, f)),
+                                event_id: jstr(c, &["event_id", "id"]).map(str::to_string),
+                                acked: jstr(c, &["acked_by"]).is_some(),
+                                clip: Some((*c).clone()),
+                                play_url: format!("{}/clips/{cam}/{file}", api.base),
+                            }
+                        })
+                        .collect();
+                    for (idx, c) in clip_filtered.iter().enumerate() {
                         let c = *c;
                         let file = c["file"].as_str().unwrap_or("");
                         let reason = c["reason"].as_str().unwrap_or("");
@@ -6377,12 +6789,21 @@ pub fn show_clips_snaps(
                             ui.horizontal_wrapped(|ui| {
                                 theme::status_badge(ui, sev, theme::severity_color(sev));
                                 ui.label(RichText::new(reason).strong().color(theme::TEXT));
-                                theme::small_mono(ui, format!("CAM-{:02} {dur:.1}s", cam + 1));
+                                theme::small_mono(
+                                    ui,
+                                    format!("CAM-{:02} {dur:.1}s", cam + 1),
+                                );
                             });
                             ui.horizontal_wrapped(|ui| {
                                 let url = format!("{}/clips/{cam}/{file}", api.base);
                                 if ui.small_button("Preview").clicked() {
-                                    open_preview_list(ctx, api, state, clip_items.clone(), idx);
+                                    open_preview_list(
+                                        ctx,
+                                        api,
+                                        state,
+                                        clip_items.clone(),
+                                        idx,
+                                    );
                                 }
                                 if ui.small_button("Quick Open").clicked() {
                                     let _ = std::process::Command::new("cmd")
@@ -6390,8 +6811,9 @@ pub fn show_clips_snaps(
                                         .spawn();
                                 }
                                 if ui.small_button("Folder").clicked() {
-                                    let local =
-                                        c["path"].as_str().or_else(|| c["abs_path"].as_str());
+                                    let local = c["path"]
+                                        .as_str()
+                                        .or_else(|| c["abs_path"].as_str());
                                     reveal_local_file(local, state);
                                 }
                             });
@@ -6404,97 +6826,9 @@ pub fn show_clips_snaps(
                             }
                         });
                     }
-                });
-        } else {
-            cols[0].label("Loading clips...");
-        }
-
-        theme::section_header(&mut cols[1], "Snapshots");
-        cols[1].horizontal_wrapped(|ui| {
-            theme::field_label(ui, "cam");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.snap_cam_filter)
-                    .hint_text("all")
-                    .desired_width(42.0),
+                },
             );
-            theme::field_label(ui, "reason");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.snap_reason)
-                    .hint_text("filter")
-                    .desired_width(100.0),
-            );
-            if ui.small_button("Clear").clicked() {
-                state.snap_cam_filter.clear();
-                state.snap_reason.clear();
-            }
         });
-        if let Some(arr) = snapshots.and_then(|v| v["snapshots"].as_array()) {
-            let filtered: Vec<&Value> = arr
-                .iter()
-                .filter(|s| matches_filters(&state.snap_cam_filter, &state.snap_reason, s))
-                .collect();
-            theme::small_mono(
-                &mut cols[1],
-                format!("{} / {} snapshots", filtered.len(), arr.len()),
-            );
-            let snap_items: Vec<PreviewItem> = filtered
-                .iter()
-                .map(|s| {
-                    let cam = ji64(s, &["cam_id"]).unwrap_or(0);
-                    let file = jstr(s, &["file"]).unwrap_or("");
-                    PreviewItem {
-                        url: format!("/snap/{cam}/{file}"),
-                        label: file.to_string(),
-                        raw_url: jstr(s, &["raw_file"]).map(|f| media_path("/snap", cam, f)),
-                        event_id: jstr(s, &["event_id", "id"]).map(str::to_string),
-                        acked: jstr(s, &["acked_by"]).is_some(),
-                        clip: None,
-                        play_url: format!("{}/snap/{cam}/{file}", api.base),
-                    }
-                })
-                .collect();
-            egui::ScrollArea::vertical()
-                .id_salt("snaps_scroll")
-                .max_height(620.0)
-                .show(&mut cols[1], |ui| {
-                    for (idx, s) in filtered.iter().enumerate() {
-                        let s = *s;
-                        let file = s["file"].as_str().unwrap_or("");
-                        let reason = s["reason"].as_str().unwrap_or("");
-                        let cam = s["cam_id"].as_i64().unwrap_or(0);
-                        let sev = s["severity"].as_str().unwrap_or("Normal");
-                        theme::card(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                theme::status_badge(ui, sev, theme::severity_color(sev));
-                                ui.label(RichText::new(reason).strong().color(theme::TEXT));
-                                theme::small_mono(ui, format!("CAM-{:02}", cam + 1));
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.small_button("Preview").clicked() && !file.is_empty() {
-                                    open_preview_list(ctx, api, state, snap_items.clone(), idx);
-                                }
-                                if ui.small_button("Quick Open").clicked() && !file.is_empty() {
-                                    let url = format!("{}/snap/{cam}/{file}", api.base);
-                                    let _ = std::process::Command::new("cmd")
-                                        .args(["/c", "start", "", &url])
-                                        .spawn();
-                                }
-                                if ui.small_button("Folder").clicked() {
-                                    let local =
-                                        s["path"].as_str().or_else(|| s["abs_path"].as_str());
-                                    reveal_local_file(local, state);
-                                }
-                            });
-                            theme::small_mono(ui, file);
-                        });
-                    }
-                });
-        } else {
-            cols[1].label("Loading snapshots...");
-        }
-    });
-        },
-    );
     false
 }
 
@@ -6609,83 +6943,257 @@ fn watchlist_editor(
     refresh
 }
 
+/// Reference `_typeLabel` for ANPR vehicle classes.
+fn anpr_type_label(t: &str) -> String {
+    match t {
+        "two_wheeler" => "2-wheeler".into(),
+        "pickup_truck" => "Pickup truck".into(),
+        "auto_rickshaw" => "Auto".into(),
+        "unknown" => "Unknown".into(),
+        _ => {
+            let mut cs = t.chars();
+            match cs.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + cs.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// "Previous" chip (reference `_chip`): filled accent when selected, outlined
+/// muted otherwise.
+fn ref_chip(ui: &mut egui::Ui, label: &str, on: bool, accent: Color32) -> egui::Response {
+    theme::seg(ui, label, on, accent)
+}
+
+/// `GET /api/anpr/results` grid — one tile per vehicle arrival with its
+/// picture, plate and vehicle type; camera + type filter chips; tile click
+/// opens the zoomable viewer.
 pub fn show_anpr(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     api: &ApiClient,
     anpr: Option<&Value>,
-    watchlists: Option<&Value>,
+    _watchlists: Option<&Value>,
     state: &mut UiState,
 ) -> bool {
-    let mut refresh = false;
+    let rows: Vec<Value> = anpr
+        .and_then(|v| v["results"].as_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let loaded = anpr.is_some();
+
+    let cams: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r["cam_id"].as_i64())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut types: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r["vehicle_type"].as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    types.sort();
+
+    let filtered: Vec<&Value> = rows
+        .iter()
+        .filter(|r| {
+            if let Some(c) = state.anpr_cam {
+                if r["cam_id"].as_i64() != Some(c) {
+                    return false;
+                }
+            }
+            if let Some(t) = &state.anpr_type {
+                if r["vehicle_type"].as_str() != Some(t.as_str()) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
     egui::ScrollArea::vertical()
         .id_salt("anpr_scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            theme::panel(ui, "Plate Watchlists & BOLO", None, |ui| {
-            refresh |= watchlist_editor(
+            theme::panel(
                 ui,
-                api,
-                watchlists,
-                state,
-                &["plate_bolo", "plate_whitelist"],
-            );
-            ui.add_space(6.0);
-            
-            });
-theme::panel(ui, "Recent ANPR Reads", None, |ui| {
-            if let Some(arr) = anpr.and_then(|v| v["results"].as_array()) {
-                if arr.is_empty() {
-                    theme::empty_state(ui, "No plate reads yet");
-                }
-                for r in arr.iter().take(60) {
-                    let cam = r["cam_id"].as_i64().unwrap_or(0);
-                    let plate = r["plate"].as_str().unwrap_or("-");
-                    let file = r["file"]
-                        .as_str()
-                        .or_else(|| r["snap"].as_str())
-                        .unwrap_or("");
-                    let conf = r["plate_conf"].as_f64().unwrap_or(0.0) * 100.0;
-                    let vt = r["vehicle_type"].as_str().unwrap_or("-");
-                    theme::card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if !file.is_empty() {
-                                let url = format!("/anpr_snap/{cam}/{file}");
-                                let resp = thumb(ui, ctx, api, state, &url, Vec2::new(96.0, 54.0));
-                                if resp.clicked() {
-                                    open_preview(ctx, api, state, &url, file);
+                &format!("ANPR  ({}/{})", filtered.len(), rows.len()),
+                None,
+                |ui| {
+                    if !rows.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            if ref_chip(ui, "All cams", state.anpr_cam.is_none(), theme::GREEN)
+                                .clicked()
+                            {
+                                state.anpr_cam = None;
+                            }
+                            for c in &cams {
+                                if ref_chip(
+                                    ui,
+                                    &format!("CAM-{:02}", c + 1),
+                                    state.anpr_cam == Some(*c),
+                                    theme::GREEN,
+                                )
+                                .clicked()
+                                {
+                                    state.anpr_cam = Some(*c);
                                 }
                             }
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    theme::status_badge(ui, plate, theme::PLATE);
-                                    theme::small_mono(ui, format!("{conf:.0}%"));
-                                    theme::small_mono(ui, format!("CAM-{:02}", cam + 1));
-                                });
-                                theme::small_mono(
+                            ui.add_space(8.0);
+                            if ref_chip(ui, "All types", state.anpr_type.is_none(), theme::GREEN)
+                                .clicked()
+                            {
+                                state.anpr_type = None;
+                            }
+                            for t in &types {
+                                if ref_chip(
                                     ui,
-                                    format!(
-                                        "vehicle={} color={} confidence={:.2}",
-                                        vt,
-                                        r["vehicle_color"].as_str().unwrap_or("-"),
-                                        r["confidence"].as_f64().unwrap_or(0.0)
-                                    ),
-                                );
-                                if let Some(ts) = r["ts"].as_f64() {
-                                    theme::small_mono(ui, format!("ts {ts:.0}"));
+                                    &anpr_type_label(t),
+                                    state.anpr_type.as_deref() == Some(t.as_str()),
+                                    theme::GREEN,
+                                )
+                                .clicked()
+                                {
+                                    state.anpr_type = Some(t.clone());
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        theme::divider(ui);
+                        ui.add_space(8.0);
+                    }
+                    if !loaded {
+                        theme::empty_state(ui, "Loading ANPR results...");
+                        return;
+                    }
+                    if rows.is_empty() {
+                        theme::empty_state(
+                            ui,
+                            "No ANPR results yet.\nThey appear the moment a vehicle is detected on a stream.",
+                        );
+                        return;
+                    }
+                    if filtered.is_empty() {
+                        theme::empty_state(ui, "No ANPR results match these filters.");
+                        return;
+                    }
+                    let items: Vec<PreviewItem> = filtered
+                        .iter()
+                        .map(|r| {
+                            let cam = r["cam_id"].as_i64().unwrap_or(0);
+                            let file = r["file"].as_str().unwrap_or("");
+                            let plate = r["plate"].as_str().unwrap_or("");
+                            let vt = r["vehicle_type"].as_str().unwrap_or("");
+                            let mut label = format!(
+                                "CAM-{:02} · {}",
+                                cam + 1,
+                                if plate.is_empty() { "plate unread" } else { plate }
+                            );
+                            if !vt.is_empty() {
+                                label.push_str(&format!(" · {}", anpr_type_label(vt)));
+                            }
+                            let url = if file.is_empty() {
+                                String::new()
+                            } else {
+                                media_path("/anpr_snap", cam, file)
+                            };
+                            PreviewItem {
+                                play_url: format!("{}{}", api.base, url),
+                                url,
+                                label,
+                                ..Default::default()
+                            }
+                        })
+                        .collect();
+                    let n = filtered.len();
+                    let mut clicked: Option<usize> = None;
+                    result_grid(ui, n, 280.0, 12.0, &mut |ui, idx, tw, th| {
+                        let r = filtered[idx];
+                        let item = &items[idx];
+                        let cam = r["cam_id"].as_i64().unwrap_or(0);
+                        let plate = r["plate"].as_str().unwrap_or("");
+                        let vt = r["vehicle_type"].as_str().unwrap_or("");
+                        let ts = r["ts"].as_f64().unwrap_or(0.0);
+                        egui::Frame::new()
+                            .fill(theme::SURFACE_ALT)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                            .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+                            .inner_margin(egui::Margin::same(0))
+                            .show(ui, |ui| {
+                                ui.set_width(tw);
+                                let img_h = (th - 50.0).max(40.0);
+                                let resp = if item.url.is_empty() {
+                                    let (rect, r) = ui
+                                        .allocate_exact_size(Vec2::new(tw, img_h), Sense::click());
+                                    ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+                                    r
+                                } else {
+                                    thumb(ui, ctx, api, state, &item.url, Vec2::new(tw, img_h))
+                                };
+                                if resp.clicked() {
+                                    clicked = Some(idx);
+                                }
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(8.0);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new(format!("CAM-{:02}", cam + 1))
+                                            .size(11.0)
+                                            .strong()
+                                            .color(theme::TEXT),
+                                    );
+                                    let (ptxt, pcol) = if plate.is_empty() {
+                                        ("unread".to_string(), theme::MUTED)
+                                    } else {
+                                        (plate.to_string(), theme::GREEN)
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(ptxt).size(10.0).strong().color(pcol),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(hms(ts)).size(10.0).color(theme::MUTED),
+                                        );
+                                    });
+                                });
+                                if !vt.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(anpr_type_label(vt))
+                                                .size(10.0)
+                                                .strong()
+                                                .color(theme::CYAN),
+                                        );
+                                    });
                                 }
                             });
-                        });
                     });
-                }
-            } else {
-                theme::empty_state(ui, "Loading ANPR results...");
-            }
-        
-            });
-});
-    refresh
+                    if let Some(idx) = clicked {
+                        open_preview_list(ctx, api, state, items, idx);
+                    }
+                },
+            );
+        });
+    false
 }
 
+/// `GET /api/face/results` grid — one tile per person arrival with the
+/// captured picture, matched identity (or "unknown"), similarity and votes;
+/// camera + All/Matched/Unknown filter chips; tile click opens the burst
+/// pictures in the viewer. Gallery identities, enrollment and watchlists live
+/// in a collapsed admin section underneath (local server extensions).
 pub fn show_faces(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -6696,257 +7204,552 @@ pub fn show_faces(
     state: &mut UiState,
 ) -> bool {
     let mut refresh = false;
+    let rows: Vec<Value> = faces
+        .and_then(|v| v["results"].as_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let loaded = faces.is_some();
+    let cams: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r["cam_id"].as_i64())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let matched_n = rows
+        .iter()
+        .filter(|r| r["on_watchlist"].as_bool().unwrap_or(false))
+        .count();
+    let filtered: Vec<&Value> = rows
+        .iter()
+        .filter(|r| {
+            if let Some(c) = state.face_cam {
+                if r["cam_id"].as_i64() != Some(c) {
+                    return false;
+                }
+            }
+            if let Some(w) = state.face_filter {
+                if r["on_watchlist"].as_bool().unwrap_or(false) != w {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
     egui::ScrollArea::vertical()
         .id_salt("faces_scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            theme::panel(ui, "Face Watchlists & VIP", None, |ui| {
-            refresh |= watchlist_editor(
-                ui,
-                api,
-                watchlists,
-                state,
-                &["face_bolo", "face_vip"],
+            let title = format!(
+                "FACES  ({}/{}){}",
+                filtered.len(),
+                rows.len(),
+                if matched_n > 0 {
+                    format!("  ·  {matched_n} matched")
+                } else {
+                    String::new()
+                }
             );
-            ui.add_space(6.0);
-            
-            });
-theme::panel(ui, "Enroll Identity", None, |ui| {
-            theme::card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    theme::field_label(ui, "id");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.enroll_id)
-                            .hint_text("e.g. vip_001")
-                            .desired_width(110.0),
+            theme::panel(ui, &title, None, |ui| {
+                if !rows.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        if ref_chip(ui, "All cams", state.face_cam.is_none(), theme::GREEN)
+                            .clicked()
+                        {
+                            state.face_cam = None;
+                        }
+                        for c in &cams {
+                            if ref_chip(
+                                ui,
+                                &format!("CAM-{:02}", c + 1),
+                                state.face_cam == Some(*c),
+                                theme::GREEN,
+                            )
+                            .clicked()
+                            {
+                                state.face_cam = Some(*c);
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if ref_chip(ui, "All", state.face_filter.is_none(), theme::GREEN).clicked()
+                        {
+                            state.face_filter = None;
+                        }
+                        if ref_chip(ui, "Matched", state.face_filter == Some(true), theme::RED)
+                            .clicked()
+                        {
+                            state.face_filter = Some(true);
+                        }
+                        if ref_chip(ui, "Unknown", state.face_filter == Some(false), theme::GREEN)
+                            .clicked()
+                        {
+                            state.face_filter = Some(false);
+                        }
+                    });
+                    ui.add_space(8.0);
+                    theme::divider(ui);
+                    ui.add_space(8.0);
+                }
+                if !loaded {
+                    theme::empty_state(ui, "Loading face results...");
+                    return;
+                }
+                if rows.is_empty() {
+                    theme::empty_state(
+                        ui,
+                        "No face results yet.\nThey appear the moment a person is detected on a stream.",
                     );
-                    theme::field_label(ui, "name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.enroll_name)
-                            .hint_text("Display name")
-                            .desired_width(140.0),
-                    );
-                    theme::field_label(ui, "image path");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.enroll_image_path)
-                            .hint_text(r"C:\photos\person.jpg")
-                            .desired_width(240.0),
-                    );
-                    if ui.button("Enroll").clicked() {
-                        let id = state.enroll_id.trim().to_string();
-                        let name = state.enroll_name.trim().to_string();
-                        let path = state.enroll_image_path.trim().to_string();
-                        if id.is_empty() || name.is_empty() || path.is_empty() {
-                            err_toast(state, "enroll needs id, name and image path");
+                    return;
+                }
+                if filtered.is_empty() {
+                    theme::empty_state(ui, "No face results match these filters.");
+                    return;
+                }
+                // One viewer item list per row: the burst of pictures.
+                let row_items: Vec<Vec<PreviewItem>> = filtered
+                    .iter()
+                    .map(|r| {
+                        let cam = r["cam_id"].as_i64().unwrap_or(0);
+                        let on_watchlist = r["on_watchlist"].as_bool().unwrap_or(false);
+                        let name = r["matched_name"].as_str().unwrap_or("");
+                        let who = if on_watchlist {
+                            if name.is_empty() { "MATCH" } else { name }
                         } else {
-                            match std::fs::read(&path) {
-                                Ok(bytes) => {
-                                    let body = json!({
-                                        "id": id,
-                                        "name": name,
-                                        "image_base64": base64_encode(&bytes),
-                                    });
-                                    match api.post_json("/api/face/enroll", &body) {
+                            "unknown"
+                        };
+                        r["files"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|f| f.as_str())
+                                    .enumerate()
+                                    .map(|(i, f)| {
+                                        let url = media_path("/face_snap", cam, f);
+                                        PreviewItem {
+                                            play_url: format!("{}{}", api.base, url),
+                                            url,
+                                            label: format!(
+                                                "CAM-{:02} · {who} · {}/{}",
+                                                cam + 1,
+                                                i + 1,
+                                                r["files"].as_array().map(|x| x.len()).unwrap_or(0)
+                                            ),
+                                            ..Default::default()
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let n = filtered.len();
+                let mut clicked: Option<(usize, usize)> = None;
+                result_grid(ui, n, 280.0, 12.0, &mut |ui, idx, tw, th| {
+                    let r = filtered[idx];
+                    let cam = r["cam_id"].as_i64().unwrap_or(0);
+                    let on_watchlist = r["on_watchlist"].as_bool().unwrap_or(false);
+                    let name = r["matched_name"].as_str().unwrap_or("");
+                    let sim = r["similarity"].as_f64().unwrap_or(0.0);
+                    let ts = r["ts"].as_f64().unwrap_or(0.0);
+                    let first_url = row_items[idx]
+                        .first()
+                        .map(|it| it.url.clone())
+                        .unwrap_or_default();
+                    egui::Frame::new()
+                        .fill(theme::SURFACE_ALT)
+                        .stroke(Stroke::new(
+                            if on_watchlist { 1.5_f32 } else { 1.0_f32 },
+                            if on_watchlist { theme::RED } else { theme::BORDER },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+                        .inner_margin(egui::Margin::same(0))
+                        .show(ui, |ui| {
+                            ui.set_width(tw);
+                            let img_h = (th - if on_watchlist { 62.0 } else { 44.0 }).max(40.0);
+                            let resp = if first_url.is_empty() {
+                                let (rect, r) =
+                                    ui.allocate_exact_size(Vec2::new(tw, img_h), Sense::click());
+                                ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+                                r
+                            } else {
+                                thumb(ui, ctx, api, state, &first_url, Vec2::new(tw, img_h))
+                            };
+                            if resp.clicked() {
+                                clicked = Some((idx, 0));
+                            }
+                            ui.add_space(5.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new(format!("CAM-{:02}", cam + 1))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(theme::TEXT),
+                                );
+                                let (who, wcol) = if on_watchlist {
+                                    (
+                                        if name.is_empty() {
+                                            "MATCH".to_string()
+                                        } else {
+                                            name.to_string()
+                                        },
+                                        theme::RED,
+                                    )
+                                } else {
+                                    ("unknown".to_string(), theme::MUTED)
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(who).size(10.0).strong().color(wcol),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(hms(ts)).size(10.0).color(theme::MUTED),
+                                    );
+                                });
+                            });
+                            if on_watchlist {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "sim {:.0}%  ·  {}/{} votes",
+                                            sim * 100.0,
+                                            r["votes"].as_i64().unwrap_or(0),
+                                            r["of"].as_i64().unwrap_or(0)
+                                        ))
+                                        .size(10.0)
+                                        .strong()
+                                        .color(theme::CYAN),
+                                    );
+                                });
+                            }
+                        });
+                });
+                if let Some((idx, _)) = clicked {
+                    let items = row_items.get(idx).cloned().unwrap_or_default();
+                    if !items.is_empty() {
+                        open_preview_list(ctx, api, state, items, 0);
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            // Local server extensions (not in the Flutter reference): watchlist
+            // entries, identity enrollment and the gallery listing.
+            let id = ui.make_persistent_id("faces_admin_ext");
+            let cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                false,
+            );
+            cs.show_header(ui, |ui| {
+                ui.label(
+                    RichText::new(theme::tracked("Gallery, enrollment & watchlists"))
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+            })
+            .body(|ui| {
+                theme::panel(ui, "Face Watchlists & VIP", None, |ui| {
+                    refresh |= watchlist_editor(
+                        ui,
+                        api,
+                        watchlists,
+                        state,
+                        &["face_bolo", "face_vip"],
+                    );
+                    ui.add_space(6.0);
+                });
+                ui.add_space(8.0);
+                theme::panel(ui, "Enroll Identity", None, |ui| {
+                    theme::card(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::field_label(ui, "id");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.enroll_id)
+                                    .hint_text("e.g. vip_001")
+                                    .desired_width(110.0),
+                            );
+                            theme::field_label(ui, "name");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.enroll_name)
+                                    .hint_text("Display name")
+                                    .desired_width(140.0),
+                            );
+                            theme::field_label(ui, "image path");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.enroll_image_path)
+                                    .hint_text(r"C:\photos\person.jpg")
+                                    .desired_width(240.0),
+                            );
+                            if ui.button("Enroll").clicked() {
+                                let id = state.enroll_id.trim().to_string();
+                                let name = state.enroll_name.trim().to_string();
+                                let path = state.enroll_image_path.trim().to_string();
+                                if id.is_empty() || name.is_empty() || path.is_empty() {
+                                    err_toast(state, "enroll needs id, name and image path");
+                                } else {
+                                    match std::fs::read(&path) {
+                                        Ok(bytes) => {
+                                            let body = json!({
+                                                "id": id,
+                                                "name": name,
+                                                "image_base64": base64_encode(&bytes),
+                                            });
+                                            match api.post_json("/api/face/enroll", &body) {
+                                                Ok(_) => {
+                                                    ok_toast(
+                                                        state,
+                                                        format!("Enrolled {name} ({id})"),
+                                                    );
+                                                    state.enroll_id.clear();
+                                                    state.enroll_name.clear();
+                                                    state.enroll_image_path.clear();
+                                                    refresh = true;
+                                                }
+                                                Err(e) => err_toast(state, e),
+                                            }
+                                        }
+                                        Err(e) => err_toast(
+                                            state,
+                                            format!("cannot read image {path}: {e}"),
+                                        ),
+                                    }
+                                }
+                            }
+                        });
+                        theme::small_mono(ui, "image is read locally and sent base64-encoded");
+                    });
+                    ui.add_space(6.0);
+                });
+                ui.add_space(8.0);
+                theme::panel(ui, "Face Gallery Identities", None, |ui| {
+                    if let Some(del_id) = state.confirm_delete_face.clone() {
+                        theme::card(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Delete gallery identity {del_id}? Its enrolled photos/embeddings are removed."
+                                    ))
+                                    .color(theme::AMBER),
+                                );
+                                if ui.button("Confirm Delete").clicked() {
+                                    match api.delete_json(&format!(
+                                        "/api/face/gallery/{}",
+                                        url_escape_segment(&del_id)
+                                    )) {
                                         Ok(_) => {
-                                            ok_toast(state, format!("Enrolled {name} ({id})"));
-                                            state.enroll_id.clear();
-                                            state.enroll_name.clear();
-                                            state.enroll_image_path.clear();
+                                            ok_toast(
+                                                state,
+                                                format!("Deleted gallery identity {del_id}"),
+                                            );
+                                            state.confirm_delete_face = None;
                                             refresh = true;
                                         }
                                         Err(e) => err_toast(state, e),
                                     }
                                 }
-                                Err(e) => {
-                                    err_toast(state, format!("cannot read image {path}: {e}"))
-                                }
-                            }
-                        }
-                    }
-                });
-                theme::small_mono(ui, "image is read locally and sent base64-encoded");
-            });
-            ui.add_space(6.0);
-            
-            });
-theme::panel(ui, "Face Gallery Identities", None, |ui| {
-            if let Some(del_id) = state.confirm_delete_face.clone() {
-                theme::card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Delete gallery identity {del_id}? Its enrolled photos/embeddings are removed."
-                            ))
-                            .color(theme::AMBER),
-                        );
-                        if ui.button("Confirm Delete").clicked() {
-                            match api.delete_json(&format!(
-                                "/api/face/gallery/{}",
-                                url_escape_segment(&del_id)
-                            )) {
-                                Ok(_) => {
-                                    ok_toast(state, format!("Deleted gallery identity {del_id}"));
+                                if ui.button("Cancel").clicked() {
                                     state.confirm_delete_face = None;
-                                    refresh = true;
                                 }
-                                Err(e) => err_toast(state, e),
-                            }
-                        }
-                        if ui.button("Cancel").clicked() {
-                            state.confirm_delete_face = None;
-                        }
-                    });
-                });
-            }
-            if let Some(arr) = gallery
-                .and_then(|v| v.get("identities"))
-                .and_then(|v| v.as_array())
-            {
-                if arr.is_empty() {
-                    theme::empty_state(ui, "No gallery identities enrolled");
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for id in arr {
-                        let ident = jstr(id, &["id"]).unwrap_or("");
-                        let name = jstr(id, &["name"]).unwrap_or(ident);
-                        let url = jstr(id, &["thumb"])
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("/face_gallery_thumb/{ident}.jpg"));
-                        theme::card(ui, |ui| {
-                            let resp = thumb(ui, ctx, api, state, &url, Vec2::new(88.0, 88.0));
-                            if resp.clicked() {
-                                open_preview(ctx, api, state, &url, name);
-                            }
-                            ui.label(RichText::new(name).strong().color(theme::TEXT));
-                            theme::small_mono(
-                                ui,
-                                format!("{} photos", ji64(id, &["n_photos"]).unwrap_or(0)),
-                            );
-                            if !ident.is_empty() && ui.small_button("Delete").clicked() {
-                                state.confirm_delete_face = Some(ident.to_string());
-                            }
-                        });
-                    }
-                });
-            } else {
-                theme::empty_state(ui, "Loading face gallery...");
-            }
-            ui.add_space(6.0);
-            
-            });
-theme::panel(ui, "Recent Face Captures", None, |ui| {
-            if let Some(arr) = faces
-                .and_then(|v| v.get("results"))
-                .and_then(|v| v.as_array())
-            {
-                if arr.is_empty() {
-                    theme::empty_state(ui, "No face captures yet");
-                }
-                for r in arr.iter().take(60) {
-                    let cam = ji64(r, &["cam_id"]).unwrap_or(0);
-                    let file = jstr(r, &["file", "snap"]).unwrap_or("");
-                    let face_file = jstr(r, &["face_file", "face_crop", "crop_file"]);
-                    let person_file = jstr(r, &["person_file", "person_crop", "body_file"]);
-                    let matched = jstr(r, &["matched_name", "name"]).unwrap_or("unknown");
-                    let sim = jf64(r, &["similarity", "sim", "score"]).unwrap_or(0.0);
-                    let votes = ji64(r, &["votes", "vote_count"]);
-                    let votes_of = ji64(r, &["votes_of", "of", "total_votes", "n_votes"]);
-                    theme::card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            // Paired face + person crops when the backend
-                            // provides them, else the single capture.
-                            if face_file.is_some() || person_file.is_some() {
-                                if let Some(ff) = face_file {
-                                    let url = media_path("/face_snap", cam, ff);
-                                    ui.vertical(|ui| {
-                                        theme::field_label(ui, "face");
-                                        let resp = thumb(
-                                            ui,
-                                            ctx,
-                                            api,
-                                            state,
-                                            &url,
-                                            Vec2::new(72.0, 72.0),
-                                        );
-                                        if resp.clicked() {
-                                            open_preview(ctx, api, state, &url, ff);
-                                        }
-                                    });
-                                }
-                                if let Some(pf) = person_file {
-                                    let url = media_path("/snap", cam, pf);
-                                    ui.vertical(|ui| {
-                                        theme::field_label(ui, "person");
-                                        let resp = thumb(
-                                            ui,
-                                            ctx,
-                                            api,
-                                            state,
-                                            &url,
-                                            Vec2::new(72.0, 96.0),
-                                        );
-                                        if resp.clicked() {
-                                            open_preview(ctx, api, state, &url, pf);
-                                        }
-                                    });
-                                }
-                            } else if !file.is_empty() {
-                                let url = format!("/face_snap/{cam}/{file}");
-                                let resp =
-                                    thumb(ui, ctx, api, state, &url, Vec2::new(72.0, 72.0));
-                                if resp.clicked() {
-                                    open_preview(ctx, api, state, &url, file);
-                                }
-                            }
-                            ui.vertical(|ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(matched).strong().color(theme::TEXT),
-                                    );
-                                    theme::status_badge(
-                                        ui,
-                                        &format!("sim {sim:.2}"),
-                                        if sim >= 0.5 {
-                                            theme::GREEN
-                                        } else {
-                                            theme::MUTED
-                                        },
-                                    );
-                                    if let (Some(v), Some(of)) = (votes, votes_of) {
-                                        theme::status_badge(
-                                            ui,
-                                            &format!("votes {v}/{of}"),
-                                            theme::CYAN,
-                                        );
-                                    } else if let Some(v) = votes {
-                                        theme::status_badge(
-                                            ui,
-                                            &format!("votes {v}"),
-                                            theme::CYAN,
-                                        );
-                                    }
-                                    if jbool(r, &["watchlist_hit"]).unwrap_or(false) {
-                                        theme::status_badge(ui, "BOLO HIT", theme::RED);
-                                    }
-                                });
-                                ui.add(
-                                    egui::ProgressBar::new(sim.clamp(0.0, 1.0) as f32)
-                                        .desired_width(180.0)
-                                        .text(format!("similarity {:.0}%", sim * 100.0)),
-                                );
-                                theme::small_mono(ui, format!("CAM-{:02}", cam + 1));
                             });
                         });
-                    });
-                }
-            } else {
-                theme::empty_state(ui, "Loading face results...");
-            }
-        
+                    }
+                    if let Some(arr) = gallery
+                        .and_then(|v| v.get("identities"))
+                        .and_then(|v| v.as_array())
+                    {
+                        if arr.is_empty() {
+                            theme::empty_state(ui, "No gallery identities enrolled");
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for id in arr {
+                                let ident = jstr(id, &["id"]).unwrap_or("");
+                                let name = jstr(id, &["name"]).unwrap_or(ident);
+                                let url = jstr(id, &["thumb"])
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("/face_gallery_thumb/{ident}.jpg"));
+                                theme::card(ui, |ui| {
+                                    let resp =
+                                        thumb(ui, ctx, api, state, &url, Vec2::new(88.0, 88.0));
+                                    if resp.clicked() {
+                                        open_preview(ctx, api, state, &url, name);
+                                    }
+                                    ui.label(RichText::new(name).strong().color(theme::TEXT));
+                                    theme::small_mono(
+                                        ui,
+                                        format!("{} photos", ji64(id, &["n_photos"]).unwrap_or(0)),
+                                    );
+                                    if !ident.is_empty() && ui.small_button("Delete").clicked() {
+                                        state.confirm_delete_face = Some(ident.to_string());
+                                    }
+                                });
+                            }
+                        });
+                    } else {
+                        theme::empty_state(ui, "Loading face gallery...");
+                    }
+                    ui.add_space(6.0);
+                });
             });
-});
+        });
     refresh
 }
 
+/// Local `YYYY-MM-DD HH:MM:SS` for a Unix timestamp (reference `_fmtTs`).
+fn ev_ts(ts: f64) -> String {
+    let secs = ts as i64;
+    if secs <= 0 {
+        return "—".to_string();
+    }
+    let off = crate::local_offset_secs();
+    let (clock, _) = crate::format_clock(secs, off);
+    let days = (secs + off).div_euclid(86_400);
+    let (year, month, day) = crate::civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {clock}")
+}
+
+/// Incident detail summary shown in the evidence table (reference `_detail`).
+fn ev_detail(d: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(p) = d.get("plate").and_then(Value::as_str) {
+        if !p.is_empty() {
+            parts.push(format!("plate {p}"));
+        }
+    }
+    if let Some(t) = d.get("type").and_then(Value::as_str) {
+        if !t.is_empty() && t != "risk" {
+            parts.push(t.to_string());
+        }
+    }
+    if d.get("weapon").and_then(Value::as_bool) == Some(true) {
+        parts.push("weapon".into());
+    }
+    if d.get("breach").and_then(Value::as_bool) == Some(true) {
+        parts.push("breach".into());
+    }
+    if let Some(z) = d.get("breach_zones").and_then(Value::as_array) {
+        if !z.is_empty() {
+            parts.push(
+                z.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+    }
+    if let Some(a) = d.get("anomalies").and_then(Value::as_array) {
+        if !a.is_empty() {
+            parts.push(
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+    }
+    if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn reload_chain_records(api: &ApiClient, state: &mut UiState) {
+    match api.get_json("/api/evidence/recent?limit=60") {
+        Ok(v) => {
+            state.evidence_recent = Some(v);
+            state.evidence_recent_err.clear();
+        }
+        Err(e) => state.evidence_recent_err = e,
+    }
+}
+
+/// Reference `Panel` with zero inner padding, a full-bleed body and header
+/// actions for the Evidence destination (incident table / chain list).
+fn ev_panel(
+    ui: &mut egui::Ui,
+    title: &str,
+    width: f32,
+    height: f32,
+    actions: impl FnOnce(&mut egui::Ui),
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let radius = egui::CornerRadius::same(theme::RADIUS);
+    let header = Rect::from_min_size(rect.min, Vec2::new(width, 36.0));
+    {
+        let p = ui.painter();
+        p.rect_filled(rect, radius, theme::SURFACE);
+        p.rect_filled(
+            Rect::from_min_max(rect.min, Pos2::new(rect.right(), header.bottom())),
+            egui::CornerRadius {
+                nw: theme::RADIUS,
+                ne: theme::RADIUS,
+                sw: 0,
+                se: 0,
+            },
+            theme::SURFACE_ALT,
+        );
+        p.rect_filled(
+            Rect::from_min_size(header.min, Vec2::new(3.0, header.height())),
+            0.0,
+            theme::BORDER_STRONG,
+        );
+        p.hline(
+            header.x_range(),
+            header.bottom(),
+            Stroke::new(1.0_f32, theme::BORDER),
+        );
+        p.text(
+            header.left_center() + egui::vec2(14.0, 0.0),
+            Align2::LEFT_CENTER,
+            theme::tracked(title),
+            egui::FontId::new(10.5, theme::bold_family()),
+            theme::TEXT,
+        );
+        p.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let action_rect = Rect::from_min_max(
+        Pos2::new(rect.right() - 320.0, header.top()),
+        Pos2::new(rect.right() - 8.0, header.bottom()),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(action_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| actions(ui),
+    );
+    let body = Rect::from_min_max(
+        Pos2::new(rect.left() + 1.0, header.bottom() + 1.0),
+        Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(body)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.set_clip_rect(body.intersect(ui.clip_rect()));
+            add_contents(ui);
+        },
+    );
+}
+
+/// Evidence destination, matching the reference `EvidencePanel`: SHA-256 chain
+/// integrity card on top; below it, side by side, the Incident log table
+/// (level / camera chips, fixed columns, alternating row tint) and the latest
+/// chain records (`#hash16 ← prev8`).
 pub fn show_events_evidence(
     ui: &mut egui::Ui,
     api: &ApiClient,
@@ -6957,296 +7760,642 @@ pub fn show_events_evidence(
     let mut refresh = false;
     if !state.evidence_recent_loaded {
         state.evidence_recent_loaded = true;
-        match api.get_json("/api/evidence/recent") {
+        reload_chain_records(api, state);
+    }
+
+    // ── integrity card ────────────────────────────────────────────────
+    let verify_val: Option<Value> = state.ev_verify.clone().or_else(|| evidence.cloned());
+    let ok = verify_val
+        .as_ref()
+        .and_then(|v| v.get("ok"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let failed = verify_val.is_some() && !ok;
+    let (color, headline, sub): (Color32, &str, String) = if !state.ev_verify_err.is_empty() {
+        (theme::AMBER, "UNVERIFIED", state.ev_verify_err.clone())
+    } else if let Some(v) = &verify_val {
+        if ok {
+            (
+                theme::GREEN,
+                "CHAIN INTACT",
+                format!(
+                    "{} records verified · no tampering detected",
+                    ji64(v, &["records"]).unwrap_or(0)
+                ),
+            )
+        } else {
+            (
+                theme::RED,
+                "INTEGRITY FAILURE",
+                format!(
+                    "Chain breaks at record {} — evidence after this point cannot be trusted. Preserve {} and escalate.",
+                    ji64(v, &["bad_line"]).unwrap_or(0),
+                    jstr(v, &["path"]).unwrap_or("the chain file")
+                ),
+            )
+        }
+    } else {
+        (theme::MUTED, "NOT CHECKED", String::new())
+    };
+    let tip = verify_val
+        .as_ref()
+        .and_then(|v| v.get("tip"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let checked = verify_val.as_ref().and_then(|v| {
+        jf64(v, &["checked_at"]).map(|c| (c, jf64(v, &["elapsed_ms"]).unwrap_or(0.0)))
+    });
+    let mut do_verify = false;
+    let mut copy_tip: Option<String> = None;
+    let full_w = ui.available_width();
+    let card = egui::Frame::new()
+        .fill(if failed {
+            theme::tint(theme::RED, 0.10)
+        } else {
+            theme::SURFACE
+        })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if failed { theme::RED } else { theme::BORDER },
+        ))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+        .inner_margin(egui::Margin {
+            left: 18,
+            right: 14,
+            top: 12,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            ui.set_width((full_w - 34.0).max(200.0));
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                icons::paint(
+                    ui,
+                    ir,
+                    if ok { Icon::ShieldCheck } else { Icon::Warn },
+                    color,
+                );
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new(theme::tracked("EVIDENCE CHAIN · SHA-256"))
+                            .size(9.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.label(RichText::new(headline).size(17.0).strong().color(color));
+                    if !sub.is_empty() {
+                        ui.label(RichText::new(&sub).size(11.5).color(theme::MUTED));
+                    }
+                    if let Some(t) = &tip {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(
+                                RichText::new(theme::tracked("TIP"))
+                                    .size(9.0)
+                                    .color(theme::FAINT),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(t).monospace().size(10.5).color(theme::MUTED),
+                                )
+                                .truncate(),
+                            );
+                            if ui
+                                .add(egui::Button::new(RichText::new("Copy").size(10.0)).small())
+                                .clicked()
+                            {
+                                copy_tip = Some(t.clone());
+                            }
+                        });
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.vertical(|ui| {
+                        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                            let btn = egui::Button::new(
+                                RichText::new(theme::tracked("VERIFY NOW"))
+                                    .family(theme::bold_family())
+                                    .size(11.0)
+                                    .color(Color32::BLACK),
+                            )
+                            .fill(theme::GREEN)
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(128.0, 30.0));
+                            if ui.add(btn).clicked() {
+                                do_verify = true;
+                            }
+                            if let Some((c, ms)) = checked {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!("checked {} · {ms} ms", hms(c)))
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(theme::MUTED),
+                                );
+                            }
+                        });
+                    });
+                });
+            });
+        });
+    // 4px status bar on the left edge of the card.
+    let cr = card.response.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            cr.min + egui::vec2(1.0, 1.0),
+            Vec2::new(4.0, cr.height() - 2.0),
+        ),
+        egui::CornerRadius::same(2),
+        color,
+    );
+    if let Some(t) = copy_tip {
+        ui.ctx().copy_text(t);
+        ok_toast(state, "Tip hash copied");
+    }
+    if do_verify {
+        state.ev_verify_err.clear();
+        match api.get_json("/api/evidence/verify") {
             Ok(v) => {
-                state.evidence_recent = Some(v);
-                state.evidence_recent_err.clear();
+                state.ev_verify = Some(v);
+                ok_toast(state, "Evidence chain re-verified");
             }
-            Err(e) => state.evidence_recent_err = e,
+            Err(e) => state.ev_verify_err = e,
         }
     }
+
+    ui.add_space(12.0);
+
+    // ── incident log + chain records ──────────────────────────────────
     let rows: Vec<Value> = events
         .and_then(|v| v.get("events"))
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let available = events
+        .map(|v| v.get("available").and_then(Value::as_bool) != Some(false))
+        .unwrap_or(false);
+    let counts = events
+        .and_then(|v| v.get("counts"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let critical = ji64(&counts, &["Critical"]).unwrap_or(0);
+    let high = ji64(&counts, &["High"]).unwrap_or(0);
+    let cams: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| ji64(r, &["cam_id"]))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let filtered: Vec<Value> = rows
         .iter()
         .filter(|r| {
-            state.filter_severity == "all"
-                || jstr(r, &["severity"]).unwrap_or("Normal") == state.filter_severity
+            if let Some(l) = &state.ev_level {
+                if jstr(r, &["level", "severity"]) != Some(l.as_str()) {
+                    return false;
+                }
+            }
+            if let Some(c) = state.ev_cam {
+                if ji64(r, &["cam_id"]) != Some(c) {
+                    return false;
+                }
+            }
+            true
         })
         .cloned()
         .collect();
-    let unacked_ids: Vec<String> = filtered
-        .iter()
-        .filter(|r| jstr(r, &["acked_by"]).is_none())
-        .filter_map(|r| jstr(r, &["event_id", "id"]).map(str::to_string))
-        .collect();
 
-    theme::panel(ui, "Incident log & Evidence Chain", None, |ui| {
-    ui.horizontal_wrapped(|ui| {
-        if let Some(ev) = evidence {
-            let ok = jbool(ev, &["ok", "verified"]).unwrap_or(false);
-            theme::status_badge(
-                ui,
-                &format!(
-                    "CHAIN {} ({} records)",
-                    if ok { "VERIFIED" } else { "TAMPERED" },
-                    ji64(ev, &["records", "count"]).unwrap_or(0)
-                ),
-                if ok { theme::GREEN } else { theme::RED },
-            );
-            if let Some(ms) = jf64(ev, &["elapsed_ms"]) {
-                theme::small_mono(ui, format!("verify {ms:.1} ms"));
-            }
-        }
-        if ui.button("Export CSV").clicked() {
-            let url = format!("{}/api/events/export", api.base);
-            let _ = std::process::Command::new("cmd")
-                .args(["/c", "start", "", &url])
-                .spawn();
-        }
-        theme::field_label(ui, "severity");
-        egui::ComboBox::from_id_salt("ev_sev_filter")
-            .selected_text(&state.filter_severity)
-            .show_ui(ui, |ui| {
-                for s in ["all", "Critical", "High", "Medium", "Normal"] {
-                    ui.selectable_value(&mut state.filter_severity, s.into(), s);
-                }
-            });
-        if ui
-            .add_enabled(
-                !unacked_ids.is_empty(),
-                egui::Button::new(format!("Ack All Filtered ({})", unacked_ids.len())),
-            )
-            .clicked()
-        {
-            let mut done = 0usize;
-            let mut failed = 0usize;
-            for eid in &unacked_ids {
-                match api.post_json(
-                    &format!("/api/events/{eid}/ack"),
-                    &json!({ "operator": state.ack_operator, "note": state.ack_note }),
-                ) {
-                    Ok(_) => done += 1,
-                    Err(_) => failed += 1,
-                }
-            }
-            if failed == 0 {
-                ok_toast(state, format!("Acknowledged {done} events"));
-            } else {
-                err_toast(state, format!("Acked {done}, {failed} failed"));
-            }
-            refresh = true;
-        }
-        theme::small_mono(ui, format!("{} / {} events", filtered.len(), rows.len()));
-    });
+    let gap = 12.0;
+    let left_w = ((full_w - gap) * 3.0 / 5.0).floor().max(320.0);
+    let right_w = (full_w - gap - left_w).max(200.0);
+    let row_h = ui.available_height().max(280.0);
+    let list_h = (row_h - 36.0 - 1.0 - 42.0 - 25.0 - 2.0).max(90.0);
+    let mut reload_events = false;
+    let mut reload_records = false;
 
-    if let Some(eid) = state.ack_event_id.clone() {
-        theme::card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+        // ── Incident log ──────────────────────────────────────────────
+        ev_panel(
+            ui,
+            "Incident log",
+            left_w,
+            row_h,
+            |ui| {
+                ui.add_space(8.0);
                 ui.label(
-                    RichText::new(format!("ACK Event {eid}"))
+                    RichText::new(format!("HIGH {high}"))
+                        .monospace()
+                        .size(10.5)
                         .strong()
-                        .color(theme::TEXT),
+                        .color(theme::AMBER),
                 );
-                theme::field_label(ui, "operator");
-                ui.add(egui::TextEdit::singleline(&mut state.ack_operator).desired_width(100.0));
-                theme::field_label(ui, "note");
-                ui.add(egui::TextEdit::singleline(&mut state.ack_note).desired_width(180.0));
-                if ui.button("Submit").clicked() {
-                    match api.post_json(
-                        &format!("/api/events/{eid}/ack"),
-                        &json!({ "operator": state.ack_operator, "note": state.ack_note }),
-                    ) {
-                        Ok(_) => {
-                            state.ack_event_id = None;
-                            state.ack_note.clear();
-                            ok_toast(state, "Event acknowledged");
-                            refresh = true;
-                        }
-                        Err(e) => err_toast(state, e),
-                    }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("CRITICAL {critical}"))
+                        .monospace()
+                        .size(10.5)
+                        .strong()
+                        .color(theme::RED),
+                );
+                ui.add_space(6.0);
+                if ui
+                    .add(egui::Button::new(RichText::new("Reload").size(10.0)).small())
+                    .clicked()
+                {
+                    reload_events = true;
                 }
-                if ui.button("Cancel").clicked() {
-                    state.ack_event_id = None;
-                }
-            });
-        });
-    }
-
-    ui.add_space(4.0);
-    if events.is_none() {
-        theme::empty_state(ui, "Loading events...");
-    } else if filtered.is_empty() {
-        theme::empty_state(ui, "No events match the filter");
-    } else {
-        egui::ScrollArea::vertical()
-            .id_salt("evidence_rows_scroll")
-            .max_height(430.0)
-            .show(ui, |ui| {
-                for (i, r) in filtered.iter().enumerate() {
-                    let sev = jstr(r, &["severity"]).unwrap_or("Normal");
-                    let id = jstr(r, &["event_id", "id"]).unwrap_or("");
-                    let key = if id.is_empty() {
-                        format!("row{i}")
-                    } else {
-                        id.to_string()
-                    };
-                    let expanded = state.evidence_expanded.contains(&key);
-                    theme::card(ui, |ui| {
+            },
+            |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            theme::small_mono(
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            if ref_chip(
                                 ui,
-                                format!("{:.0}", jf64(r, &["ts", "timestamp"]).unwrap_or(0.0)),
-                            );
-                            theme::status_badge(ui, sev, theme::severity_color(sev));
-                            ui.label(
-                                RichText::new(jstr(r, &["category", "event"]).unwrap_or("event"))
-                                    .strong()
-                                    .color(theme::TEXT),
-                            );
-                            theme::small_mono(
-                                ui,
-                                format!("cam {}", ji64(r, &["cam_id"]).unwrap_or(0)),
-                            );
-                            theme::small_mono(
-                                ui,
-                                format!("score {:.2}", jf64(r, &["score"]).unwrap_or(0.0)),
-                            );
-                            match jstr(r, &["acked_by"]) {
-                                Some(op) => {
-                                    theme::small_mono(ui, format!("ACK {op} ✓"));
-                                }
-                                None => {
-                                    if !id.is_empty() && ui.small_button("Ack").clicked() {
-                                        state.ack_event_id = Some(id.to_string());
-                                    }
-                                }
+                                "ALL LEVELS",
+                                state.ev_level.is_none(),
+                                theme::GREEN,
+                            )
+                            .clicked()
+                            {
+                                state.ev_level = None;
                             }
-                            if ui.selectable_label(expanded, "JSON").clicked() {
-                                if expanded {
-                                    state.evidence_expanded.retain(|k| k != &key);
-                                } else {
-                                    state.evidence_expanded.push(key.clone());
+                            if ref_chip(
+                                ui,
+                                "CRITICAL",
+                                state.ev_level.as_deref() == Some("Critical"),
+                                theme::RED,
+                            )
+                            .clicked()
+                            {
+                                state.ev_level = Some("Critical".into());
+                            }
+                            if ref_chip(
+                                ui,
+                                "HIGH",
+                                state.ev_level.as_deref() == Some("High"),
+                                theme::AMBER,
+                            )
+                            .clicked()
+                            {
+                                state.ev_level = Some("High".into());
+                            }
+                            ui.add_space(10.0);
+                            if ref_chip(ui, "ALL CAMS", state.ev_cam.is_none(), theme::GREEN)
+                                .clicked()
+                            {
+                                state.ev_cam = None;
+                            }
+                            for c in &cams {
+                                if ref_chip(
+                                    ui,
+                                    &crate::cam_label(*c),
+                                    state.ev_cam == Some(*c),
+                                    theme::GREEN,
+                                )
+                                .clicked()
+                                {
+                                    state.ev_cam = Some(*c);
                                 }
                             }
                         });
-                        if expanded {
-                            let pretty = serde_json::to_string_pretty(r).unwrap_or_default();
-                            egui::ScrollArea::vertical()
-                                .id_salt(format!("evidence_json_{key}"))
-                                .max_height(200.0)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(pretty)
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(theme::MUTED),
-                                    );
-                                });
-                        }
                     });
-                }
-            });
-    }
-
-    ui.add_space(6.0);
-    theme::section_header(ui, "Recent Hash Chain");
-    ui.horizontal_wrapped(|ui| {
-        if ui.small_button("Refresh Chain").clicked() {
-            match api.get_json("/api/evidence/recent") {
-                Ok(v) => {
-                    state.evidence_recent = Some(v);
-                    state.evidence_recent_err.clear();
-                }
-                Err(e) => state.evidence_recent_err = e,
-            }
-        }
-        if let Some(recent) = &state.evidence_recent {
-            if let Some(ok) = jbool(recent, &["ok", "verified", "valid"]) {
-                theme::status_badge(
-                    ui,
-                    if ok { "CHAIN VERIFIED" } else { "CHAIN BROKEN" },
-                    if ok { theme::GREEN } else { theme::RED },
+                theme::divider(ui);
+                let (hrect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width().max(10.0), 25.0),
+                    Sense::hover(),
                 );
-            }
-            if let Some(n) = ji64(recent, &["records", "count", "total"]) {
-                theme::small_mono(ui, format!("{n} records"));
-            }
-        }
-        if !state.evidence_recent_err.is_empty() {
-            ui.label(
-                RichText::new(format!(
-                    "recent chain unavailable: {}",
-                    state.evidence_recent_err
-                ))
-                .color(theme::AMBER)
-                .size(11.5),
-            );
-        }
-    });
-    let chain_rows: Vec<Value> = state
-        .evidence_recent
-        .as_ref()
-        .and_then(|v| match v {
-            Value::Array(a) => Some(a.clone()),
-            _ => ["records", "entries", "chain", "recent", "items"]
-                .iter()
-                .find_map(|k| v.get(k).and_then(|x| x.as_array()).cloned()),
-        })
-        .unwrap_or_default();
-    if chain_rows.is_empty() {
-        if state.evidence_recent.is_some() {
-            theme::empty_state(ui, "No hash-chain records returned");
-        }
-    } else {
-        theme::card(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("hash_chain_scroll")
-                .max_height(260.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("hash_chain_table")
-                        .striped(true)
-                        .spacing([12.0, 4.0])
+                {
+                    let p = ui.painter();
+                    p.rect_filled(hrect, 0.0, theme::SURFACE_ALT);
+                    let head_font = egui::FontId::new(9.0, theme::bold_family());
+                    let mut hx = hrect.left() + 12.0;
+                    for (label, w) in [
+                        ("TIME (LOCAL)", 138.0),
+                        ("CAM", 64.0),
+                        ("LEVEL", 78.0),
+                        ("SCORE", 50.0),
+                        ("P / V", 60.0),
+                        ("DETAIL", 0.0),
+                    ] {
+                        p.text(
+                            Pos2::new(hx, hrect.center().y),
+                            Align2::LEFT_CENTER,
+                            theme::tracked(label),
+                            head_font.clone(),
+                            theme::MUTED,
+                        );
+                        hx += if w > 0.0 { w } else { 40.0 };
+                    }
+                    let hash_x = (hrect.right() - 12.0 - 98.0).max(hx);
+                    p.text(
+                        Pos2::new(hash_x, hrect.center().y),
+                        Align2::LEFT_CENTER,
+                        theme::tracked("EV HASH"),
+                        head_font,
+                        theme::MUTED,
+                    );
+                }
+                if events.is_none() {
+                    theme::empty_state(ui, "Loading incidents...");
+                } else if !available {
+                    theme::empty_state(
+                        ui,
+                        "Event store not open yet — the inference worker starts it once the pipeline runs.",
+                    );
+                } else if filtered.is_empty() {
+                    theme::empty_state(ui, "No incidents recorded for this filter.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("ev_incident_rows")
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for h in ["TIMESTAMP", "PREV_HASH", "HASH", "EVENT"] {
-                                theme::field_label(ui, h);
-                            }
-                            ui.end_row();
-                            for rec in &chain_rows {
-                                let ts = jstr(rec, &["timestamp", "time", "ts"])
-                                    .map(str::to_string)
-                                    .or_else(|| {
-                                        jf64(rec, &["ts", "timestamp"]).map(|t| format!("{t:.0}"))
-                                    })
-                                    .unwrap_or_else(|| "-".into());
-                                theme::small_mono(ui, ts);
-                                for key in ["prev_hash", "hash"] {
-                                    let h = jstr(rec, &[key]).unwrap_or("-");
-                                    theme::small_mono(ui, format!("{}…", &h[..h.len().min(12)]));
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (i, r) in filtered.iter().enumerate() {
+                                let level = jstr(r, &["level", "severity"]).unwrap_or("");
+                                let color = match level {
+                                    "Critical" => theme::RED,
+                                    "High" => theme::AMBER,
+                                    "Plate" => theme::PLATE,
+                                    _ => theme::MUTED,
+                                };
+                                let parsed: Value;
+                                let d: &Value = match r.get("details") {
+                                    Some(Value::String(s)) => {
+                                        parsed = serde_json::from_str::<Value>(s)
+                                            .unwrap_or(Value::Null);
+                                        &parsed
+                                    }
+                                    Some(v) => v,
+                                    None => &Value::Null,
+                                };
+                                let detail = ev_detail(d);
+                                let hash = jstr(r, &["ev_hash"]).unwrap_or("");
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width().max(10.0), 30.0),
+                                    Sense::hover(),
+                                );
+                                if i % 2 == 1 {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        0.0,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 8),
+                                    );
                                 }
-                                let event = jstr(rec, &["event", "category", "type", "kind"])
-                                    .map(str::to_string)
-                                    .or_else(|| {
-                                        rec.get("event").map(|e| {
-                                            jstr(e, &["category", "type", "event_id"])
-                                                .map(str::to_string)
-                                                .unwrap_or_else(|| {
-                                                    e.to_string().chars().take(48).collect()
-                                                })
-                                        })
-                                    })
-                                    .unwrap_or_else(|| "-".into());
-                                ui.label(event);
-                                ui.end_row();
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
+                                    0.0,
+                                    color,
+                                );
+                                let inner = Rect::from_min_max(
+                                    Pos2::new(rect.left() + 12.0, rect.top()),
+                                    Pos2::new(rect.right() - 12.0, rect.bottom()),
+                                );
+                                ui.scope_builder(
+                                    egui::UiBuilder::new()
+                                        .max_rect(inner)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                    |ui| {
+                                        let cell =
+                                            |ui: &mut egui::Ui, w: f32, text: RichText| {
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(w, 24.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.set_width(w);
+                                                        ui.add(
+                                                            egui::Label::new(text).truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            };
+                                        let mono = |t: String, col: Color32| {
+                                            RichText::new(t).monospace().size(11.0).color(col)
+                                        };
+                                        cell(
+                                            ui,
+                                            138.0,
+                                            mono(
+                                                ev_ts(jf64(r, &["ts"]).unwrap_or(0.0)),
+                                                theme::TEXT,
+                                            ),
+                                        );
+                                        cell(
+                                            ui,
+                                            64.0,
+                                            mono(
+                                                crate::cam_label(
+                                                    ji64(r, &["cam_id"]).unwrap_or(0),
+                                                ),
+                                                theme::TEXT,
+                                            ),
+                                        );
+                                        cell(
+                                            ui,
+                                            78.0,
+                                            RichText::new(level.to_uppercase())
+                                                .size(10.0)
+                                                .strong()
+                                                .color(color),
+                                        );
+                                        cell(
+                                            ui,
+                                            50.0,
+                                            mono(
+                                                format!(
+                                                    "{:.0}",
+                                                    jf64(r, &["score"]).unwrap_or(0.0)
+                                                ),
+                                                theme::TEXT,
+                                            ),
+                                        );
+                                        cell(
+                                            ui,
+                                            60.0,
+                                            mono(
+                                                format!(
+                                                    "{} / {}",
+                                                    ji64(r, &["persons"]).unwrap_or(0),
+                                                    ji64(r, &["vehicles"]).unwrap_or(0)
+                                                ),
+                                                theme::MUTED,
+                                            ),
+                                        );
+                                        let detail_w =
+                                            (ui.available_width() - 90.0 - 8.0).max(40.0);
+                                        cell(
+                                            ui,
+                                            detail_w,
+                                            RichText::new(detail).size(11.0).color(theme::MUTED),
+                                        );
+                                        let htxt = if hash.is_empty() {
+                                            "—".to_string()
+                                        } else {
+                                            format!(
+                                                "{}…",
+                                                hash.chars().take(10).collect::<String>()
+                                            )
+                                        };
+                                        let resp = ui
+                                            .allocate_ui_with_layout(
+                                                Vec2::new(90.0, 24.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_width(90.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(htxt)
+                                                                .monospace()
+                                                                .size(10.5)
+                                                                .color(theme::FAINT),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                },
+                                            )
+                                            .response;
+                                        resp.on_hover_text(if hash.is_empty() {
+                                            "not chained".to_string()
+                                        } else {
+                                            hash.to_string()
+                                        });
+                                    },
+                                );
                             }
                         });
-                });
-        });
-    }
+                }
+            },
+        );
+        ui.add_space(gap);
+
+        // ── Chain records (latest) ────────────────────────────────────
+        ev_panel(
+            ui,
+            "Chain records (latest)",
+            right_w,
+            row_h,
+            |ui| {
+                ui.add_space(6.0);
+                if ui
+                    .add(egui::Button::new(RichText::new("Reload").size(10.0)).small())
+                    .clicked()
+                {
+                    reload_records = true;
+                }
+            },
+            |ui| {
+                let recs: Vec<Value> = match &state.evidence_recent {
+                    None => Vec::new(),
+                    Some(Value::Array(a)) => a.clone(),
+                    Some(v) => ["records", "entries", "chain", "recent", "items"]
+                        .iter()
+                        .find_map(|k| v.get(*k).and_then(|x| x.as_array()).cloned())
+                        .unwrap_or_default(),
+                };
+                if state.evidence_recent.is_none() {
+                    if state.evidence_recent_err.is_empty() {
+                        theme::empty_state(ui, "Loading chain records...");
+                    } else {
+                        theme::empty_state(ui, &state.evidence_recent_err);
+                    }
+                } else if recs.is_empty() {
+                    theme::empty_state(ui, "Chain is empty.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("ev_chain_records")
+                        .max_height((row_h - 38.0).max(60.0))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let w = ui.available_width();
+                            for (i, rec) in recs.iter().enumerate() {
+                                if i > 0 {
+                                    theme::divider(ui);
+                                }
+                                let ev = rec.get("event").cloned().unwrap_or(Value::Null);
+                                let h: String = jstr(rec, &["hash"])
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(16)
+                                    .collect();
+                                let p: String = jstr(rec, &["prev_hash"])
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(8)
+                                    .collect();
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin {
+                                        left: 12,
+                                        right: 8,
+                                        top: 7,
+                                        bottom: 7,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_width((w - 22.0).max(120.0));
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            ui.label(
+                                                RichText::new(ev_ts(
+                                                    jf64(rec, &["timestamp"]).unwrap_or(0.0),
+                                                ))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::TEXT),
+                                            );
+                                            if let Some(c) = ji64(&ev, &["cam_id"]) {
+                                                ui.label(
+                                                    RichText::new(crate::cam_label(c))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(theme::TEXT),
+                                                );
+                                            }
+                                            let kind = jstr(&ev, &["type"])
+                                                .or_else(|| jstr(&ev, &["level"]))
+                                                .or_else(|| jstr(&ev, &["category"]))
+                                                .unwrap_or("event")
+                                                .to_uppercase();
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(kind)
+                                                        .size(9.5)
+                                                        .strong()
+                                                        .color(theme::CYAN),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new(format!("#{h}  ← {p}"))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(theme::FAINT),
+                                        );
+                                    });
+                            }
+                        });
+                }
+            },
+        );
     });
+
+    if reload_events {
+        refresh = true;
+    }
+    if reload_records {
+        reload_chain_records(api, state);
+    }
     refresh
 }
 
@@ -7852,6 +9001,24 @@ fn pipeline_config_editor(ui: &mut egui::Ui, api: &ApiClient, state: &mut UiStat
 }
 
 #[allow(clippy::too_many_arguments)]
+fn outline_btn(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .family(theme::bold_family())
+                .size(11.0)
+                .color(color),
+        )
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER)),
+    )
+}
+
+/// Reference `SettingsPanel` order: Backend Process Management, Remote Access,
+/// Server Connection, Polling, Console, About. The Rust-only extras (adaptive
+/// calibration, offline retraining, box review pool, pipeline config) remain
+/// reachable under a collapsed "Advanced" section at the bottom.
+#[allow(clippy::too_many_arguments)]
 pub fn show_settings(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -7864,266 +9031,107 @@ pub fn show_settings(
     state: &mut UiState,
 ) -> bool {
     let mut refresh = false;
+
+    // Seed the backend path fields from the live server once.
+    if !state.server_paths_synced {
+        state.server_paths_synced = true;
+        if let Some(st) = status {
+            let srv = st.get("server").unwrap_or(st);
+            if let Some(v) = jstr(srv, &["config_path", "config"]) {
+                state.server_config_path = v.to_string();
+            }
+            if let Some(v) = jstr(srv, &["models_dir"]) {
+                state.server_models_dir = v.to_string();
+            }
+            if let Some(v) = jstr(srv, &["data_dir"]) {
+                state.server_data_dir = v.to_string();
+            }
+            if let Some(v) = ji64(srv, &["port"]) {
+                state.server_port = v.clamp(1, 65535) as u16;
+            }
+            if let Some(v) = ji64(srv, &["https_port"]) {
+                state.server_https_port = v.clamp(1, 65535) as u16;
+            }
+        }
+    }
+
     egui::ScrollArea::vertical()
         .id_salt("settings_scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            theme::panel(ui, "Adaptive Calibration", None, |ui| {
-            theme::card(ui, |ui| {
-                refresh |= calibration_controls(ui, api, state);
-                if let Some(cal) = status.and_then(|s| s.pointer("/learning/calibration")) {
-                    let enabled = cal["enabled"].as_bool().unwrap_or(false);
-                    ui.horizontal(|ui| {
-                        theme::status_badge(
-                            ui,
-                            if enabled {
-                                "CALIBRATION ON"
-                            } else {
-                                "CALIBRATION OFF"
-                            },
-                            if enabled { theme::GREEN } else { theme::MUTED },
-                        );
-                        let compact = serde_json::to_string(cal.get("snapshot").unwrap_or(cal))
-                            .unwrap_or_default();
-                        theme::small_mono(ui, compact.chars().take(160).collect::<String>());
-                    });
-                }
-            });
-
-            ui.add_space(6.0);
-            
-            });
-theme::panel(ui, "Offline Retraining", None, |ui| {
-            theme::card(ui, |ui| {
-                refresh |= retrain_controls(ui, api, state, false);
-                ui.add_space(4.0);
-                show_train_status(ui, status);
-            });
-
-            ui.add_space(6.0);
-            
-            });
-theme::panel(ui, "Learning Review Pool & Box Review", None, |ui| {
-            let items: Vec<Value> = learn_pool
-                .and_then(|v| v["items"].as_array())
-                .cloned()
-                .unwrap_or_default();
-            ui.columns(2, |cols| {
-                cols[0].horizontal_wrapped(|ui| {
-                    if let Some(pool) = learn_pool {
-                        for k in ["pending", "keep", "drop", "background"] {
-                            theme::status_badge(
-                                ui,
-                                &format!("{} {}", k, pool["counts"][k]),
-                                match k {
-                                    "keep" => theme::GREEN,
-                                    "drop" => theme::RED,
-                                    "background" => theme::CYAN,
-                                    _ => theme::MUTED,
-                                },
-                            );
-                        }
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("review_item_list")
-                    .max_height(430.0)
-                    .show(&mut cols[0], |ui| {
-                        if items.is_empty() {
-                            theme::empty_state(ui, "No harvested review items");
-                        }
-                        for it in items.iter().take(80) {
-                            let id = it["id"].as_str().unwrap_or("");
-                            let verdict = it["verdict"].as_str().unwrap_or("pending");
-                            let sel = state.review_id.as_deref() == Some(id);
-                            let url = format!("/learn/thumb/{id}.jpg");
-                            let resp = thumb(ui, ctx, api, state, &url, Vec2::new(64.0, 40.0));
-                            let clicked = resp.clicked();
-                            ui.horizontal(|ui| {
-                                if clicked {
-                                    load_review_item(state, it);
-                                }
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        if ui.selectable_label(sel, id).clicked() {
-                                            load_review_item(state, it);
-                                        }
-                                        theme::status_badge(
-                                            ui,
-                                            verdict,
-                                            match verdict {
-                                                "keep" => theme::GREEN,
-                                                "drop" => theme::RED,
-                                                "background" => theme::CYAN,
-                                                _ => theme::MUTED,
-                                            },
-                                        );
-                                    });
-                                    theme::small_mono(
-                                        ui,
-                                        format!(
-                                            "cam {} boxes {}",
-                                            it["cam_id"],
-                                            it["boxes"].as_array().map(|a| a.len()).unwrap_or(0)
-                                        ),
-                                    );
-                                });
-                            });
-                        }
-                    });
-
-                if let Some(id) = state.review_id.clone() {
-                    cols[1].horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut state.review_add, "Add box by drag");
-                        ui.label("cls");
-                        ui.add(egui::DragValue::new(&mut state.review_new_cls).range(0..=99));
-                        if ui.button("Delete selected").clicked() {
-                            if let Some(i) = state.review_sel.take() {
-                                if i < state.review_boxes.len() {
-                                    state.review_boxes.remove(i);
-                                }
-                            }
-                        }
-                    });
-                    cols[1].add_space(2.0);
-                    draw_review_canvas(&mut cols[1], ctx, api, state, &id);
-                    cols[1].horizontal_wrapped(|ui| {
-                        let invalid = state.review_boxes.iter().any(|b| !b.valid());
-                        theme::small_mono(
-                            ui,
-                            format!(
-                                "{} boxes{}",
-                                state.review_boxes.len(),
-                                if invalid { " — INVALID" } else { "" }
-                            ),
-                        );
-                    });
-                    cols[1].horizontal_wrapped(|ui| {
-                        for verdict in ["keep", "drop", "background"] {
-                            if ui.button(format!("Save {verdict}")).clicked() {
-                                if state.review_boxes.iter().any(|b| !b.valid()) {
-                                    err_toast(
-                                        state,
-                                        "box review: every box must be within 0..1 bounds",
-                                    );
-                                } else {
-                                    let boxes: Vec<Value> = state
-                                        .review_boxes
-                                        .iter()
-                                        .map(|b| json!({"cls": b.cls, "xywhn": b.xywhn}))
-                                        .collect();
-                                    match api.post_json(
-                                        "/api/learn/review",
-                                        &json!({
-                                            "id": id,
-                                            "verdict": verdict,
-                                            "boxes": boxes
-                                        }),
-                                    ) {
-                                        Ok(_) => {
-                                            ok_toast(state, format!("Saved {verdict} for {id}"));
-                                            refresh = true;
-                                        }
-                                        Err(e) => err_toast(state, e),
-                                    }
-                                }
-                            }
-                        }
-                    });
+            // ── Backend Process Management ─────────────────────────────
+            theme::panel(ui, "Backend Process Management", None, |ui| {
+                let pid = server_mgr.pid();
+                let reachable = status.is_some();
+                let (badge, badge_col) = if let Some(p) = pid {
+                    (format!("ONLINE • PID {p}"), theme::GREEN)
+                } else if reachable {
+                    ("ONLINE • EXTERNAL".to_string(), theme::GREEN)
                 } else {
-                    cols[1].label(
-                        RichText::new("Select a review item to edit its boxes.")
+                    ("STOPPED".to_string(), theme::RED)
+                };
+                let mode = if pid.is_some() {
+                    "Managed (started by this client)"
+                } else if reachable {
+                    "Attached (server already running)"
+                } else {
+                    "Stopped"
+                };
+                ui.horizontal(|ui| {
+                    theme::status_badge(ui, &badge, badge_col);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Launch Mode: {mode}"))
+                            .size(12.0)
                             .color(theme::MUTED),
                     );
-                }
-            });
-
-            ui.add_space(8.0);
-            
-            });
-theme::panel(ui, "Backend Process Management & Client Settings", None, |ui| {
-            if !state.server_paths_synced {
-                state.server_paths_synced = true;
-                if let Some(st) = status {
-                    let srv = st.get("server").unwrap_or(st);
-                    if let Some(v) = jstr(srv, &["config_path", "config"]) {
-                        state.server_config_path = v.to_string();
-                    }
-                    if let Some(v) = jstr(srv, &["models_dir"]) {
-                        state.server_models_dir = v.to_string();
-                    }
-                    if let Some(v) = jstr(srv, &["data_dir"]) {
-                        state.server_data_dir = v.to_string();
-                    }
-                    if let Some(v) = ji64(srv, &["port"]) {
-                        state.server_port = v.clamp(1, 65535) as u16;
-                    }
-                    if let Some(v) = ji64(srv, &["https_port"]) {
-                        state.server_https_port = v.clamp(1, 65535) as u16;
-                    }
-                }
-            }
-            ui.columns(2, |cols| {
-                theme::card(&mut cols[0], |ui| {
-                    theme::field_label(ui, "server url");
-                    ui.add(egui::TextEdit::singleline(&mut settings.server_url).desired_width(260.0));
-                    theme::field_label(ui, "api token");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut settings.api_token)
-                            .password(true)
-                            .desired_width(260.0),
-                    );
-                    ui.horizontal(|ui| {
-                        theme::field_label(ui, "poll secs");
-                        ui.add(
-                            egui::DragValue::new(&mut settings.poll_secs)
-                                .speed(0.1)
-                                .range(0.2..=10.0),
-                        );
-                    });
-                    ui.checkbox(&mut settings.sound_alarm, "Audio alarm on High/Critical");
-                    ui.checkbox(&mut settings.show_fences, "Show fences");
-                    ui.checkbox(&mut settings.show_trails, "Show trails");
-                    ui.checkbox(&mut settings.show_skeletons, "Show skeletons");
-                    if ui.button("Save Client Settings").clicked() {
-                        match settings.save() {
-                            Ok(()) => ok_toast(
-                                state,
-                                "Settings saved — reconnecting with new server settings",
-                            ),
-                            Err(e) => err_toast(state, e),
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Logs")
+                                        .family(theme::bold_family())
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0_f32, theme::BORDER)),
+                            )
+                            .on_hover_text("Open Terminal Logs")
+                            .clicked()
+                        {
+                            state.open_console = true;
                         }
-                    }
-                });
-                theme::card(&mut cols[1], |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Local Server").strong().color(theme::TEXT));
-                        theme::status_badge(ui, &server_mgr.status, theme::CYAN);
-                    });
-                    theme::field_label(ui, "config path");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.server_config_path)
-                            .desired_width(260.0),
-                    );
-                    theme::field_label(ui, "models dir");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.server_models_dir)
-                            .desired_width(260.0),
-                    );
-                    theme::field_label(ui, "data dir");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.server_data_dir)
-                            .desired_width(260.0),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        theme::field_label(ui, "port");
-                        ui.add(egui::DragValue::new(&mut state.server_port).range(1..=65535));
-                        theme::field_label(ui, "https port");
-                        ui.add(
-                            egui::DragValue::new(&mut state.server_https_port).range(1..=65535),
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Start").clicked() {
+                        if pid.is_some() {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Stop")
+                                            .family(theme::bold_family())
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::RED)
+                                    .stroke(Stroke::NONE),
+                                )
+                                .clicked()
+                            {
+                                server_mgr.stop();
+                                ok_toast(state, "Backend stopped");
+                                refresh = true;
+                            }
+                            ui.add_space(4.0);
+                            if outline_btn(ui, "Restart", theme::TEXT).clicked() {
+                                state.confirm_restart = true;
+                            }
+                        } else if theme::filled_button(
+                            ui,
+                            "Turn On Backend",
+                            theme::GREEN,
+                            Color32::BLACK,
+                        )
+                        .clicked()
+                        {
                             server_mgr.start_with_paths(
                                 state.server_port,
                                 state.server_https_port,
@@ -8131,80 +9139,541 @@ theme::panel(ui, "Backend Process Management & Client Settings", None, |ui| {
                                 &state.server_models_dir,
                                 &state.server_data_dir,
                             );
-                        }
-                        if ui.small_button("Restart").clicked() {
-                            state.confirm_restart = true;
-                        }
-                        if ui.small_button("Stop").clicked() {
-                            server_mgr.stop();
-                        }
-                        if ui.small_button("Shutdown server").clicked() {
-                            state.confirm_shutdown = true;
+                            ok_toast(state, "Backend start requested");
+                            refresh = true;
                         }
                     });
-                    if state.confirm_restart {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new("Restart the local server now?")
-                                    .color(theme::AMBER),
+                });
+                if !server_mgr.status.is_empty() {
+                    ui.add_space(4.0);
+                    theme::small_mono(ui, format!("backend: {}", server_mgr.status));
+                }
+                if state.confirm_restart {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Restart the local backend now? Live feeds stop until it is back.",
+                            )
+                            .color(theme::AMBER),
+                        );
+                        if ui.button("Confirm Restart").clicked() {
+                            server_mgr.restart_with_paths(
+                                state.server_port,
+                                state.server_https_port,
+                                &state.server_config_path,
+                                &state.server_models_dir,
+                                &state.server_data_dir,
                             );
-                            if ui.button("Confirm Restart").clicked() {
-                                server_mgr.restart_with_paths(
-                                    state.server_port,
-                                    state.server_https_port,
-                                    &state.server_config_path,
-                                    &state.server_models_dir,
-                                    &state.server_data_dir,
-                                );
-                                state.confirm_restart = false;
-                                ok_toast(state, "Server restarting");
-                                refresh = true;
-                            }
-                            if ui.button("Cancel").clicked() {
-                                state.confirm_restart = false;
-                            }
-                        });
-                    }
-                    if state.confirm_shutdown {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    "Shut down the IBVAP server? Cameras and detection stop until it is started again.",
+                            state.confirm_restart = false;
+                            ok_toast(state, "Backend restarting");
+                            refresh = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            state.confirm_restart = false;
+                        }
+                    });
+                }
+
+                ui.add_space(14.0);
+                theme::divider(ui);
+                ui.add_space(14.0);
+
+                ui.label(
+                    RichText::new("Backend Config File")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.server_config_path)
+                        .hint_text("config.yaml (ships next to the server)")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Models Directory")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.server_models_dir)
+                        .hint_text("models (ships next to the server)")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Data Directory")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.server_data_dir)
+                        .hint_text("data")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    theme::field_label(ui, "http port");
+                    ui.add(egui::DragValue::new(&mut state.server_port).range(1..=65535));
+                    ui.add_space(8.0);
+                    theme::field_label(ui, "https port");
+                    ui.add(egui::DragValue::new(&mut state.server_https_port).range(1..=65535));
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "The native ibvap-server.exe ships next to the client and \
+                         takes these as --config / --models-dir / --data-dir when \
+                         the client launches it. Clear a field to use the server \
+                         defaults.",
+                    )
+                    .size(10.0)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if outline_btn(ui, "Save Backend Paths", theme::TEXT).clicked() {
+                            ok_toast(state, "Backend settings saved.");
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Reset to defaults")
+                                        .family(theme::bold_family())
+                                        .size(11.0)
+                                        .color(theme::GREEN),
                                 )
-                                .color(theme::RED),
-                            );
-                            if ui.button("Confirm Shutdown").clicked() {
-                                match api.post_json("/api/shutdown", &json!({})) {
-                                    Ok(_) => {
-                                        ok_toast(state, "Server shutdown requested");
-                                        refresh = true;
-                                    }
-                                    Err(e) => err_toast(state, e),
-                                }
-                                state.confirm_shutdown = false;
-                            }
-                            if ui.button("Cancel").clicked() {
-                                state.confirm_shutdown = false;
-                            }
-                        });
-                    }
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            state.server_config_path.clear();
+                            state.server_models_dir.clear();
+                            state.server_data_dir.clear();
+                            state.server_port = crate::BACKEND_PORT;
+                            state.server_https_port = crate::BACKEND_HTTPS_PORT;
+                        }
+                    });
                 });
             });
+            ui.add_space(12.0);
 
-            ui.add_space(8.0);
-            
+            // ── Remote Access ──────────────────────────────────────────
+            theme::panel(ui, "Remote Access", None, |ui| {
+                remote_access_panel(ui, settings, tunnel_mgr, state, status);
             });
-theme::panel(ui, "Remote Access", None, |ui| {
-            remote_access_panel(ui, settings, tunnel_mgr, state, status);
+            ui.add_space(12.0);
 
-            ui.add_space(8.0);
-            
+            // ── Server Connection ──────────────────────────────────────
+            theme::panel(ui, "Server Connection", None, |ui| {
+                ui.label(
+                    RichText::new("Base URL — the IBVAP HTTP listener")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+                let mut connect = false;
+                ui.horizontal(|ui| {
+                    let bw = (ui.available_width() - 100.0).max(140.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut settings.server_url)
+                            .hint_text("http://host:8090")
+                            .desired_width(bw),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        connect = true;
+                    }
+                    if theme::filled_button(ui, "Connect", theme::GREEN, Color32::BLACK).clicked()
+                    {
+                        connect = true;
+                    }
+                });
+                if connect {
+                    let v = settings
+                        .server_url
+                        .trim()
+                        .trim_end_matches('/')
+                        .to_string();
+                    let host = v
+                        .strip_prefix("http://")
+                        .or_else(|| v.strip_prefix("https://"))
+                        .unwrap_or("");
+                    if host.trim().is_empty() {
+                        err_toast(
+                            state,
+                            "Base URL must start with http:// or https:// and include a host",
+                        );
+                    } else {
+                        settings.server_url = v.clone();
+                        match settings.save() {
+                            Ok(()) => {
+                                ok_toast(state, format!("Connecting to {v}…"));
+                                refresh = true;
+                            }
+                            Err(e) => err_toast(state, e),
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("default http://127.0.0.1:8090")
+                        .size(10.0)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(14.0);
+                theme::divider(ui);
+                ui.add_space(12.0);
+                theme::field_label(ui, "API WRITE TOKEN");
+                ui.add_space(6.0);
+                let mut save_token = false;
+                ui.horizontal(|ui| {
+                    let bw = (ui.available_width() - 170.0).max(140.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut settings.api_token)
+                            .password(!state.show_token)
+                            .hint_text("not needed - read automatically from the local backend")
+                            .desired_width(bw),
+                    );
+                    if outline_btn(ui, if state.show_token { "Hide" } else { "Show" }, theme::MUTED)
+                        .on_hover_text(if state.show_token {
+                            "Hide token"
+                        } else {
+                            "Show token"
+                        })
+                        .clicked()
+                    {
+                        state.show_token = !state.show_token;
+                    }
+                    if outline_btn(ui, "Save token", theme::TEXT).clicked() {
+                        save_token = true;
+                    }
+                });
+                if save_token {
+                    settings.api_token = settings.api_token.trim().to_string();
+                    match settings.save() {
+                        Ok(()) => {
+                            ok_toast(state, "API token saved.");
+                            refresh = true;
+                        }
+                        Err(e) => err_toast(state, e),
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "The server refuses camera, fence, model and shutdown changes \
+                         from other machines unless this token is sent. Local servers \
+                         need nothing here.",
+                    )
+                    .size(10.0)
+                    .color(theme::MUTED),
+                );
             });
-theme::panel(ui, "Pipeline Config", None, |ui| {
-            refresh |= pipeline_config_editor(ui, api, state);
-        
+            ui.add_space(12.0);
+
+            // ── Polling ────────────────────────────────────────────────
+            theme::panel(ui, "Polling", None, |ui| {
+                let mut ms = (settings.poll_secs * 1000.0).clamp(300.0, 5000.0);
+                ui.label(
+                    RichText::new(format!("/status every {:.0} ms", ms.round()))
+                        .size(12.0)
+                        .color(theme::TEXT),
+                );
+                let resp = ui.add(
+                    egui::Slider::new(&mut ms, 300.0..=5000.0)
+                        .step_by(100.0)
+                        .show_value(false),
+                );
+                if resp.changed() {
+                    settings.poll_secs = (ms / 1000.0).clamp(0.3, 5.0);
+                }
+                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                    if let Err(e) = settings.save() {
+                        err_toast(state, e);
+                    }
+                }
+                ui.label(
+                    RichText::new(
+                        "Lower = snappier UI, more requests. 1000 ms matches the web dashboard.",
+                    )
+                    .size(10.0)
+                    .color(theme::MUTED),
+                );
             });
-});
+            ui.add_space(12.0);
+
+            // ── Console ────────────────────────────────────────────────
+            theme::panel(ui, "Console", None, |ui| {
+                let mut alarm = settings.sound_alarm;
+                if ui
+                    .checkbox(&mut alarm, RichText::new("Audible alarm").size(13.0).color(theme::TEXT))
+                    .changed()
+                {
+                    settings.sound_alarm = alarm;
+                    if let Err(e) = settings.save() {
+                        err_toast(state, e);
+                    }
+                }
+                ui.label(
+                    RichText::new("Repeats every 6 s while a critical alert is unacknowledged.")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+                theme::field_label(ui, "KEYBOARD");
+                ui.add_space(6.0);
+                for (keys, what) in [
+                    ("Ctrl+1 .. Ctrl+9", "Switch view"),
+                    ("Ctrl+K", "Acknowledge newest alarm"),
+                    ("Ctrl+Shift+K", "Acknowledge all alarms"),
+                    ("F5", "Refresh now"),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(130.0, 18.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new(keys).monospace().size(11.5).color(theme::TEXT));
+                            },
+                        );
+                        ui.label(RichText::new(what).size(11.5).color(theme::MUTED));
+                    });
+                }
+            });
+            ui.add_space(12.0);
+
+            // ── About ──────────────────────────────────────────────────
+            theme::panel(ui, "About", None, |ui| {
+                ui.label(
+                    RichText::new("IBVAP Command Client")
+                        .strong()
+                        .size(11.5)
+                        .color(theme::TEXT),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "AI-Based Intelligent Video Analytics Platform for Border Surveillance.\n\
+                         Supports full backend lifecycle management, real-time mosaic surveillance, \
+                         weapons detection, ANPR license plate parsing, pose estimation, and \
+                         hot-swapping of every trained model.",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+            });
+            ui.add_space(12.0);
+
+            // ── Advanced (Rust-only extras, collapsed by default) ──────
+            let adv_id = ui.make_persistent_id("settings_advanced");
+            let adv = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                adv_id,
+                false,
+            );
+            adv.show_header(ui, |ui| {
+                ui.label(
+                    RichText::new(theme::tracked("ADVANCED — CALIBRATION, RETRAINING, BOX REVIEW, PIPELINE"))
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+            })
+            .body(|ui| {
+                theme::panel(ui, "Adaptive Calibration", None, |ui| {
+                    theme::card(ui, |ui| {
+                        refresh |= calibration_controls(ui, api, state);
+                        if let Some(cal) = status.and_then(|s| s.pointer("/learning/calibration"))
+                        {
+                            let enabled = cal["enabled"].as_bool().unwrap_or(false);
+                            ui.horizontal(|ui| {
+                                theme::status_badge(
+                                    ui,
+                                    if enabled {
+                                        "CALIBRATION ON"
+                                    } else {
+                                        "CALIBRATION OFF"
+                                    },
+                                    if enabled { theme::GREEN } else { theme::MUTED },
+                                );
+                                let compact =
+                                    serde_json::to_string(cal.get("snapshot").unwrap_or(cal))
+                                        .unwrap_or_default();
+                                theme::small_mono(
+                                    ui,
+                                    compact.chars().take(160).collect::<String>(),
+                                );
+                            });
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+
+                theme::panel(ui, "Offline Retraining", None, |ui| {
+                    theme::card(ui, |ui| {
+                        refresh |= retrain_controls(ui, api, state, false);
+                        ui.add_space(4.0);
+                        show_train_status(ui, status);
+                    });
+                });
+                ui.add_space(12.0);
+
+                theme::panel(ui, "Learning Review Pool & Box Review", None, |ui| {
+                    let items: Vec<Value> = learn_pool
+                        .and_then(|v| v["items"].as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    ui.columns(2, |cols| {
+                        cols[0].horizontal_wrapped(|ui| {
+                            if let Some(pool) = learn_pool {
+                                for k in ["pending", "keep", "drop", "background"] {
+                                    theme::status_badge(
+                                        ui,
+                                        &format!("{} {}", k, pool["counts"][k]),
+                                        match k {
+                                            "keep" => theme::GREEN,
+                                            "drop" => theme::RED,
+                                            "background" => theme::CYAN,
+                                            _ => theme::MUTED,
+                                        },
+                                    );
+                                }
+                            }
+                        });
+                        egui::ScrollArea::vertical()
+                            .id_salt("review_item_list")
+                            .max_height(430.0)
+                            .show(&mut cols[0], |ui| {
+                                if items.is_empty() {
+                                    theme::empty_state(ui, "No harvested review items");
+                                }
+                                for it in items.iter().take(80) {
+                                    let id = it["id"].as_str().unwrap_or("");
+                                    let verdict =
+                                        it["verdict"].as_str().unwrap_or("pending");
+                                    let sel = state.review_id.as_deref() == Some(id);
+                                    let url = format!("/learn/thumb/{id}.jpg");
+                                    let resp =
+                                        thumb(ui, ctx, api, state, &url, Vec2::new(64.0, 40.0));
+                                    let clicked = resp.clicked();
+                                    ui.horizontal(|ui| {
+                                        if clicked {
+                                            load_review_item(state, it);
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                if ui.selectable_label(sel, id).clicked() {
+                                                    load_review_item(state, it);
+                                                }
+                                                theme::status_badge(
+                                                    ui,
+                                                    verdict,
+                                                    match verdict {
+                                                        "keep" => theme::GREEN,
+                                                        "drop" => theme::RED,
+                                                        "background" => theme::CYAN,
+                                                        _ => theme::MUTED,
+                                                    },
+                                                );
+                                            });
+                                            theme::small_mono(
+                                                ui,
+                                                format!(
+                                                    "cam {} boxes {}",
+                                                    it["cam_id"],
+                                                    it["boxes"]
+                                                        .as_array()
+                                                        .map(|a| a.len())
+                                                        .unwrap_or(0)
+                                                ),
+                                            );
+                                        });
+                                    });
+                                }
+                            });
+
+                        if let Some(id) = state.review_id.clone() {
+                            cols[1].horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut state.review_add, "Add box by drag");
+                                ui.label("cls");
+                                ui.add(
+                                    egui::DragValue::new(&mut state.review_new_cls).range(0..=99),
+                                );
+                                if ui.button("Delete selected").clicked() {
+                                    if let Some(i) = state.review_sel.take() {
+                                        if i < state.review_boxes.len() {
+                                            state.review_boxes.remove(i);
+                                        }
+                                    }
+                                }
+                            });
+                            cols[1].add_space(2.0);
+                            draw_review_canvas(&mut cols[1], ctx, api, state, &id);
+                            cols[1].horizontal_wrapped(|ui| {
+                                let invalid = state.review_boxes.iter().any(|b| !b.valid());
+                                theme::small_mono(
+                                    ui,
+                                    format!(
+                                        "{} boxes{}",
+                                        state.review_boxes.len(),
+                                        if invalid { " — INVALID" } else { "" }
+                                    ),
+                                );
+                            });
+                            cols[1].horizontal_wrapped(|ui| {
+                                for verdict in ["keep", "drop", "background"] {
+                                    if ui.button(format!("Save {verdict}")).clicked() {
+                                        if state.review_boxes.iter().any(|b| !b.valid()) {
+                                            err_toast(
+                                                state,
+                                                "box review: every box must be within 0..1 bounds",
+                                            );
+                                        } else {
+                                            let boxes: Vec<Value> = state
+                                                .review_boxes
+                                                .iter()
+                                                .map(|b| json!({"cls": b.cls, "xywhn": b.xywhn}))
+                                                .collect();
+                                            match api.post_json(
+                                                "/api/learn/review",
+                                                &json!({
+                                                    "id": id,
+                                                    "verdict": verdict,
+                                                    "boxes": boxes
+                                                }),
+                                            ) {
+                                                Ok(_) => {
+                                                    ok_toast(
+                                                        state,
+                                                        format!("Saved {verdict} for {id}"),
+                                                    );
+                                                    refresh = true;
+                                                }
+                                                Err(e) => err_toast(state, e),
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        } else {
+                            cols[1].label(
+                                RichText::new("Select a review item to edit its boxes.")
+                                    .color(theme::MUTED),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+
+                theme::panel(ui, "Pipeline Config", None, |ui| {
+                    refresh |= pipeline_config_editor(ui, api, state);
+                });
+            });
+        });
     refresh
 }
 

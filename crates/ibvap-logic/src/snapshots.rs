@@ -26,16 +26,35 @@ fn utc_stamp_ms(now_s: f64) -> String {
 
 fn slug(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(32)
         .collect()
 }
 
 pub const REASONS: &[&str] = &[
-    "breach", "weapon", "posture", "loiter", "running", "group", "following", "watchlist",
+    "breach",
+    "weapon",
+    "posture",
+    "loiter",
+    "running",
+    "group",
+    "following",
+    "watchlist",
 ];
 
-type FrameShaEntry = (String, String, Option<String>, Option<String>, Option<String>);
+type FrameShaEntry = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 type PendingFaceEntry = (i32, f32, Vec<u8>, Option<Vec<u8>>, f64);
 
 pub struct SnapshotWriter {
@@ -55,13 +74,21 @@ pub struct SnapshotWriter {
 impl SnapshotWriter {
     pub fn from_config(cfg: Option<&Config>, default_dir: &Path) -> Self {
         let dir = cfg
-            .map(|c| PathBuf::from(c.str_path(&["snapshots", "dir"], &default_dir.to_string_lossy())))
+            .map(|c| {
+                PathBuf::from(c.str_path(&["snapshots", "dir"], &default_dir.to_string_lossy()))
+            })
             .unwrap_or_else(|| default_dir.to_path_buf());
-        let enabled = cfg.map(|c| c.bool_path(&["snapshots", "enabled"], true)).unwrap_or(true);
+        let enabled = cfg
+            .map(|c| c.bool_path(&["snapshots", "enabled"], true))
+            .unwrap_or(true);
         let mut on = HashMap::new();
         for &r in REASONS {
             let key = format!("on_{r}");
-            on.insert(r.to_string(), cfg.map(|c| c.bool_path(&["snapshots", &key], true)).unwrap_or(true));
+            on.insert(
+                r.to_string(),
+                cfg.map(|c| c.bool_path(&["snapshots", &key], true))
+                    .unwrap_or(true),
+            );
         }
         if enabled {
             let _ = std::fs::create_dir_all(&dir);
@@ -69,11 +96,21 @@ impl SnapshotWriter {
         Self {
             enabled,
             dir,
-            annotated: cfg.map(|c| c.bool_path(&["snapshots", "annotated"], true)).unwrap_or(true),
-            raw: cfg.map(|c| c.bool_path(&["snapshots", "raw"], true)).unwrap_or(true),
-            jpeg_quality: cfg.map(|c| c.usize_path(&["snapshots", "jpeg_quality"], 90) as u8).unwrap_or(90),
-            cooldown_s: cfg.map(|c| c.f64_path(&["snapshots", "cooldown_s"], 20.0)).unwrap_or(20.0),
-            escalate_posture: cfg.map(|c| c.bool_path(&["snapshots", "escalate_posture"], false)).unwrap_or(false),
+            annotated: cfg
+                .map(|c| c.bool_path(&["snapshots", "annotated"], true))
+                .unwrap_or(true),
+            raw: cfg
+                .map(|c| c.bool_path(&["snapshots", "raw"], true))
+                .unwrap_or(true),
+            jpeg_quality: cfg
+                .map(|c| c.usize_path(&["snapshots", "jpeg_quality"], 90) as u8)
+                .unwrap_or(90),
+            cooldown_s: cfg
+                .map(|c| c.f64_path(&["snapshots", "cooldown_s"], 20.0))
+                .unwrap_or(20.0),
+            escalate_posture: cfg
+                .map(|c| c.bool_path(&["snapshots", "escalate_posture"], false))
+                .unwrap_or(false),
             on,
             last: HashMap::new(),
             last_frame_sha: HashMap::new(),
@@ -122,7 +159,9 @@ impl SnapshotWriter {
         let r_sha = r_bytes.map(sha256_hex);
         let key_sha = a_sha.clone().or_else(|| r_sha.clone())?;
 
-        if let Some((prev_sha, file, sha, rfile, rsha)) = self.last_frame_sha.get(&(cam_id, reason.to_string())) {
+        if let Some((prev_sha, file, sha, rfile, rsha)) =
+            self.last_frame_sha.get(&(cam_id, reason.to_string()))
+        {
             if prev_sha == &key_sha {
                 return Some(serde_json::json!({
                     "ts": (now_s * 1000.0).round() / 1000.0,
@@ -146,7 +185,13 @@ impl SnapshotWriter {
         let stem = if det_slug.is_empty() {
             format!("{}_{}_track{}", utc_stamp_ms(now_s), reason, track_id)
         } else {
-            format!("{}_{}_track{}_{}", utc_stamp_ms(now_s), reason, track_id, det_slug)
+            format!(
+                "{}_{}_track{}_{}",
+                utc_stamp_ms(now_s),
+                reason,
+                track_id,
+                det_slug
+            )
         };
 
         let mut file_rel = None;
@@ -164,7 +209,13 @@ impl SnapshotWriter {
         if let Some(f) = &file_rel {
             self.last_frame_sha.insert(
                 (cam_id, reason.to_string()),
-                (key_sha, f.clone(), a_sha.clone(), raw_rel.clone(), r_sha.clone()),
+                (
+                    key_sha,
+                    f.clone(),
+                    a_sha.clone(),
+                    raw_rel.clone(),
+                    r_sha.clone(),
+                ),
             );
         }
         Some(serde_json::json!({
@@ -183,9 +234,15 @@ impl SnapshotWriter {
     }
 
     pub fn record(&mut self, rec: &serde_json::Value) {
-        let Some(cam_id) = rec.get("cam_id").and_then(|v| v.as_i64()) else { return };
+        let Some(cam_id) = rec.get("cam_id").and_then(|v| v.as_i64()) else {
+            return;
+        };
         let idx = self.dir.join(cam_id.to_string()).join("index.jsonl");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(idx) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(idx)
+        {
             if writeln!(f, "{rec}").is_ok() {
                 self.written += 1;
             }
@@ -245,7 +302,10 @@ impl VehicleArrivalTracker {
         if st.done {
             return ArrivalPhase::Done;
         }
-        if confident || st.followups >= self.follow_up_max || (now_s - st.first_ts) > self.follow_up_s {
+        if confident
+            || st.followups >= self.follow_up_max
+            || (now_s - st.first_ts) > self.follow_up_s
+        {
             st.done = true;
             return ArrivalPhase::Done;
         }
@@ -254,7 +314,8 @@ impl VehicleArrivalTracker {
     }
 
     pub fn prune(&mut self, cam_id: i64, live_tracks: &HashSet<i64>) {
-        self.state.retain(|&(c, t), _| c != cam_id || live_tracks.contains(&t));
+        self.state
+            .retain(|&(c, t), _| c != cam_id || live_tracks.contains(&t));
     }
 }
 
@@ -270,17 +331,25 @@ pub struct AnprResultWriter {
 impl AnprResultWriter {
     pub fn from_config(cfg: Option<&Config>, default_dir: &Path) -> Self {
         let dir = cfg
-            .map(|c| PathBuf::from(c.str_path(&["anpr_results", "dir"], &default_dir.to_string_lossy())))
+            .map(|c| {
+                PathBuf::from(c.str_path(&["anpr_results", "dir"], &default_dir.to_string_lossy()))
+            })
             .unwrap_or_else(|| default_dir.to_path_buf());
-        let enabled = cfg.map(|c| c.bool_path(&["anpr_results", "enabled"], true)).unwrap_or(true);
+        let enabled = cfg
+            .map(|c| c.bool_path(&["anpr_results", "enabled"], true))
+            .unwrap_or(true);
         if enabled {
             let _ = std::fs::create_dir_all(&dir);
         }
         Self {
             enabled,
             dir,
-            timeout_s: cfg.map(|c| c.f64_path(&["anpr_results", "finalize_timeout_s"], 6.0)).unwrap_or(6.0),
-            log_to_evidence: cfg.map(|c| c.bool_path(&["anpr_results", "log_to_evidence"], true)).unwrap_or(true),
+            timeout_s: cfg
+                .map(|c| c.f64_path(&["anpr_results", "finalize_timeout_s"], 6.0))
+                .unwrap_or(6.0),
+            log_to_evidence: cfg
+                .map(|c| c.bool_path(&["anpr_results", "log_to_evidence"], true))
+                .unwrap_or(true),
             pending: HashMap::new(),
             written: 0,
         }
@@ -332,7 +401,12 @@ impl AnprResultWriter {
         }
     }
 
-    pub fn finalize(&mut self, cam_id: i64, tid: i64, pr: Option<&PlateReading>) -> Option<serde_json::Value> {
+    pub fn finalize(
+        &mut self,
+        cam_id: i64,
+        tid: i64,
+        pr: Option<&PlateReading>,
+    ) -> Option<serde_json::Value> {
         let mut rec = self.pending.remove(&(cam_id, tid))?;
         if let Some(p) = pr {
             rec["plate"] = serde_json::json!(p.text);
@@ -349,13 +423,21 @@ impl AnprResultWriter {
             .filter(|(_, r)| now_s - r["ts"].as_f64().unwrap_or(now_s) > self.timeout_s)
             .map(|(&k, _)| k)
             .collect();
-        keys.into_iter().filter_map(|k| self.pending.remove(&k)).collect()
+        keys.into_iter()
+            .filter_map(|k| self.pending.remove(&k))
+            .collect()
     }
 
     pub fn record(&mut self, rec: &serde_json::Value) {
-        let Some(cam_id) = rec.get("cam_id").and_then(|v| v.as_i64()) else { return };
+        let Some(cam_id) = rec.get("cam_id").and_then(|v| v.as_i64()) else {
+            return;
+        };
         let idx = self.dir.join(cam_id.to_string()).join("index.jsonl");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(idx) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(idx)
+        {
             if writeln!(f, "{rec}").is_ok() {
                 self.written += 1;
             }
@@ -438,10 +520,18 @@ impl PersonArrivalTracker {
         if st.done {
             return false;
         }
-        st.hits.len() < self.burst_n && st.attempts < self.max_attempts && (now_s - st.first_ts) <= self.window_s
+        st.hits.len() < self.burst_n
+            && st.attempts < self.max_attempts
+            && (now_s - st.first_ts) <= self.window_s
     }
 
-    pub fn record(&mut self, cam_id: i64, tid: i64, now_s: f64, hit: Option<&FaceHit>) -> Option<FaceVerdict> {
+    pub fn record(
+        &mut self,
+        cam_id: i64,
+        tid: i64,
+        now_s: f64,
+        hit: Option<&FaceHit>,
+    ) -> Option<FaceVerdict> {
         let key = (cam_id, tid);
         let st = self.state.entry(key).or_insert_with(|| FaceTrackState {
             first_ts: now_s,
@@ -473,7 +563,13 @@ impl PersonArrivalTracker {
         Some(Self::decide(cam_id, tid, st, now_s, self.vote_min))
     }
 
-    fn decide(cam_id: i64, tid: i64, st: &FaceTrackState, now_s: f64, vote_min: usize) -> FaceVerdict {
+    fn decide(
+        cam_id: i64,
+        tid: i64,
+        st: &FaceTrackState,
+        now_s: f64,
+        vote_min: usize,
+    ) -> FaceVerdict {
         let of = st.hits.len();
         if of == 0 {
             return FaceVerdict {
@@ -490,18 +586,22 @@ impl PersonArrivalTracker {
         }
         let mut tally: HashMap<Option<String>, Vec<&FaceHit>> = HashMap::new();
         for h in &st.hits {
-            let gid = if h.on_watchlist { h.matched_id.clone() } else { None };
+            let gid = if h.on_watchlist {
+                h.matched_id.clone()
+            } else {
+                None
+            };
             tally.entry(gid).or_default().push(h);
         }
-        let (best_id, best_hits) = tally
-            .into_iter()
-            .max_by_key(|(_, v)| v.len())
-            .unwrap();
+        let (best_id, best_hits) = tally.into_iter().max_by_key(|(_, v)| v.len()).unwrap();
         let votes = best_hits.len();
         if let Some(bid) = best_id {
             if votes >= vote_min {
                 let name = best_hits[0].matched_name.clone();
-                let sim = best_hits.iter().map(|h| h.similarity).fold(0.0f32, f32::max);
+                let sim = best_hits
+                    .iter()
+                    .map(|h| h.similarity)
+                    .fold(0.0f32, f32::max);
                 return FaceVerdict {
                     cam_id,
                     track_id: tid,
@@ -573,16 +673,22 @@ pub struct FaceResultWriter {
 impl FaceResultWriter {
     pub fn from_config(cfg: Option<&Config>, default_dir: &Path) -> Self {
         let dir = cfg
-            .map(|c| PathBuf::from(c.str_path(&["face_results", "dir"], &default_dir.to_string_lossy())))
+            .map(|c| {
+                PathBuf::from(c.str_path(&["face_results", "dir"], &default_dir.to_string_lossy()))
+            })
             .unwrap_or_else(|| default_dir.to_path_buf());
-        let enabled = cfg.map(|c| c.bool_path(&["face_results", "enabled"], true)).unwrap_or(true);
+        let enabled = cfg
+            .map(|c| c.bool_path(&["face_results", "enabled"], true))
+            .unwrap_or(true);
         if enabled {
             let _ = std::fs::create_dir_all(&dir);
         }
         Self {
             enabled,
             dir,
-            log_to_evidence: cfg.map(|c| c.bool_path(&["face_results", "log_to_evidence"], true)).unwrap_or(true),
+            log_to_evidence: cfg
+                .map(|c| c.bool_path(&["face_results", "log_to_evidence"], true))
+                .unwrap_or(true),
             pending_best: HashMap::new(),
             written: 0,
         }
@@ -607,7 +713,8 @@ impl FaceResultWriter {
             Some((r, q, _, _, _)) => (rank, hit.quality) > (*r, *q),
         };
         if replace {
-            self.pending_best.insert(key, (rank, hit.quality, face_jpg, person_jpg, now_s));
+            self.pending_best
+                .insert(key, (rank, hit.quality, face_jpg, person_jpg, now_s));
         }
     }
 
@@ -649,9 +756,15 @@ impl FaceResultWriter {
     }
 
     pub fn record(&mut self, rec: &serde_json::Value) {
-        let Some(cam_id) = rec.get("cam_id").and_then(|v| v.as_i64()) else { return };
+        let Some(cam_id) = rec.get("cam_id").and_then(|v| v.as_i64()) else {
+            return;
+        };
         let idx = self.dir.join(cam_id.to_string()).join("index.jsonl");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(idx) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(idx)
+        {
             if writeln!(f, "{rec}").is_ok() {
                 self.written += 1;
             }

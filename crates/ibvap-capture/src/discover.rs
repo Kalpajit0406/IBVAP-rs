@@ -279,7 +279,11 @@ mod tests {
         let url = format!("rtsp://127.0.0.1:{port}/stream");
         let res = probe_rtsp_url(&url, 4000).await;
         assert!(res.ok, "mock probe failed: {}", res.error);
-        assert!(res.codec.to_ascii_lowercase().contains("h264"), "codec: {}", res.codec);
+        assert!(
+            res.codec.to_ascii_lowercase().contains("h264"),
+            "codec: {}",
+            res.codec
+        );
         assert_eq!((res.width, res.height), (1280, 720));
         assert!((res.fps - 25.0).abs() < 0.5, "fps: {}", res.fps);
         assert!(res.latency_ms >= 0.0);

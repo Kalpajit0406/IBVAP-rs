@@ -46,7 +46,9 @@ pub struct RtspHandle {
 impl RtspHandle {
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(j) = self.join.take() { let _ = j.join(); }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
     }
 }
 
@@ -63,24 +65,39 @@ pub(crate) fn split_credentials(url: &str) -> (String, Option<retina::client::Cr
                 Some((u, p)) => (u.to_string(), p.to_string()),
                 None => (userinfo.to_string(), String::new()),
             };
-            return (format!("{}://{}", &url[..scheme_end], host),
-                    Some(retina::client::Credentials { username: user, password: pass }));
+            return (
+                format!("{}://{}", &url[..scheme_end], host),
+                Some(retina::client::Credentials {
+                    username: user,
+                    password: pass,
+                }),
+            );
         }
     }
     (url.to_string(), None)
 }
 
-async fn run_once(url: &str, cam_id: i64, seq: &mut u64,
-                  tx: &mpsc::SyncSender<Frame>,
-                  h264_tx: Option<&mpsc::SyncSender<H264NalPacket>>,
-                  stats: &Arc<Mutex<RtspStats>>,
-                  stop: &Arc<AtomicBool>) -> Result<(), String> {
+async fn run_once(
+    url: &str,
+    cam_id: i64,
+    seq: &mut u64,
+    tx: &mpsc::SyncSender<Frame>,
+    h264_tx: Option<&mpsc::SyncSender<H264NalPacket>>,
+    stats: &Arc<Mutex<RtspStats>>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
     let (clean_url, creds) = split_credentials(url);
-    let parsed: url::Url = clean_url.parse().map_err(|e| format!("bad rtsp url: {e}"))?;
+    let parsed: url::Url = clean_url
+        .parse()
+        .map_err(|e| format!("bad rtsp url: {e}"))?;
     let options = retina::client::SessionOptions::default().creds(creds);
-    let mut session = retina::client::Session::describe(parsed, options).await
+    let mut session = retina::client::Session::describe(parsed, options)
+        .await
         .map_err(|e| format!("DESCRIBE {}: {e}", redact_url(url)))?;
-    let stream_i = session.streams().iter().position(|s| s.media() == "video")
+    let stream_i = session
+        .streams()
+        .iter()
+        .position(|s| s.media() == "video")
         .ok_or_else(|| "no video stream in SDP".to_string())?;
     let codec = session.streams()[stream_i].encoding_name().to_string();
     {
@@ -93,21 +110,34 @@ async fn run_once(url: &str, cam_id: i64, seq: &mut u64,
     } else {
         Some(VideoDecoder::new(&codec)?)
     };
-    session.setup(stream_i, retina::client::SetupOptions::default()
-        .transport(retina::client::Transport::Tcp(
-            retina::client::TcpTransportOptions::default()))
-        .frame_format(retina::codec::FrameFormat::SIMPLE)).await
+    session
+        .setup(
+            stream_i,
+            retina::client::SetupOptions::default()
+                .transport(retina::client::Transport::Tcp(
+                    retina::client::TcpTransportOptions::default(),
+                ))
+                .frame_format(retina::codec::FrameFormat::SIMPLE),
+        )
+        .await
         .map_err(|e| format!("SETUP: {e}"))?;
-    let playing = session.play(retina::client::PlayOptions::default()).await
+    let playing = session
+        .play(retina::client::PlayOptions::default())
+        .await
         .map_err(|e| format!("PLAY: {e}"))?;
     let mut demuxed = playing.demuxed().map_err(|e| format!("demuxed: {e}"))?;
     let t0 = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        let item = tokio::time::timeout(Duration::from_secs(10), demuxed.next()).await
+        let item = tokio::time::timeout(Duration::from_secs(10), demuxed.next())
+            .await
             .map_err(|_| "rtsp frame timeout 10s".to_string())?;
-        let Some(item) = item else { return Err("rtsp stream ended".into()) };
+        let Some(item) = item else {
+            return Err("rtsp stream ended".into());
+        };
         let item = item.map_err(|e| format!("rtsp demux: {e}"))?;
-        let retina::codec::CodecItem::VideoFrame(vf) = item else { continue };
+        let retina::codec::CodecItem::VideoFrame(vf) = item else {
+            continue;
+        };
         let is_keyframe = vf.is_random_access_point();
         let raw_data = vf.data();
         let img = match codec.as_str() {
@@ -158,7 +188,11 @@ async fn run_once(url: &str, cam_id: i64, seq: &mut u64,
         // one-deep newest-wins and drains every tick, so a full channel
         // only happens when the consumer stalled — count it, never block
         // the RTSP thread (blocking stalls keepalives and kills session).
-        match tx.try_send(Frame { cam_id, seq: *seq, image: img }) {
+        match tx.try_send(Frame {
+            cam_id,
+            seq: *seq,
+            image: img,
+        }) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(_)) => {
                 stats.lock().unwrap().frames_dropped_channel += 1;
@@ -188,19 +222,34 @@ fn spawn_rtsp_impl(url: &str, cam_id: i64, with_h264: bool) -> RtspHandle {
         (None, None)
     };
     let stats = Arc::new(Mutex::new(RtspStats {
-        url_redacted: redact_url(url), ..Default::default()
+        url_redacted: redact_url(url),
+        ..Default::default()
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let (stats2, stop2, url2) = (stats.clone(), stop.clone(), url.to_string());
     let join = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all().build().expect("tokio rt");
+            .enable_all()
+            .build()
+            .expect("tokio rt");
         rt.block_on(async move {
             let mut seq = 0u64;
             let mut backoff = Duration::from_millis(500);
             loop {
-                if stop2.load(Ordering::Relaxed) { break; }
-                match run_once(&url2, cam_id, &mut seq, &tx, h264_tx.as_ref(), &stats2, &stop2).await {
+                if stop2.load(Ordering::Relaxed) {
+                    break;
+                }
+                match run_once(
+                    &url2,
+                    cam_id,
+                    &mut seq,
+                    &tx,
+                    h264_tx.as_ref(),
+                    &stats2,
+                    &stop2,
+                )
+                .await
+                {
                     Ok(()) => break, // stopped or consumer gone
                     Err(e) => {
                         {
@@ -208,7 +257,9 @@ fn spawn_rtsp_impl(url: &str, cam_id: i64, with_h264: bool) -> RtspHandle {
                             st.reconnects += 1;
                             st.last_error = e;
                         }
-                        if stop2.load(Ordering::Relaxed) { break; }
+                        if stop2.load(Ordering::Relaxed) {
+                            break;
+                        }
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(Duration::from_secs(10));
                     }
@@ -220,7 +271,13 @@ fn spawn_rtsp_impl(url: &str, cam_id: i64, with_h264: bool) -> RtspHandle {
             }
         });
     });
-    RtspHandle { rx, h264_rx, stats, stop, join: Some(join) }
+    RtspHandle {
+        rx,
+        h264_rx,
+        stats,
+        stop,
+        join: Some(join),
+    }
 }
 
 #[cfg(test)]

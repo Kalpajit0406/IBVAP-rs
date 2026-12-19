@@ -138,7 +138,10 @@ fn resolve_models_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
             candidates.push(PathBuf::from(env_dir));
         }
     }
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
         candidates.push(exe_dir.join("models"));
         candidates.push(exe_dir.join("..").join("models"));
         candidates.push(exe_dir.join("..").join("..").join("models"));
@@ -198,7 +201,12 @@ impl OverlayCtx {
         let (iw, ih) = (full.width(), full.height());
         let frame = if iw > MAX_INFER_WIDTH {
             let nh = ((ih as f32 * (MAX_INFER_WIDTH as f32 / iw as f32)).round() as u32).max(2);
-            image::imageops::resize(&full, MAX_INFER_WIDTH, nh, image::imageops::FilterType::Triangle)
+            image::imageops::resize(
+                &full,
+                MAX_INFER_WIDTH,
+                nh,
+                image::imageops::FilterType::Triangle,
+            )
         } else {
             full
         };
@@ -213,7 +221,11 @@ impl OverlayCtx {
             .ok_or_else(|| "pipeline produced no output for the screen frame".to_string())?;
         let dt = t0.elapsed().as_secs_f32().max(1e-3);
         let inst = 1.0 / dt;
-        self.fps_ema = if self.fps_ema <= 0.0 { inst } else { 0.85 * self.fps_ema + 0.15 * inst };
+        self.fps_ema = if self.fps_ema <= 0.0 {
+            inst
+        } else {
+            0.85 * self.fps_ema + 0.15 * inst
+        };
         let thermal_tag = if self.thermal { " [thermal]" } else { "" };
         let hud = format!(
             "IBVAP overlay \u{2022} {}{} \u{2022} {:.0} fps \u{2022} {} det \u{2022} {} ms",
@@ -240,10 +252,7 @@ impl OverlayCtx {
 
 fn build_ctx(args: &Args, models_dir: &Path, data_dir: &Path) -> Result<OverlayCtx, String> {
     let weights = models_dir.join("yolo26n.onnx");
-    let thermal = args
-        .profile
-        .as_deref()
-        .is_some_and(is_thermal_name)
+    let thermal = args.profile.as_deref().is_some_and(is_thermal_name)
         || is_thermal_name(&weights.to_string_lossy());
     let cfg = find_config(models_dir);
     let provider = Provider::from_env();
@@ -260,15 +269,26 @@ fn build_ctx(args: &Args, models_dir: &Path, data_dir: &Path) -> Result<OverlayC
         EventStore::open(&data_dir.join("events.db").to_string_lossy(), None)
             .map_err(|e| format!("open events.db: {e}"))?,
     );
-    let evidence = Arc::new(Mutex::new(EvidenceChain::new(data_dir.join("evidence.jsonl"))));
+    let evidence = Arc::new(Mutex::new(EvidenceChain::new(
+        data_dir.join("evidence.jsonl"),
+    )));
     let watchlists = WatchlistStore::open(data_dir.join("watchlists.json"));
-    let mut pipe = FullPipeline::new(det, models, cfg, data_dir, store, evidence, watchlists, Vec::new());
+    let mut pipe = FullPipeline::new(
+        det,
+        models,
+        cfg,
+        data_dir,
+        store,
+        evidence,
+        watchlists,
+        Vec::new(),
+    );
     pipe.set_models_dir(models_dir.to_path_buf());
     pipe.set_thermal(thermal);
     pipe.encode_jpegs = false; // the overlay never streams JPEGs; skip the encode
-    // The overlay is a demo surface: always infer on fresh frames (motion
-    // gating would freeze boxes on a mostly-static desktop), at the requested
-    // refresh rate.
+                               // The overlay is a demo surface: always infer on fresh frames (motion
+                               // gating would freeze boxes on a mostly-static desktop), at the requested
+                               // refresh rate.
     pipe.mux.motion_gating = false;
     pipe.mux.skip = AdaptiveSkip::new(args.fps as f64, args.fps as f64);
     let region = match args.region {
@@ -307,7 +327,12 @@ fn run_once(ctx: &mut OverlayCtx, out_path: &Path) -> Result<(), String> {
     let (iw, ih) = (full.width(), full.height());
     let frame = if iw > MAX_INFER_WIDTH {
         let nh = ((ih as f32 * (MAX_INFER_WIDTH as f32 / iw as f32)).round() as u32).max(2);
-        image::imageops::resize(&full, MAX_INFER_WIDTH, nh, image::imageops::FilterType::Triangle)
+        image::imageops::resize(
+            &full,
+            MAX_INFER_WIDTH,
+            nh,
+            image::imageops::FilterType::Triangle,
+        )
     } else {
         full.clone()
     };
@@ -374,13 +399,15 @@ mod win {
     use super::*;
     use std::sync::OnceLock;
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+    use windows::Win32::Foundation::{
+        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect,
-        GetStockObject, GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Rectangle, SelectObject,
-        SetBkMode, SetTextColor, TextOutW, UpdateWindow, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-        DEFAULT_PITCH, FW_BOLD, HDC, NONANTIALIASED_QUALITY, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS,
-        PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint,
+        FillRect, GetStockObject, GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx,
+        Rectangle, SelectObject, SetBkMode, SetTextColor, TextOutW, UpdateWindow,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FW_BOLD, HDC, NONANTIALIASED_QUALITY,
+        NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{
@@ -388,11 +415,11 @@ mod win {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, LoadCursorW,
-        PeekMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes,
-        ShowWindow, TranslateMessage, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, IDC_ARROW, LWA_COLORKEY, WM_DESTROY,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_QUIT,
+        PeekMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetLayeredWindowAttributes, ShowWindow, TranslateMessage, IDC_ARROW, LWA_COLORKEY, MSG,
+        PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_QUIT, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
 
     /// Colour treated as fully transparent by the layered window (and by the
@@ -486,7 +513,12 @@ mod win {
         // Clear to the transparent key colour.
         fill_rect(
             hdc,
-            RECT { left: 0, top: 0, right: width, bottom: height },
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
             KEY,
         );
         for l in &scene.lines {
@@ -514,7 +546,12 @@ mod win {
 
     static mut WINDOW_SIZE: (i32, i32) = (0, 0);
 
-    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe extern "system" fn wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         match msg {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -705,10 +742,29 @@ mod tests {
     #[test]
     fn cli_parses_monitor_region_fps_and_refuses_bad_values() {
         let d = args(&[]).unwrap().unwrap();
-        assert_eq!((d.monitor, d.region, d.fps, d.once.is_none()), (1, None, 10.0, true));
-        let a = args(&["--monitor", "2", "--fps", "12", "--profile", "thermal-x", "--once", "o.jpg"]).unwrap().unwrap();
-        assert_eq!((a.monitor, a.fps, a.profile.as_deref(), a.once.as_deref()), (2, 12.0, Some("thermal-x"), Some(Path::new("o.jpg"))));
-        let a = args(&["--region", "10,20,640,360", "--fps", "99"]).unwrap().unwrap();
+        assert_eq!(
+            (d.monitor, d.region, d.fps, d.once.is_none()),
+            (1, None, 10.0, true)
+        );
+        let a = args(&[
+            "--monitor",
+            "2",
+            "--fps",
+            "12",
+            "--profile",
+            "thermal-x",
+            "--once",
+            "o.jpg",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (a.monitor, a.fps, a.profile.as_deref(), a.once.as_deref()),
+            (2, 12.0, Some("thermal-x"), Some(Path::new("o.jpg")))
+        );
+        let a = args(&["--region", "10,20,640,360", "--fps", "99"])
+            .unwrap()
+            .unwrap();
         assert_eq!(a.region, Some((10, 20, 640, 360)));
         assert_eq!(a.fps, 30.0, "fps clamps to 30");
         for bad in [

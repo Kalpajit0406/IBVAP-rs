@@ -19,7 +19,7 @@ use axum::{
     Router,
 };
 use ibvap_core::{Config, FenceFile};
-use ibvap_logic::{EvidenceChain, EventStore};
+use ibvap_logic::{EventStore, EvidenceChain};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -102,7 +102,10 @@ pub fn tmp_sibling(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 pub fn bad(msg: impl Into<String>) -> (StatusCode, Json<Value>) {
-    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg.into() })))
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": msg.into() })),
+    )
 }
 
 pub fn err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
@@ -144,8 +147,16 @@ fn new_token() -> String {
     let mut i = 0;
     while i < buf.len() {
         let b0 = buf[i] as u32;
-        let b1 = if i + 1 < buf.len() { buf[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < buf.len() { buf[i + 2] as u32 } else { 0 };
+        let b1 = if i + 1 < buf.len() {
+            buf[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < buf.len() {
+            buf[i + 2] as u32
+        } else {
+            0
+        };
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(alphabet[((n >> 18) & 63) as usize] as char);
         out.push(alphabet[((n >> 12) & 63) as usize] as char);
@@ -210,7 +221,11 @@ pub async fn write_guard(State(s): State<AppState>, req: Request, next: Next) ->
             .map(|t| constant_eq(t.trim(), &s.token))
             .unwrap_or(false);
         if !((loopback && s.allow_loopback) || header_ok) {
-            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": WRITE_DENIED }))).into_response();
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": WRITE_DENIED })),
+            )
+                .into_response();
         }
     }
     next.run(req).await
@@ -227,18 +242,31 @@ pub fn mosaic_value(mode: &str, mains: &[i64], ids: &[i64]) -> Value {
     } else {
         4
     };
-    let rows: i64 = if n == 0 { 0 } else { (n as i64 + cols - 1) / cols };
+    let rows: i64 = if n == 0 {
+        0
+    } else {
+        (n as i64 + cols - 1) / cols
+    };
     let (tw, th) = (480i64, 270i64);
     let mut tiles = Vec::new();
     if mode == "focus" && !mains.is_empty() {
-        let m: Vec<i64> = mains.iter().copied().filter(|c| ids.contains(c)).take(4).collect();
+        let m: Vec<i64> = mains
+            .iter()
+            .copied()
+            .filter(|c| ids.contains(c))
+            .take(4)
+            .collect();
         let mcols: i64 = if m.len() == 1 { 1 } else { 2 };
         let mrows: i64 = if m.len() <= 2 { 1 } else { 2 };
         let cw = tw * mcols;
         let ch = th * mrows;
         let strip_w = tw / 2;
         let rest: Vec<i64> = ids.iter().copied().filter(|c| !m.contains(c)).collect();
-        let sth: i64 = if rest.is_empty() { 0 } else { (ch / rest.len() as i64).max(1) };
+        let sth: i64 = if rest.is_empty() {
+            0
+        } else {
+            (ch / rest.len() as i64).max(1)
+        };
         let canvas = [
             cw + if rest.is_empty() { 0 } else { strip_w },
             ch.max(sth * rest.len() as i64),
@@ -380,7 +408,10 @@ pub fn filter_streams_for_mode(
             })]
         }
         InputMode::Phone => streams.into_iter().filter(is_phone_stream).collect(),
-        InputMode::Cctv => streams.into_iter().filter(|s| !is_phone_stream(s)).collect(),
+        InputMode::Cctv => streams
+            .into_iter()
+            .filter(|s| !is_phone_stream(s))
+            .collect(),
     }
 }
 
@@ -423,8 +454,14 @@ pub fn build_state(l: Launch) -> AppState {
 
     let streams_path = l.data_dir.join("streams.json");
     let mut streams: Vec<Value> = match load_json(&streams_path) {
-        Some(v) => v.get("streams").and_then(|s| s.as_array()).cloned().unwrap_or_default(),
-        None => get(&["streams"]).and_then(|s| s.as_array().cloned()).unwrap_or_default(),
+        Some(v) => v
+            .get("streams")
+            .and_then(|s| s.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        None => get(&["streams"])
+            .and_then(|s| s.as_array().cloned())
+            .unwrap_or_default(),
     };
     for (i, s) in streams.iter_mut().enumerate() {
         if s.get("id").and_then(|v| v.as_i64()).is_none() {
@@ -439,7 +476,10 @@ pub fn build_state(l: Launch) -> AppState {
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| l.data_dir.join("events.db").to_string_lossy().into_owned());
     let store = EventStore::open(&db_path, get(&["site"]).as_ref()).ok();
-    let chain_path = s_or(&["evidence", "hash_chain_path"], l.data_dir.join("hash_chain.jsonl"));
+    let chain_path = s_or(
+        &["evidence", "hash_chain_path"],
+        l.data_dir.join("hash_chain.jsonl"),
+    );
 
     let models_dir = l.models_dir.clone();
     let face_root = s_or(&["face", "model_root"], models_dir.join("face"));
@@ -562,9 +602,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/face/gallery", get(media::face_gallery))
         .route("/api/face/enroll", post(face_cfg::face_enroll))
         .route("/api/face/gallery/{id}", delete(face_cfg::face_delete))
-        .route("/api/config", get(face_cfg::get_config).post(face_cfg::post_config))
+        .route(
+            "/api/config",
+            get(face_cfg::get_config).post(face_cfg::post_config),
+        )
         .route("/api/learn/pool", get(api::learn_pool))
-        .route("/api/streams", get(api::get_streams).post(api::post_streams).put(api::post_streams))
+        .route(
+            "/api/streams",
+            get(api::get_streams)
+                .post(api::post_streams)
+                .put(api::post_streams),
+        )
         .route("/api/mobile-info", get(api::mobile_info))
         .route("/api/evidence/recent", get(api::evidence_recent))
         .route("/api/evidence/verify", get(api::evidence_verify))
@@ -589,11 +637,17 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/ws/live", get(ws_routes::ws_live))
         .route("/ws/camera/{cam_id}", get(ws_routes::ws_camera))
-        .route("/api/watchlists", get(clips_wl::get_watchlists).post(clips_wl::post_watchlist))
+        .route(
+            "/api/watchlists",
+            get(clips_wl::get_watchlists).post(clips_wl::post_watchlist),
+        )
         .route("/api/watchlists/{id}", delete(clips_wl::delete_watchlist))
         .route("/api/clips", get(clips_wl::list_clips))
         .route("/api/clips/{cam_id}/{file}/info", get(clips_wl::clip_info))
-        .route("/api/clips/{cam_id}/{file}/frame", get(clips_wl::clip_frame))
+        .route(
+            "/api/clips/{cam_id}/{file}/frame",
+            get(clips_wl::clip_frame),
+        )
         .route("/clips/{cam_id}/{file}", get(clips_wl::serve_clip))
         .route("/api/health", get(clips_wl::health))
         .layer(guard)
@@ -628,7 +682,11 @@ fn spawn_overlay(
 ) -> Result<u32, String> {
     let mut exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     exe.pop();
-    exe.push(if cfg!(windows) { "ibvap-overlay.exe" } else { "ibvap-overlay" });
+    exe.push(if cfg!(windows) {
+        "ibvap-overlay.exe"
+    } else {
+        "ibvap-overlay"
+    });
     if !exe.is_file() {
         return Err(format!(
             "{} not found next to the server; run ibvap-overlay manually or restore the packaged dist",
@@ -704,11 +762,20 @@ async fn main() {
     let models_dir_for_overlay = launch.models_dir.clone();
     let data_dir_for_overlay = launch.data_dir.clone();
     if surface != "dashboard" && surface != "overlay" {
-        eprintln!("ibvap-server: --surface must be dashboard|overlay (got '{surface}'); using dashboard");
+        eprintln!(
+            "ibvap-server: --surface must be dashboard|overlay (got '{surface}'); using dashboard"
+        );
     } else if surface == "overlay" {
         if launch.mode.eq_ignore_ascii_case("screen") {
-            match spawn_overlay(&models_dir_for_overlay, &data_dir_for_overlay, monitor, region) {
-                Ok(pid) => println!("ibvap-server: screen overlay surface started (ibvap-overlay pid {pid})"),
+            match spawn_overlay(
+                &models_dir_for_overlay,
+                &data_dir_for_overlay,
+                monitor,
+                region,
+            ) {
+                Ok(pid) => println!(
+                    "ibvap-server: screen overlay surface started (ibvap-overlay pid {pid})"
+                ),
                 Err(e) => eprintln!("ibvap-server: overlay surface unavailable: {e}"),
             }
         } else {
@@ -753,7 +820,11 @@ async fn main() {
     let have_cfg = cfg_path.exists();
     println!(
         "ibvap-rs server listening on {addr} (config: {}, service: {})",
-        if have_cfg { cfg_path.display().to_string() } else { "none — using defaults".into() },
+        if have_cfg {
+            cfg_path.display().to_string()
+        } else {
+            "none — using defaults".into()
+        },
         has_flag("--service")
     );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
@@ -810,7 +881,13 @@ mod tests {
         (state, dir)
     }
 
-    async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let mut req = Request::builder()
             .method(method)
             .uri(uri)
@@ -824,7 +901,9 @@ mod tests {
         };
         let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
         let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, v)
     }
@@ -857,14 +936,35 @@ mod tests {
         let (st, _) = call(&app, "GET", "/status", None, None).await;
         assert_eq!(st, StatusCode::OK);
         // POST /api/* without a token and without loopback ConnectInfo -> 401.
-        let (st, v) = call(&app, "POST", "/api/layout", None, Some(json!({"mode": "grid"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/layout",
+            None,
+            Some(json!({"mode": "grid"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         assert_eq!(v["error"], WRITE_DENIED);
         // Wrong token -> 401.
-        let (st, _) = call(&app, "POST", "/api/layout", Some("nope"), Some(json!({"mode": "grid"}))).await;
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/layout",
+            Some("nope"),
+            Some(json!({"mode": "grid"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         // Correct token -> 202.
-        let (st, v) = call(&app, "POST", "/api/layout", Some("test-token-0123456789abcdefghij"), Some(json!({"mode": "grid"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/layout",
+            Some("test-token-0123456789abcdefghij"),
+            Some(json!({"mode": "grid"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(v["layout"]["mode"], "grid");
     }
@@ -877,7 +977,14 @@ mod tests {
         let (st, _) = call(&app, "GET", "/api/fences", None, None).await;
         assert_eq!(st, StatusCode::OK);
         // Invalid set -> 400 with errors list.
-        let (st, v) = call(&app, "POST", "/api/fences", tok, Some(json!({"fences": [{"kind": "polygon", "points": [[0,0],[1,0]]}]}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/fences",
+            tok,
+            Some(json!({"fences": [{"kind": "polygon", "points": [[0,0],[1,0]]}]})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(!v["errors"].as_array().unwrap().is_empty());
         // Missing fences list -> exact Python error.
@@ -889,7 +996,14 @@ mod tests {
             "cam_id": 0, "kind": "polygon", "points": [[0.1,0.1],[0.9,0.1],[0.9,0.9]],
             "label": "Gate", "future_field": {"x": 1}
         });
-        let (st, v) = call(&app, "POST", "/api/fences", tok, Some(json!({"fences": [fence], "_comment": "keep me"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/fences",
+            tok,
+            Some(json!({"fences": [fence], "_comment": "keep me"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(v["saved"], 1);
         let (_, v) = call(&app, "GET", "/api/fences?cam_id=0", None, None).await;
@@ -921,13 +1035,34 @@ mod tests {
         let tok = Some("test-token-0123456789abcdefghij");
         let app = router(state.clone());
         // Layout validation.
-        let (st, v) = call(&app, "POST", "/api/layout", tok, Some(json!({"mode": "bogus"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/layout",
+            tok,
+            Some(json!({"mode": "bogus"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "mode: grid|focus");
-        let (st, v) = call(&app, "POST", "/api/layout", tok, Some(json!({"mode": "focus", "mains": "x"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/layout",
+            tok,
+            Some(json!({"mode": "focus", "mains": "x"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "mains: list[int]");
-        let (st, v) = call(&app, "POST", "/api/layout", tok, Some(json!({"mode": "focus", "mains": [1, 0, 2, 3, 4]}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/layout",
+            tok,
+            Some(json!({"mode": "focus", "mains": [1, 0, 2, 3, 4]})),
+        )
+        .await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(v["layout"]["mains"].as_array().unwrap().len(), 4);
         // Mosaic cols/focus geometry.
@@ -938,10 +1073,24 @@ mod tests {
         assert_eq!(focus["tiles"].as_array().unwrap().len(), 5);
         assert_eq!(focus["tiles"][2]["w"], json!(240));
         // Streams CRUD with id assignment + redaction.
-        let (st, v) = call(&app, "POST", "/api/streams", tok, Some(json!({"url": "ws", "name": "One"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/streams",
+            tok,
+            Some(json!({"url": "ws", "name": "One"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(v["saved"]["id"], 0);
-        let (st, v) = call(&app, "POST", "/api/streams", tok, Some(json!({"url": "rtsp://u:p@10.0.0.5:554/s"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/streams",
+            tok,
+            Some(json!({"url": "rtsp://u:p@10.0.0.5:554/s"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(v["saved"]["id"], 1);
         assert_eq!(v["saved"]["name"], "CAM-02");
@@ -950,9 +1099,17 @@ mod tests {
         assert!(s["raw_url"].as_str().unwrap().contains("u:p@"));
         assert!(!s["url"].as_str().unwrap().contains("p@"));
         assert_eq!(s["type"], "rtsp");
-        assert!(v["streams"][0]["phone_url"].as_str().unwrap().starts_with("https://"));
-        assert!(v["streams"][0]["phone_url"].as_str().unwrap().ends_with(":8443/cam/0"));
-        assert!(std::fs::read_to_string(dir.join("data/streams.json")).unwrap().contains("streams"));
+        assert!(v["streams"][0]["phone_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://"));
+        assert!(v["streams"][0]["phone_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(":8443/cam/0"));
+        assert!(std::fs::read_to_string(dir.join("data/streams.json"))
+            .unwrap()
+            .contains("streams"));
         let (st, v) = call(&app, "DELETE", "/api/streams/1", tok, None).await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(v["deleted"], 1);
@@ -960,7 +1117,14 @@ mod tests {
         let (st, _) = call(&app, "DELETE", "/api/streams/9", tok, None).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
         // Models: unknown profile error.
-        let (st, v) = call(&app, "POST", "/api/switch-model", tok, Some(json!({"profile": "nope"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/switch-model",
+            tok,
+            Some(json!({"profile": "nope"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "Unknown profile 'nope'. Valid profiles: []");
         // Mobile info + probe.
@@ -969,7 +1133,14 @@ mod tests {
         let (st, v) = call(&app, "POST", "/api/streams/probe", tok, Some(json!({}))).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "URL is required");
-        let (st, v) = call(&app, "POST", "/api/streams/probe", tok, Some(json!({"url": "ws"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/streams/probe",
+            tok,
+            Some(json!({"url": "ws"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["ok"], true);
         assert_eq!(v["width"], 0);
@@ -984,7 +1155,18 @@ mod tests {
         {
             let g = state.inner.lock().unwrap();
             let st = g.store.as_ref().unwrap();
-            let id = st.log(0, "Critical", 0.91, 2, 1, &json!({"zone": "Gate"}), None, "intrusion").unwrap();
+            let id = st
+                .log(
+                    0,
+                    "Critical",
+                    0.91,
+                    2,
+                    1,
+                    &json!({"zone": "Gate"}),
+                    None,
+                    "intrusion",
+                )
+                .unwrap();
             assert!(!id.is_empty());
         }
         let app = router(state.clone());
@@ -994,17 +1176,45 @@ mod tests {
         assert_eq!(v["counts"]["Breach"], 1);
         let id = v["events"][0]["event_id"].as_str().unwrap().to_string();
         // Ack validation.
-        let (st, v) = call(&app, "POST", &format!("/api/events/{id}/ack"), tok, Some(json!({}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            &format!("/api/events/{id}/ack"),
+            tok,
+            Some(json!({})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "operator is required");
-        let (st, _) = call(&app, "POST", "/api/events/NOPE/ack", tok, Some(json!({"operator": "ana"}))).await;
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/events/NOPE/ack",
+            tok,
+            Some(json!({"operator": "ana"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::NOT_FOUND);
-        let (st, v) = call(&app, "POST", &format!("/api/events/{id}/ack"), tok, Some(json!({"operator": "ana", "note": "ok"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            &format!("/api/events/{id}/ack"),
+            tok,
+            Some(json!({"operator": "ana", "note": "ok"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["ok"], true);
         assert_eq!(v["event"]["acked_by"], "ana");
         // Ack is write-once: second ack keeps first operator.
-        let (_, v) = call(&app, "POST", &format!("/api/events/{id}/ack"), tok, Some(json!({"operator": "bob"}))).await;
+        let (_, v) = call(
+            &app,
+            "POST",
+            &format!("/api/events/{id}/ack"),
+            tok,
+            Some(json!({"operator": "bob"})),
+        )
+        .await;
         assert_eq!(v["event"]["acked_by"], "ana");
         // Evidence: chain got the ack record; verify + recent.
         let (_, v) = call(&app, "GET", "/api/evidence/verify", None, None).await;
@@ -1013,31 +1223,70 @@ mod tests {
         let (_, v) = call(&app, "GET", "/api/evidence/recent?limit=5", None, None).await;
         assert_eq!(v["records"][0]["event"]["type"], "ack");
         // Export CSV header.
-        let resp = app.clone().oneshot(Request::builder().uri("/api/events/export").body(Body::empty()).unwrap()).await.unwrap();
-        assert!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/csv"));
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events/export")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/csv"));
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.starts_with("event_id,ts_utc,site_id,post_name,cam_id"));
         assert!(text.contains(&id));
         let (_, v) = call(&app, "GET", "/api/events/export?fmt=json", None, None).await;
         assert_eq!(v["count"], 1);
         // Learning review validation + persistence.
-        let (st, v) = call(&app, "POST", "/api/learn/review", tok, Some(json!({"id": "bad id!", "verdict": "nope"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/learn/review",
+            tok,
+            Some(json!({"id": "bad id!", "verdict": "nope"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(v["errors"].as_array().unwrap().len() >= 2);
         // Seed item_1 in manifest so learn_pool surfaces it with its review verdict.
         {
             let pool = state.inner.lock().unwrap().learn_pool.clone();
             std::fs::create_dir_all(&pool).unwrap();
-            std::fs::write(pool.join("manifest.jsonl"), "{\"id\":\"item_1\",\"ts\":1.0}\n").unwrap();
+            std::fs::write(
+                pool.join("manifest.jsonl"),
+                "{\"id\":\"item_1\",\"ts\":1.0}\n",
+            )
+            .unwrap();
         }
-        let (st, v) = call(&app, "POST", "/api/learn/review", tok, Some(json!({"id": "item_1", "verdict": "keep"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/learn/review",
+            tok,
+            Some(json!({"id": "item_1", "verdict": "keep"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(v["reviewed"], "item_1");
         let (_, v) = call(&app, "GET", "/api/learn/pool?status=keep", None, None).await;
         assert_eq!(v["counts"]["keep"], 1);
         // Retrain validation.
-        let (st, v) = call(&app, "POST", "/api/learn/retrain", tok, Some(json!({"mode": "nope"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/learn/retrain",
+            tok,
+            Some(json!({"mode": "nope"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "mode: detector|posture|anpr|thermal|weapon");
     }
@@ -1048,16 +1297,45 @@ mod tests {
         let tok = Some("test-token-0123456789abcdefghij");
         let app = router(state.clone());
         // Embedded monitor & camera pages render directly with zero external static folder.
-        let resp = app.clone().oneshot(Request::builder().uri("/monitor").body(Body::empty()).unwrap()).await.unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/monitor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("Command Monitor"));
-        let resp = app.clone().oneshot(Request::builder().uri("/cam/2").body(Body::empty()).unwrap()).await.unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/cam/2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("CAM_ID"));
         // Watchlists CRUD
-        let (st, v) = call(&app, "POST", "/api/watchlists", tok, Some(json!({"kind": "plate_bolo", "value": "mh-12 ab 9999", "label": "Stolen"}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/watchlists",
+            tok,
+            Some(json!({"kind": "plate_bolo", "value": "mh-12 ab 9999", "label": "Stolen"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(v["saved"]["value"], "MH12AB9999");
         let wid = v["saved"]["id"].as_str().unwrap().to_string();
@@ -1116,7 +1394,10 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(v["error"].as_str().unwrap().contains("no live inference pipeline"));
+        assert!(v["error"]
+            .as_str()
+            .unwrap()
+            .contains("no live inference pipeline"));
 
         // Registry `weights_ref` resolves `models/...` into models_dir.
         let (st, v) = call(
@@ -1128,7 +1409,10 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(v["error"].as_str().unwrap().contains("no live inference pipeline"));
+        assert!(v["error"]
+            .as_str()
+            .unwrap()
+            .contains("no live inference pipeline"));
 
         // Missing file is a named 400 instead of a queued fake switch.
         let (st, v) = call(
@@ -1140,7 +1424,10 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
-        assert!(v["error"].as_str().unwrap().contains("weights file not found"));
+        assert!(v["error"]
+            .as_str()
+            .unwrap()
+            .contains("weights file not found"));
         let (st, v) = call(
             &app,
             "POST",
@@ -1196,7 +1483,10 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(v["error"].as_str().unwrap().contains("no live inference pipeline"));
+        assert!(v["error"]
+            .as_str()
+            .unwrap()
+            .contains("no live inference pipeline"));
 
         let (st, v) = call(
             &app,
@@ -1220,7 +1510,10 @@ mod tests {
         // Missing mode defaults to detector; absent training script is a named 503.
         let (st, v) = call(&app, "POST", "/api/learn/retrain", tok, Some(json!({}))).await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(v["error"].as_str().unwrap().contains("training script not found"));
+        assert!(v["error"]
+            .as_str()
+            .unwrap()
+            .contains("training script not found"));
     }
 
     #[test]
@@ -1243,7 +1536,10 @@ mod tests {
             json!({"id": 3, "name": "Mobile", "url": ""}),
         ];
         // all keeps everything.
-        assert_eq!(filter_streams_for_mode(streams.clone(), InputMode::All, 1, None).len(), 4);
+        assert_eq!(
+            filter_streams_for_mode(streams.clone(), InputMode::All, 1, None).len(),
+            4
+        );
         // phone keeps only ws-style slots.
         let phone = filter_streams_for_mode(streams.clone(), InputMode::Phone, 1, None);
         let ids: Vec<i64> = phone.iter().map(|s| s["id"].as_i64().unwrap()).collect();
@@ -1261,9 +1557,11 @@ mod tests {
         assert_eq!(reg.len(), 1);
         assert_eq!(reg[0]["url"], "region:10,20,640,480");
         // parse_screen_spec accepts the generated specs.
-        let spec = ibvap_capture::screen::parse_screen_spec(reg[0]["url"].as_str().unwrap()).unwrap();
+        let spec =
+            ibvap_capture::screen::parse_screen_spec(reg[0]["url"].as_str().unwrap()).unwrap();
         assert_eq!(spec.region, Some((10, 20, 640, 480)));
-        let spec = ibvap_capture::screen::parse_screen_spec(mon[0]["url"].as_str().unwrap()).unwrap();
+        let spec =
+            ibvap_capture::screen::parse_screen_spec(mon[0]["url"].as_str().unwrap()).unwrap();
         assert_eq!(spec.monitor_index, 2);
         assert!(spec.region.is_none());
     }
@@ -1308,24 +1606,66 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["config"]["risk"]["threshold_critical"], 70);
         assert!(v["config"].get("security").is_none());
-        assert!(v["sections"].as_array().unwrap().iter().any(|s| s == "sinks"));
+        assert!(v["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "sinks"));
 
         // Non-allowlisted section -> 400.
-        let (st, v) = call(&app, "POST", "/api/config", tok, Some(json!({"security": {"require_token": false}}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/config",
+            tok,
+            Some(json!({"security": {"require_token": false}})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(v["error"].as_str().unwrap().contains("not editable"));
         // Wrong type -> 400.
-        let (st, v) = call(&app, "POST", "/api/config", tok, Some(json!({"risk": {"threshold_critical": "high"}}))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/config",
+            tok,
+            Some(json!({"risk": {"threshold_critical": "high"}})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
-        assert!(v["error"].as_str().unwrap().contains("risk.threshold_critical"));
+        assert!(v["error"]
+            .as_str()
+            .unwrap()
+            .contains("risk.threshold_critical"));
         // Out-of-range -> 400.
-        let (st, _) = call(&app, "POST", "/api/config", tok, Some(json!({"clips": {"pre_s": -5}}))).await;
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/config",
+            tok,
+            Some(json!({"clips": {"pre_s": -5}})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         // Ordering -> 400.
-        let (st, _) = call(&app, "POST", "/api/config", tok, Some(json!({"risk": {"threshold_critical": 40, "threshold_high": 50}}))).await;
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/config",
+            tok,
+            Some(json!({"risk": {"threshold_critical": 40, "threshold_high": 50}})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         // Non-object section -> 400.
-        let (st, _) = call(&app, "POST", "/api/config", tok, Some(json!({"pose": [1, 2]}))).await;
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/config",
+            tok,
+            Some(json!({"pose": [1, 2]})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         // Nothing was written by the rejected requests.
         let before = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
@@ -1352,16 +1692,28 @@ mod tests {
         assert!(disk.contains("post_s: 15"));
         assert!(disk.contains("webhook"));
         let bak = std::fs::read_to_string(dir.join("config.yaml.bak")).unwrap();
-        assert!(bak.contains("threshold_critical: 70"), "backup keeps the previous config");
+        assert!(
+            bak.contains("threshold_critical: 70"),
+            "backup keeps the previous config"
+        );
         // GET reflects the update and in-memory cfg_json is current.
         let (st, v) = call(&app, "GET", "/api/config", None, None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["config"]["risk"]["threshold_critical"], 80);
         assert_eq!(state.inner.lock().unwrap().cfg_json["clips"]["pre_s"], 5);
         // Bare-map form also accepted; second write refreshes .bak.
-        let (st, _) = call(&app, "POST", "/api/config", tok, Some(json!({"geofence": {"enabled": true, "reentry_cooldown_passes": 4}}))).await;
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/config",
+            tok,
+            Some(json!({"geofence": {"enabled": true, "reentry_cooldown_passes": 4}})),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
-        assert!(std::fs::read_to_string(dir.join("config.yaml.bak")).unwrap().contains("threshold_critical: 80"));
+        assert!(std::fs::read_to_string(dir.join("config.yaml.bak"))
+            .unwrap()
+            .contains("threshold_critical: 80"));
         let disk = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
         assert!(disk.contains("reentry_cooldown_passes: 4"));
 
@@ -1370,14 +1722,23 @@ mod tests {
         // config file does not define yet). That exact round trip must work.
         let (_, got) = call(&app, "GET", "/api/config", None, None).await;
         let mut merged = serde_json::Map::new();
-        for sec in ["risk", "geofence", "pose", "weapon", "anpr", "sinks", "clips", "model"] {
+        for sec in [
+            "risk", "geofence", "pose", "weapon", "anpr", "sinks", "clips", "model",
+        ] {
             merged.insert(
                 sec.to_string(),
                 got["config"].get(sec).cloned().unwrap_or_else(|| json!({})),
             );
         }
         assert!(merged.contains_key("pose") && merged["pose"] == json!({}));
-        let (st, v) = call(&app, "POST", "/api/config", tok, Some(serde_json::Value::Object(merged))).await;
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/config",
+            tok,
+            Some(serde_json::Value::Object(merged)),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "client-shaped merged POST: {v}");
         assert_eq!(v["config"]["risk"]["threshold_critical"], 80);
         assert_eq!(v["config"]["geofence"]["reentry_cooldown_passes"], 4);
@@ -1394,7 +1755,10 @@ mod tests {
         assert_eq!(a[1], "--models-dir models");
         assert_eq!(a[2], "--data-dir data\\overlay");
         let b = overlay_args(2, Some((10, 20, 640, 360)), m, d);
-        assert_eq!(b[0], "--region 10,20,640,360", "explicit region wins over --monitor");
+        assert_eq!(
+            b[0], "--region 10,20,640,360",
+            "explicit region wins over --monitor"
+        );
         // Missing overlay binary next to the test exe is a named error, not a panic.
         let err = spawn_overlay(m, d, 1, None).unwrap_err();
         assert!(err.contains("ibvap-overlay"), "{err}");
@@ -1443,14 +1807,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let info: Value =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let info: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(info["width"], 64);
         assert_eq!(info["height"], 48);
         assert_eq!(info["frame_count"], 10);
         assert_eq!(info["codec"], "avc1");
         assert!(info["duration_s"].as_f64().unwrap() > 0.5);
-        assert!(info["keyframes_s"].as_array().unwrap().contains(&json!(0.0)));
+        assert!(info["keyframes_s"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(0.0)));
 
         // /frame?t=0 and t=0.56 (sample 7 at 12.5 fps, on a 0.1 s bucket) return
         // decodable JPEGs of the requested frames.
@@ -1467,9 +1838,20 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "t={t}");
-            assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
-            let ts_hdr = resp.headers().get("x-clip-ts-s").unwrap().to_str().unwrap().to_string();
-            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "image/jpeg"
+            );
+            let ts_hdr = resp
+                .headers()
+                .get("x-clip-ts-s")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
             assert!(bytes.starts_with(&[0xFF, 0xD8]), "JPEG magic at t={t}");
             let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
             assert_eq!(img.dimensions(), (64, 48));
@@ -1482,9 +1864,17 @@ mod tests {
         }
         assert_eq!(frames[0].0, "0.000");
         // 0.56 s sits in the 0.6 s bucket -> nearest sample at/before it is 0.56 s.
-        assert!((frames[1].0.parse::<f64>().unwrap() - 0.56).abs() < 0.1, "ts header {}", frames[1].0);
+        assert!(
+            (frames[1].0.parse::<f64>().unwrap() - 0.56).abs() < 0.1,
+            "ts header {}",
+            frames[1].0
+        );
         assert!(frames[1].0.parse::<f64>().unwrap() > 0.0);
-        assert_ne!(frames[0].1.as_raw(), frames[1].1.as_raw(), "scrub positions differ");
+        assert_ne!(
+            frames[0].1.as_raw(),
+            frames[1].1.as_raw(),
+            "scrub positions differ"
+        );
 
         // Out-of-range t clamps to the last frame; bad quality is clamped, not an error.
         let resp = app
@@ -1498,7 +1888,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert!(bytes.starts_with(&[0xFF, 0xD8]));
 
         // Unknown clip / traversal / non-mp4 / corrupt clip.
@@ -1508,7 +1900,11 @@ mod tests {
             "/api/clips/3/..%2Fsecret.mp4/info".to_string(),
             "/api/clips/3/notes.txt/frame".to_string(),
         ] {
-            let resp = app.clone().oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap()).await.unwrap();
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
         }
         let resp = app
@@ -1535,8 +1931,15 @@ mod tests {
             .unwrap()
             .join("models");
         let pack_dir = repo_models.join("face").join("models").join("ibvap_face");
-        let photo = repo_models.join("face").join("gallery_photos").join("adrika").join("adrika 1.jpeg");
-        if !(pack_dir.join("det_10g.onnx").is_file() && pack_dir.join("w600k_r50.onnx").is_file() && photo.is_file()) {
+        let photo = repo_models
+            .join("face")
+            .join("gallery_photos")
+            .join("adrika")
+            .join("adrika 1.jpeg");
+        if !(pack_dir.join("det_10g.onnx").is_file()
+            && pack_dir.join("w600k_r50.onnx").is_file()
+            && photo.is_file())
+        {
             return;
         }
         let dir = std::env::temp_dir().join(format!(
@@ -1553,7 +1956,11 @@ mod tests {
             format!(
                 "face:\n  model_root: {}\n  pack_name: ibvap_face\n  gallery: {}\n",
                 face_root.display().to_string().replace('\\', "/"),
-                face_root.join("gallery.json").display().to_string().replace('\\', "/")
+                face_root
+                    .join("gallery.json")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
             ),
         )
         .unwrap();
@@ -1574,11 +1981,32 @@ mod tests {
         let tok = Some("test-token-0123456789abcdefghij");
 
         // Validation errors first.
-        let (st, _) = call(&app, "POST", "/api/face/enroll", tok, Some(json!({"image": "not-base64!!", "name": "X"}))).await;
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/face/enroll",
+            tok,
+            Some(json!({"image": "not-base64!!", "name": "X"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
-        let (st, _) = call(&app, "POST", "/api/face/enroll", tok, Some(json!({"image": "", "name": "X"}))).await;
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/face/enroll",
+            tok,
+            Some(json!({"image": "", "name": "X"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
-        let (st, _) = call(&app, "POST", "/api/face/enroll", tok, Some(json!({"image": "AAAA", "id": "../evil", "name": "X"}))).await;
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/face/enroll",
+            tok,
+            Some(json!({"image": "AAAA", "id": "../evil", "name": "X"})),
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // Real enroll from a gallery photo as a data URL.
@@ -1599,10 +2027,15 @@ mod tests {
         assert_eq!(v["saved"]["n_photos"], 1);
         assert_eq!(v["saved"]["embedding_dim"], 512);
         assert_eq!(v["identities"], 1);
-        assert_eq!(v["reloaded"], false, "no live pipeline in API-only test mode");
+        assert_eq!(
+            v["reloaded"], false,
+            "no live pipeline in API-only test mode"
+        );
 
         // Gallery JSON shape matches the Python reference and keeps top-level keys.
-        let gal: Value = serde_json::from_str(&std::fs::read_to_string(face_root.join("gallery.json")).unwrap()).unwrap();
+        let gal: Value =
+            serde_json::from_str(&std::fs::read_to_string(face_root.join("gallery.json")).unwrap())
+                .unwrap();
         assert_eq!(gal["embedding_dim"], 512);
         assert_eq!(gal["metric"], "cosine");
         assert_eq!(gal["model_pack"], "ibvap_face");
@@ -1620,7 +2053,10 @@ mod tests {
             .map(|x| x.as_f64().unwrap().powi(2))
             .sum::<f64>()
             .sqrt();
-        assert!((norm - 1.0).abs() < 1e-3, "embedding should be L2-normalised, norm={norm}");
+        assert!(
+            (norm - 1.0).abs() < 1e-3,
+            "embedding should be L2-normalised, norm={norm}"
+        );
         // Thumbnail written and served through the existing route.
         assert!(face_root.join("thumbs").join("e2e_adrika.jpg").is_file());
         let listed = {
@@ -1669,7 +2105,9 @@ mod tests {
         assert_eq!(v["deleted"], "e2e_adrika");
         assert_eq!(v["identities"], 1);
         assert!(!face_root.join("thumbs").join("e2e_adrika.jpg").exists());
-        let gal: Value = serde_json::from_str(&std::fs::read_to_string(face_root.join("gallery.json")).unwrap()).unwrap();
+        let gal: Value =
+            serde_json::from_str(&std::fs::read_to_string(face_root.join("gallery.json")).unwrap())
+                .unwrap();
         assert_eq!(gal["identities"].as_array().unwrap().len(), 1);
         assert_eq!(gal["identities"][0]["id"], "alice_test");
         // Unknown / unsafe ids.

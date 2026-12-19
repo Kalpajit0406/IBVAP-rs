@@ -33,7 +33,8 @@ pub fn fast_encode_jpeg(img: &RgbImage, quality: u8) -> Vec<u8> {
 
 /// Fast JPEG decode to RGB8 using `zune-jpeg` with `image` fallback.
 pub fn fast_decode_jpeg(bytes: &[u8]) -> Result<RgbImage, String> {
-    let mut decoder = zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes));
+    let mut decoder =
+        zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes));
     if let Ok(pixels) = decoder.decode() {
         if let Some(info) = decoder.info() {
             let (w, h) = (info.width as u32, info.height as u32);
@@ -146,14 +147,13 @@ pub mod hevc_mft {
     use std::ffi::c_void;
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-        MFT_ENUM_FLAG_ALL, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_OUTPUT_STATUS_SAMPLE_READY,
-        MFT_REGISTER_TYPE_INFO, MFSTARTUP_NOSOCKET, MFMediaType_Video, MFVideoFormat_HEVC,
-        MFVideoFormat_HEVC_ES, MFVideoFormat_NV12, MFVideoFormat_RGB32, MF_MT_DEFAULT_STRIDE,
-        MF_MT_FRAME_SIZE,
-        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MFShutdown, MFTEnumEx,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
+        MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES, MFVideoFormat_NV12, MFVideoFormat_RGB32,
+        MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STATUS_SAMPLE_READY, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+        MFT_REGISTER_TYPE_INFO, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+        MF_MT_SUBTYPE, MF_VERSION,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
@@ -287,8 +287,12 @@ pub mod hevc_mft {
                     format: OutputFormat::Nv12,
                 };
                 dec.negotiate_output()?;
-                let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                let _ = dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                let _ = dec
+                    .mft
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                let _ = dec
+                    .mft
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
                 Ok(dec)
             }
         }
@@ -348,9 +352,8 @@ pub mod hevc_mft {
                         }
                     }
                 }
-                let (out_type, fmt) = chosen.ok_or_else(|| {
-                    format!("HEVC MFT set output type failed ({last_err})")
-                })?;
+                let (out_type, fmt) = chosen
+                    .ok_or_else(|| format!("HEVC MFT set output type failed ({last_err})"))?;
                 let packed = out_type.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
                 let width = ((packed >> 32) as u32).max(1);
                 let height = ((packed & 0xFFFF_FFFF) as u32).max(1);
@@ -391,13 +394,17 @@ pub mod hevc_mft {
                         OutputFormat::Nv12 => (self.width * self.height * 3 / 2).max(1),
                         OutputFormat::Rgb32 => (self.width * self.height * 4).max(1),
                     };
-                    let size = if info.cbSize > 0 { info.cbSize } else { frame_bytes };
+                    let size = if info.cbSize > 0 {
+                        info.cbSize
+                    } else {
+                        frame_bytes
+                    };
                     let mut out_bufs = [MFT_OUTPUT_DATA_BUFFER::default()];
                     if !provides {
                         let obuf: IMFMediaBuffer = MFCreateMemoryBuffer(size)
                             .map_err(|e| format!("HEVC output buffer: {e}"))?;
-                        let osample: IMFSample = MFCreateSample()
-                            .map_err(|e| format!("HEVC output sample: {e}"))?;
+                        let osample: IMFSample =
+                            MFCreateSample().map_err(|e| format!("HEVC output sample: {e}"))?;
                         osample
                             .AddBuffer(&obuf)
                             .map_err(|e| format!("HEVC output AddBuffer: {e}"))?;
@@ -417,9 +424,7 @@ pub mod hevc_mft {
                     ));
                     if let Err(e) = res {
                         let code = e.code().0;
-                        if code == MF_E_TRANSFORM_NEED_MORE_INPUT
-                            || code == MF_E_NOTACCEPTING
-                        {
+                        if code == MF_E_TRANSFORM_NEED_MORE_INPUT || code == MF_E_NOTACCEPTING {
                             break;
                         }
                         if code == MF_E_TRANSFORM_STREAM_CHANGE {
@@ -495,8 +500,8 @@ pub mod hevc_mft {
                 let _ = buf.Unlock();
                 buf.SetCurrentLength(len)
                     .map_err(|e| format!("HEVC input SetCurrentLength: {e}"))?;
-                let sample: IMFSample = MFCreateSample()
-                    .map_err(|e| format!("HEVC MFCreateSample: {e}"))?;
+                let sample: IMFSample =
+                    MFCreateSample().map_err(|e| format!("HEVC MFCreateSample: {e}"))?;
                 sample
                     .AddBuffer(&buf)
                     .map_err(|e| format!("HEVC sample AddBuffer: {e}"))?;
@@ -530,7 +535,12 @@ pub mod hevc_mft {
 
     /// Packed 32-bit RGB (BGRA/BGRX, `MFVideoFormat_RGB32`), honouring a
     /// negative (bottom-up) stride.
-    pub(super) fn rgb32_to_rgb(data: &[u8], width: u32, height: u32, stride: i32) -> Option<RgbImage> {
+    pub(super) fn rgb32_to_rgb(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        stride: i32,
+    ) -> Option<RgbImage> {
         let w = width as usize;
         let h = height as usize;
         if w == 0 || h == 0 {
@@ -558,7 +568,12 @@ pub mod hevc_mft {
         RgbImage::from_raw(width, height, rgb)
     }
 
-    pub(super) fn nv12_to_rgb(data: &[u8], width: u32, height: u32, stride: i32) -> Option<RgbImage> {
+    pub(super) fn nv12_to_rgb(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        stride: i32,
+    ) -> Option<RgbImage> {
         let w = width as usize;
         let h = height as usize;
         if w == 0 || h == 0 {
@@ -604,8 +619,8 @@ impl VideoDecoder {
     pub fn new(codec: &str) -> Result<Self, String> {
         match codec.to_ascii_lowercase().as_str() {
             "h264" => {
-                let dec = openh264::decoder::Decoder::new()
-                    .map_err(|e| format!("openh264 init: {e}"))?;
+                let dec =
+                    openh264::decoder::Decoder::new().map_err(|e| format!("openh264 init: {e}"))?;
                 Ok(Self::OpenH264(dec))
             }
             "h265" | "hevc" => {
@@ -663,7 +678,9 @@ impl VideoDecoder {
 pub fn media_foundation_available() -> bool {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION};
+        use windows::Win32::Media::MediaFoundation::{
+            MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION,
+        };
         if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok() {
             let _ = MFShutdown();
             return true;
@@ -714,13 +731,19 @@ mod tests {
                 built.as_ref().err()
             );
             if hevc_mft::available() {
-                let mut dec = hevc_mft::HevcDecoder::new().expect("HEVC MFT available but failed to init");
+                let mut dec =
+                    hevc_mft::HevcDecoder::new().expect("HEVC MFT available but failed to init");
                 let empty: &[u8] = &[];
                 assert!(dec.decode_annex_b(empty).unwrap().is_none());
             } else {
-                let err = hevc_mft::HevcDecoder::new().err().expect("must fail without MFT");
+                let err = hevc_mft::HevcDecoder::new()
+                    .err()
+                    .expect("must fail without MFT");
                 assert!(err.contains("HEVC decoder MFT not available"), "{err}");
-                assert!(err.contains("H.264 sub-stream"), "fallback hint missing: {err}");
+                assert!(
+                    err.contains("H.264 sub-stream"),
+                    "fallback hint missing: {err}"
+                );
             }
             // Media Foundation itself should initialise on any supported Windows host.
             assert!(media_foundation_available());
@@ -735,7 +758,12 @@ mod tests {
     #[test]
     fn rgb32_conversion_bgra_and_bottom_up() {
         // 2x2 BGRA, top-down: red, green / blue, white.
-        let px: [[u8; 4]; 4] = [[0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255], [255, 255, 255, 255]];
+        let px: [[u8; 4]; 4] = [
+            [0, 0, 255, 255],
+            [0, 255, 0, 255],
+            [255, 0, 0, 255],
+            [255, 255, 255, 255],
+        ];
         let mut data = Vec::new();
         for p in px {
             data.extend_from_slice(&p);
@@ -767,7 +795,10 @@ mod tests {
         let img = hevc_mft::nv12_to_rgb(&data, 4, 2, 4).unwrap();
         assert_eq!(img.dimensions(), (4, 2));
         for p in img.pixels() {
-            assert!(p[0] > 240 && p[1] > 240 && p[2] > 240, "Y=235 neutral chroma should be white, got {p:?}");
+            assert!(
+                p[0] > 240 && p[1] > 240 && p[2] > 240,
+                "Y=235 neutral chroma should be white, got {p:?}"
+            );
         }
     }
 

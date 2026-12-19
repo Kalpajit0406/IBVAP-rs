@@ -70,16 +70,18 @@ pub fn probe_ytdlp_timeout(url: &str, timeout_s: f64) -> Result<YtDlpProbe, Stri
     let text = String::from_utf8_lossy(&out.stdout);
     let v: serde_json::Value = serde_json::from_str(text.trim())
         .map_err(|e| format!("yt-dlp returned invalid JSON: {e}"))?;
-    let mut direct = v
-        .get("url")
-        .and_then(|x| x.as_str())
-        .map(str::to_string);
+    let mut direct = v.get("url").and_then(|x| x.as_str()).map(str::to_string);
     if direct.is_none() {
         if let Some(formats) = v.get("requested_formats").and_then(|x| x.as_array()) {
             direct = formats
                 .iter()
                 .find_map(|f| f.get("url").and_then(|u| u.as_str()).map(str::to_string))
-                .or_else(|| formats.last().and_then(|f| f.get("url")?.as_str()).map(str::to_string));
+                .or_else(|| {
+                    formats
+                        .last()
+                        .and_then(|f| f.get("url")?.as_str())
+                        .map(str::to_string)
+                });
         }
     }
     let direct_url = direct
@@ -118,11 +120,12 @@ mod mf_reader {
     use windows::core::HSTRING;
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample,
-        IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
-        MFCreateSourceReaderFromURL, MFEnumDeviceSources, MFShutdown, MFStartup,
-        MFVideoFormat_RGB24, MFMediaType_Video, MFSTARTUP_NOSOCKET, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-        MF_MT_SUBTYPE, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
+        IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
+        MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromURL, MFEnumDeviceSources,
+        MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_RGB24, MFSTARTUP_NOSOCKET,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        MF_VERSION,
     };
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
@@ -145,7 +148,8 @@ mod mf_reader {
 
     fn set_rgb24_output(reader: &IMFSourceReader) -> Result<(u32, u32), String> {
         unsafe {
-            let mt: IMFMediaType = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
+            let mt: IMFMediaType =
+                MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
             mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(|e| format!("SetGUID major: {e}"))?;
             mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB24)
@@ -187,7 +191,8 @@ mod mf_reader {
             init_mf();
             unsafe {
                 let mut attrs: Option<IMFAttributes> = None;
-                MFCreateAttributes(&mut attrs, 1).map_err(|e| format!("MFCreateAttributes: {e}"))?;
+                MFCreateAttributes(&mut attrs, 1)
+                    .map_err(|e| format!("MFCreateAttributes: {e}"))?;
                 let attrs = attrs.ok_or_else(|| "missing IMFAttributes".to_string())?;
                 attrs
                     .SetGUID(
@@ -451,7 +456,9 @@ impl MediaFoundationSource {
 
     #[cfg(windows)]
     fn refresh_if_needed(&mut self) {
-        let Some(page) = self.page_url.clone() else { return };
+        let Some(page) = self.page_url.clone() else {
+            return;
+        };
         let now_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -471,23 +478,21 @@ impl MediaFoundationSource {
             }
         }
         match probe_ytdlp(&page) {
-            Ok(probe) => {
-                match mf_reader::MfVideoReader::from_url(&probe.direct_url, true) {
-                    Ok(r) => {
-                        self.reader = Some(r);
-                        self.direct_url = Some(probe.direct_url);
-                        self.expires_at = probe.expires_at;
-                        self.fps = probe.fps;
-                        self.next_due = None;
-                        self.next_retry = None;
-                        self.last_error.clear();
-                    }
-                    Err(e) => {
-                        self.last_error = e;
-                        self.next_retry = Some(Instant::now() + Duration::from_secs(30));
-                    }
+            Ok(probe) => match mf_reader::MfVideoReader::from_url(&probe.direct_url, true) {
+                Ok(r) => {
+                    self.reader = Some(r);
+                    self.direct_url = Some(probe.direct_url);
+                    self.expires_at = probe.expires_at;
+                    self.fps = probe.fps;
+                    self.next_due = None;
+                    self.next_retry = None;
+                    self.last_error.clear();
                 }
-            }
+                Err(e) => {
+                    self.last_error = e;
+                    self.next_retry = Some(Instant::now() + Duration::from_secs(30));
+                }
+            },
             Err(e) => {
                 self.last_error = e;
                 self.next_retry = Some(Instant::now() + Duration::from_secs(30));
@@ -569,10 +574,15 @@ mod tests {
             Some(1_893_456_000)
         );
         assert_eq!(
-            parse_expiry_epoch("https://example.invalid/videoplayback/expire/1893456000/ip/1.2.3.4"),
+            parse_expiry_epoch(
+                "https://example.invalid/videoplayback/expire/1893456000/ip/1.2.3.4"
+            ),
             Some(1_893_456_000)
         );
-        assert_eq!(parse_expiry_epoch("https://example.invalid/no-expiry-here"), None);
+        assert_eq!(
+            parse_expiry_epoch("https://example.invalid/no-expiry-here"),
+            None
+        );
         assert!(YT_DLP_FORMAT.contains("vcodec^=avc"));
     }
 }

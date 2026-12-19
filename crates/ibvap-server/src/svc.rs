@@ -106,10 +106,10 @@ mod win {
     use std::time::Duration;
     use windows::core::PCWSTR;
     use windows::Win32::System::Services::{
-        RegisterServiceCtrlHandlerW, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP,
-        SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
-        SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
-        SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+        RegisterServiceCtrlHandlerW, SetServiceStatus, StartServiceCtrlDispatcherW,
+        SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
+        SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
 
     static SERVICE_NAME: OnceLock<Vec<u16>> = OnceLock::new();
@@ -144,16 +144,13 @@ mod win {
     }
 
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows::core::PWSTR) {
-        let name = SERVICE_NAME
-            .get()
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        let handle = match unsafe {
-            RegisterServiceCtrlHandlerW(PCWSTR(name.as_ptr()), Some(ctrl_handler))
-        } {
-            Ok(h) => h,
-            Err(_) => return,
-        };
+        let name = SERVICE_NAME.get().map(|v| v.as_slice()).unwrap_or(&[]);
+        let handle =
+            match unsafe { RegisterServiceCtrlHandlerW(PCWSTR(name.as_ptr()), Some(ctrl_handler)) }
+            {
+                Ok(h) => h,
+                Err(_) => return,
+            };
         STATUS_HANDLE.store(handle.0, Ordering::Release);
         unsafe { publish(handle, SERVICE_START_PENDING) };
         SERVICE_STATE.on_start();

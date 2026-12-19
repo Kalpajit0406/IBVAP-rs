@@ -83,7 +83,13 @@ impl FaceEngine {
             .identities
             .into_iter()
             .map(|g| {
-                let norm: f32 = g.embedding.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
+                let norm: f32 = g
+                    .embedding
+                    .iter()
+                    .map(|v| v * v)
+                    .sum::<f32>()
+                    .sqrt()
+                    .max(1e-9);
                 let emb = g.embedding.into_iter().map(|v| v / norm).collect();
                 GalleryIdentity {
                     name: g.name.unwrap_or_else(|| g.id.clone()),
@@ -96,16 +102,21 @@ impl FaceEngine {
             return Err(InferError::Io("face gallery has no identities".into()));
         }
 
-        let det_size = cfg.map(|c| c.usize_path(&["face", "det_size"], 320) as u32).unwrap_or(320);
+        let det_size = cfg
+            .map(|c| c.usize_path(&["face", "det_size"], 320) as u32)
+            .unwrap_or(320);
         // `det_10g.onnx` has dynamic H/W and fixed batch 1; CUDA EP runs fast without TRT churn.
         let ep = match preferred {
             Provider::Cpu => Provider::Cpu,
             _ => Provider::Cuda,
         };
-        let (det_env, det_session, actual) = build_ort_session_with_fallback(det_weights, ep, 1, det_size)?;
+        let (det_env, det_session, actual) =
+            build_ort_session_with_fallback(det_weights, ep, 1, det_size)?;
         let (rec_env, rec_session, _) = build_ort_session_with_fallback(rec_weights, ep, 1, 112)?;
 
-        let cfg_thresh = cfg.map(|c| c.f64_path(&["face", "match_threshold"], 0.38) as f32).unwrap_or(0.38);
+        let cfg_thresh = cfg
+            .map(|c| c.f64_path(&["face", "match_threshold"], 0.38) as f32)
+            .unwrap_or(0.38);
         let match_threshold = raw.match_threshold.unwrap_or(cfg_thresh);
 
         Ok(Self {
@@ -115,21 +126,42 @@ impl FaceEngine {
             rec_session,
             identities,
             match_threshold,
-            det_score_min: cfg.map(|c| c.f64_path(&["face", "det_score_min"], 0.55) as f32).unwrap_or(0.55),
-            capture_score_min: cfg.map(|c| c.f64_path(&["face", "capture_score_min"], 0.20) as f32).unwrap_or(0.20),
+            det_score_min: cfg
+                .map(|c| c.f64_path(&["face", "det_score_min"], 0.55) as f32)
+                .unwrap_or(0.55),
+            capture_score_min: cfg
+                .map(|c| c.f64_path(&["face", "capture_score_min"], 0.20) as f32)
+                .unwrap_or(0.20),
             det_size,
-            max_persons: cfg.map(|c| c.usize_path(&["face", "max_persons_per_pass"], 8)).unwrap_or(8).max(1),
-            pad_frac: cfg.map(|c| c.f64_path(&["face", "crop_pad_frac"], 0.25) as f32).unwrap_or(0.25),
-            face_pad_frac: cfg.map(|c| c.f64_path(&["face", "face_crop_pad_frac"], 0.35) as f32).unwrap_or(0.35),
-            always_capture: cfg.map(|c| c.bool_path(&["face", "always_capture"], true)).unwrap_or(true),
-            head_box_fallback: cfg.map(|c| c.bool_path(&["face", "head_box_fallback"], true)).unwrap_or(true),
-            save_person_crop: cfg.map(|c| c.bool_path(&["face", "save_person_crop"], true)).unwrap_or(true),
+            max_persons: cfg
+                .map(|c| c.usize_path(&["face", "max_persons_per_pass"], 8))
+                .unwrap_or(8)
+                .max(1),
+            pad_frac: cfg
+                .map(|c| c.f64_path(&["face", "crop_pad_frac"], 0.25) as f32)
+                .unwrap_or(0.25),
+            face_pad_frac: cfg
+                .map(|c| c.f64_path(&["face", "face_crop_pad_frac"], 0.35) as f32)
+                .unwrap_or(0.35),
+            always_capture: cfg
+                .map(|c| c.bool_path(&["face", "always_capture"], true))
+                .unwrap_or(true),
+            head_box_fallback: cfg
+                .map(|c| c.bool_path(&["face", "head_box_fallback"], true))
+                .unwrap_or(true),
+            save_person_crop: cfg
+                .map(|c| c.bool_path(&["face", "save_person_crop"], true))
+                .unwrap_or(true),
             provider: actual,
             qw: [
-                cfg.map(|c| c.f64_path(&["face", "quality_weights", "det"], 0.35) as f32).unwrap_or(0.35),
-                cfg.map(|c| c.f64_path(&["face", "quality_weights", "area"], 0.30) as f32).unwrap_or(0.30),
-                cfg.map(|c| c.f64_path(&["face", "quality_weights", "sharp"], 0.25) as f32).unwrap_or(0.25),
-                cfg.map(|c| c.f64_path(&["face", "quality_weights", "frontal"], 0.10) as f32).unwrap_or(0.10),
+                cfg.map(|c| c.f64_path(&["face", "quality_weights", "det"], 0.35) as f32)
+                    .unwrap_or(0.35),
+                cfg.map(|c| c.f64_path(&["face", "quality_weights", "area"], 0.30) as f32)
+                    .unwrap_or(0.30),
+                cfg.map(|c| c.f64_path(&["face", "quality_weights", "sharp"], 0.25) as f32)
+                    .unwrap_or(0.25),
+                cfg.map(|c| c.f64_path(&["face", "quality_weights", "frontal"], 0.10) as f32)
+                    .unwrap_or(0.10),
             ],
         })
     }
@@ -150,7 +182,9 @@ impl FaceEngine {
             let cy1 = (bbox[1] - py).max(0.0);
             let cx2 = (bbox[2] + px).min(fw as f32);
             let cy2 = (bbox[3] + py).min(fh as f32);
-            let Some(crop) = crop_rgb(frame, [cx1, cy1, cx2, cy2]) else { continue };
+            let Some(crop) = crop_rgb(frame, [cx1, cy1, cx2, cy2]) else {
+                continue;
+            };
             let pcrop = if self.save_person_crop && bw > 1.0 && bh > 1.0 {
                 crop_rgb(frame, bbox)
             } else {
@@ -192,7 +226,11 @@ impl FaceEngine {
 
             let best = faces
                 .into_iter()
-                .max_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal))
+                .max_by(|a, b| {
+                    a.score
+                        .partial_cmp(&b.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .unwrap();
             let trusted = best.score >= self.det_score_min;
             let abs_box = [
@@ -201,7 +239,8 @@ impl FaceEngine {
                 cx1 + best.bbox[2],
                 cy1 + best.bbox[3],
             ];
-            let abs_kps: [[f32; 2]; 5] = std::array::from_fn(|i| [cx1 + best.kps[i][0], cy1 + best.kps[i][1]]);
+            let abs_kps: [[f32; 2]; 5] =
+                std::array::from_fn(|i| [cx1 + best.kps[i][0], cy1 + best.kps[i][1]]);
 
             let (mut matched_id, mut matched_name, mut best_sim) = (None, None, 0.0f32);
             if trusted {
@@ -301,12 +340,18 @@ impl FaceEngine {
         } else {
             0.5
         };
-        let q = self.qw[0] * det + self.qw[1] * area_n + self.qw[2] * sharp_n + self.qw[3] * frontal;
+        let q =
+            self.qw[0] * det + self.qw[1] * area_n + self.qw[2] * sharp_n + self.qw[3] * frontal;
         (q.clamp(0.0, 1.0) * 1000.0).round() / 1000.0
     }
 
     fn detect_faces(&mut self, crop: &image::RgbImage) -> Result<Vec<ScrfdFace>, InferError> {
-        detect_faces_raw(&mut self.det_session, self.det_size, self.capture_score_min, crop)
+        detect_faces_raw(
+            &mut self.det_session,
+            self.det_size,
+            self.capture_score_min,
+            crop,
+        )
     }
 
     fn embed_face(&mut self, aligned_112: &image::RgbImage) -> Result<Vec<f32>, InferError> {
@@ -320,85 +365,97 @@ fn detect_faces_raw(
     capture_score_min: f32,
     crop: &image::RgbImage,
 ) -> Result<Vec<ScrfdFace>, InferError> {
-        let sz = det_size;
-        let (cw, ch) = crop.dimensions();
-        let scale = (sz as f32 / cw as f32).min(sz as f32 / ch as f32);
-        let nw = ((cw as f32 * scale).round() as u32).max(1).min(sz);
-        let nh = ((ch as f32 * scale).round() as u32).max(1).min(sz);
-        let resized = ResizePlan::new(cw, ch, nw, nh).resize_rgb(crop);
+    let sz = det_size;
+    let (cw, ch) = crop.dimensions();
+    let scale = (sz as f32 / cw as f32).min(sz as f32 / ch as f32);
+    let nw = ((cw as f32 * scale).round() as u32).max(1).min(sz);
+    let nh = ((ch as f32 * scale).round() as u32).max(1).min(sz);
+    let resized = ResizePlan::new(cw, ch, nw, nh).resize_rgb(crop);
 
-        // NCHW f32 padded with 0 (InsightFace det_10g normalization: (px - 127.5) / 128.0)
-        let s = sz as usize;
-        let plane = s * s;
-        let mut tensor = vec![0.0f32; 3 * plane];
-        let raw = resized.as_raw();
-        for y in 0..nh as usize {
-            for x in 0..nw as usize {
-                let p = &raw[(y * nw as usize + x) * 3..];
-                let d = y * s + x;
-                tensor[d] = (p[0] as f32 - 127.5) / 128.0;
-                tensor[plane + d] = (p[1] as f32 - 127.5) / 128.0;
-                tensor[2 * plane + d] = (p[2] as f32 - 127.5) / 128.0;
-            }
+    // NCHW f32 padded with 0 (InsightFace det_10g normalization: (px - 127.5) / 128.0)
+    let s = sz as usize;
+    let plane = s * s;
+    let mut tensor = vec![0.0f32; 3 * plane];
+    let raw = resized.as_raw();
+    for y in 0..nh as usize {
+        for x in 0..nw as usize {
+            let p = &raw[(y * nw as usize + x) * 3..];
+            let d = y * s + x;
+            tensor[d] = (p[0] as f32 - 127.5) / 128.0;
+            tensor[plane + d] = (p[1] as f32 - 127.5) / 128.0;
+            tensor[2 * plane + d] = (p[2] as f32 - 127.5) / 128.0;
         }
-        let view = ArrayView4::from_shape((1, 3, s, s), &tensor)
-            .map_err(|e| InferError::Ort(e.to_string()))?;
-        let input = ort::value::TensorRef::from_array_view(view)
-            .map_err(|e| InferError::Ort(e.to_string()))?;
-        let outputs = det_session
-            .run(ort::inputs![input])
-            .map_err(|e| InferError::Ort(e.to_string()))?;
+    }
+    let view = ArrayView4::from_shape((1, 3, s, s), &tensor)
+        .map_err(|e| InferError::Ort(e.to_string()))?;
+    let input =
+        ort::value::TensorRef::from_array_view(view).map_err(|e| InferError::Ort(e.to_string()))?;
+    let outputs = det_session
+        .run(ort::inputs![input])
+        .map_err(|e| InferError::Ort(e.to_string()))?;
 
-        // det_10g outputs 9 tensors: 3 scores, 3 bboxes, 3 kps for strides [8, 16, 32] (2 anchors/cell).
-        let strides = [8usize, 16, 32];
-        let mut cands: Vec<ScrfdFace> = Vec::new();
-        for (idx, &stride) in strides.iter().enumerate() {
-            let (_, scores) = outputs[idx].try_extract_tensor::<f32>().map_err(|e| InferError::Ort(e.to_string()))?;
-            let (_, bboxes) = outputs[idx + 3].try_extract_tensor::<f32>().map_err(|e| InferError::Ort(e.to_string()))?;
-            let (_, kps) = outputs[idx + 6].try_extract_tensor::<f32>().map_err(|e| InferError::Ort(e.to_string()))?;
-            let cols = s / stride;
-            let rows = s / stride;
-            let mut a_idx = 0usize;
-            for r in 0..rows {
-                for c in 0..cols {
-                    let cx = (c * stride) as f32;
-                    let cy = (r * stride) as f32;
-                    for _ in 0..2 {
-                        if a_idx >= scores.len() { break; }
-                        let sc = scores[a_idx];
-                        if sc >= capture_score_min {
-                            let b = &bboxes[a_idx * 4..a_idx * 4 + 4];
-                            let x1 = (cx - b[0] * stride as f32) / scale;
-                            let y1 = (cy - b[1] * stride as f32) / scale;
-                            let x2 = (cx + b[2] * stride as f32) / scale;
-                            let y2 = (cy + b[3] * stride as f32) / scale;
-                            let kp = &kps[a_idx * 10..a_idx * 10 + 10];
-                            let mut pts = [[0.0f32; 2]; 5];
-                            for p in 0..5 {
-                                pts[p] = [
-                                    (cx + kp[p * 2] * stride as f32) / scale,
-                                    (cy + kp[p * 2 + 1] * stride as f32) / scale,
-                                ];
-                            }
-                            cands.push(ScrfdFace {
-                                bbox: [x1, y1, x2, y2],
-                                score: sc,
-                                kps: pts,
-                            });
-                        }
-                        a_idx += 1;
+    // det_10g outputs 9 tensors: 3 scores, 3 bboxes, 3 kps for strides [8, 16, 32] (2 anchors/cell).
+    let strides = [8usize, 16, 32];
+    let mut cands: Vec<ScrfdFace> = Vec::new();
+    for (idx, &stride) in strides.iter().enumerate() {
+        let (_, scores) = outputs[idx]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| InferError::Ort(e.to_string()))?;
+        let (_, bboxes) = outputs[idx + 3]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| InferError::Ort(e.to_string()))?;
+        let (_, kps) = outputs[idx + 6]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| InferError::Ort(e.to_string()))?;
+        let cols = s / stride;
+        let rows = s / stride;
+        let mut a_idx = 0usize;
+        for r in 0..rows {
+            for c in 0..cols {
+                let cx = (c * stride) as f32;
+                let cy = (r * stride) as f32;
+                for _ in 0..2 {
+                    if a_idx >= scores.len() {
+                        break;
                     }
+                    let sc = scores[a_idx];
+                    if sc >= capture_score_min {
+                        let b = &bboxes[a_idx * 4..a_idx * 4 + 4];
+                        let x1 = (cx - b[0] * stride as f32) / scale;
+                        let y1 = (cy - b[1] * stride as f32) / scale;
+                        let x2 = (cx + b[2] * stride as f32) / scale;
+                        let y2 = (cy + b[3] * stride as f32) / scale;
+                        let kp = &kps[a_idx * 10..a_idx * 10 + 10];
+                        let mut pts = [[0.0f32; 2]; 5];
+                        for p in 0..5 {
+                            pts[p] = [
+                                (cx + kp[p * 2] * stride as f32) / scale,
+                                (cy + kp[p * 2 + 1] * stride as f32) / scale,
+                            ];
+                        }
+                        cands.push(ScrfdFace {
+                            bbox: [x1, y1, x2, y2],
+                            score: sc,
+                            kps: pts,
+                        });
+                    }
+                    a_idx += 1;
                 }
             }
         }
-        cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        let mut kept: Vec<ScrfdFace> = Vec::new();
-        for c in cands {
-            if kept.iter().all(|k| ibvap_core::iou(k.bbox, c.bbox) < 0.4) {
-                kept.push(c);
-            }
+    }
+    cands.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut kept: Vec<ScrfdFace> = Vec::new();
+    for c in cands {
+        if kept.iter().all(|k| ibvap_core::iou(k.bbox, c.bbox) < 0.4) {
+            kept.push(c);
         }
-        Ok(kept)
+    }
+    Ok(kept)
 }
 
 fn embed_aligned(
@@ -414,8 +471,8 @@ fn embed_aligned(
     }
     let view = ArrayView4::from_shape((1, 3, 112, 112), &tensor)
         .map_err(|e| InferError::Ort(e.to_string()))?;
-    let input = ort::value::TensorRef::from_array_view(view)
-        .map_err(|e| InferError::Ort(e.to_string()))?;
+    let input =
+        ort::value::TensorRef::from_array_view(view).map_err(|e| InferError::Ort(e.to_string()))?;
     let outputs = rec_session
         .run(ort::inputs![input])
         .map_err(|e| InferError::Ort(e.to_string()))?;
@@ -434,7 +491,11 @@ pub fn resolve_face_pack(
     pack_name: &str,
     models_dir: &std::path::Path,
 ) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let pack = if pack_name.trim().is_empty() { "ibvap_face" } else { pack_name.trim() };
+    let pack = if pack_name.trim().is_empty() {
+        "ibvap_face"
+    } else {
+        pack_name.trim()
+    };
     let roots = [
         face_root.join("models").join(pack),
         face_root.to_path_buf(),
@@ -482,15 +543,16 @@ impl FaceEmbedder {
         cfg: Option<&Config>,
         preferred: Provider,
     ) -> Result<Self, InferError> {
-        let det_size = cfg.map(|c| c.usize_path(&["face", "det_size"], 320) as u32).unwrap_or(320);
+        let det_size = cfg
+            .map(|c| c.usize_path(&["face", "det_size"], 320) as u32)
+            .unwrap_or(320);
         let ep = match preferred {
             Provider::Cpu => Provider::Cpu,
             _ => Provider::Cuda,
         };
         let (det_env, det_session, actual) =
             build_ort_session_with_fallback(det_weights, ep, 1, det_size)?;
-        let (rec_env, rec_session, _) =
-            build_ort_session_with_fallback(rec_weights, ep, 1, 112)?;
+        let (rec_env, rec_session, _) = build_ort_session_with_fallback(rec_weights, ep, 1, 112)?;
         let min_score = cfg
             .map(|c| c.f64_path(&["face", "enroll_min_score"], 0.35) as f32)
             .unwrap_or(0.35);
@@ -512,7 +574,11 @@ impl FaceEmbedder {
         let faces = detect_faces_raw(&mut self.det_session, self.det_size, self.min_score, frame)?;
         let best = faces
             .into_iter()
-            .max_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| {
+                a.score
+                    .partial_cmp(&b.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .ok_or_else(|| InferError::Io("no face detected in enrollment image".into()))?;
         let aligned = warp_face_112(frame, &best.kps);
         let embedding = embed_aligned(&mut self.rec_session, &aligned)?;
@@ -550,7 +616,11 @@ fn head_box_estimate(pbox: [f32; 4], fw: f32, fh: f32) -> [f32; 4] {
     let w = (pbox[2] - pbox[0]).max(1.0);
     let h = (pbox[3] - pbox[1]).max(1.0);
     let clipped = pbox[1] <= 2.0;
-    let head_h = if clipped { 0.30 * h } else { (0.22 * h).max(0.9 * w) };
+    let head_h = if clipped {
+        0.30 * h
+    } else {
+        (0.22 * h).max(0.9 * w)
+    };
     let head_w = (0.62 * w).min(1.3 * head_h);
     let cx = pbox[0] + w * 0.5;
     [

@@ -69,13 +69,16 @@ struct Reader<'a> {
 }
 
 fn be_u16(d: &[u8], off: usize) -> Option<u16> {
-    d.get(off..off + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    d.get(off..off + 2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
 }
 fn be_u32(d: &[u8], off: usize) -> Option<u32> {
-    d.get(off..off + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    d.get(off..off + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 fn be_u64(d: &[u8], off: usize) -> Option<u64> {
-    d.get(off..off + 8).map(|b| u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    d.get(off..off + 8)
+        .map(|b| u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
 }
 
 /// Iterate child boxes in `data[start..end]` yielding `(type, payload_start, payload_end, box_start)`.
@@ -87,7 +90,9 @@ fn child_boxes(data: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, us
         let Some(sz32) = be_u32(data, p) else { break };
         let tag = [data[p + 4], data[p + 5], data[p + 6], data[p + 7]];
         let (hdr, size) = if sz32 == 1 {
-            let Some(sz64) = be_u64(data, p + 8) else { break };
+            let Some(sz64) = be_u64(data, p + 8) else {
+                break;
+            };
             (16usize, sz64 as usize)
         } else if sz32 == 0 {
             (8usize, end - p)
@@ -124,9 +129,13 @@ impl<'a> Reader<'a> {
         let n_sps = (avcc[p] & 0x1F) as usize;
         p += 1;
         for _ in 0..n_sps {
-            let Some(len) = be_u16(avcc, p).map(|v| v as usize) else { return (nal_len, sps, pps) };
+            let Some(len) = be_u16(avcc, p).map(|v| v as usize) else {
+                return (nal_len, sps, pps);
+            };
             p += 2;
-            let Some(nal) = avcc.get(p..p + len) else { return (nal_len, sps, pps) };
+            let Some(nal) = avcc.get(p..p + len) else {
+                return (nal_len, sps, pps);
+            };
             sps.push(nal.to_vec());
             p += len;
         }
@@ -134,9 +143,13 @@ impl<'a> Reader<'a> {
             let n_pps = avcc[p] as usize;
             p += 1;
             for _ in 0..n_pps {
-                let Some(len) = be_u16(avcc, p).map(|v| v as usize) else { return (nal_len, sps, pps) };
+                let Some(len) = be_u16(avcc, p).map(|v| v as usize) else {
+                    return (nal_len, sps, pps);
+                };
                 p += 2;
-                let Some(nal) = avcc.get(p..p + len) else { return (nal_len, sps, pps) };
+                let Some(nal) = avcc.get(p..p + len) else {
+                    return (nal_len, sps, pps);
+                };
                 pps.push(nal.to_vec());
                 p += len;
             }
@@ -144,7 +157,12 @@ impl<'a> Reader<'a> {
         (nal_len, sps, pps)
     }
 
-    fn parse_track(&self, trak_start: usize, trak_end: usize, mdat: (usize, usize)) -> Option<Track> {
+    fn parse_track(
+        &self,
+        trak_start: usize,
+        trak_end: usize,
+        mdat: (usize, usize),
+    ) -> Option<Track> {
         let (mdia_s, mdia_e) = find_box(self.data, trak_start, trak_end, b"mdia")?;
         let (mdhd_s, _mdhd_e) = find_box(self.data, mdia_s, mdia_e, b"mdhd")?;
         let d = self.data;
@@ -158,7 +176,12 @@ impl<'a> Reader<'a> {
         let (minf_s, minf_e) = find_box(d, mdia_s, mdia_e, b"minf")?;
         let (stbl_s, stbl_e) = find_box(d, minf_s, minf_e, b"stbl")?;
         let boxes = child_boxes(d, stbl_s, stbl_e);
-        let get = |tag: &[u8; 4]| boxes.iter().find(|(t, _, _, _)| t == tag).map(|(_, s, e, _)| (*s, *e));
+        let get = |tag: &[u8; 4]| {
+            boxes
+                .iter()
+                .find(|(t, _, _, _)| t == tag)
+                .map(|(_, s, e, _)| (*s, *e))
+        };
 
         // stsd -> avc1/avc3 -> avcC (+ width/height from the visual sample entry)
         let (stsd_s, stsd_e) = get(b"stsd")?;
@@ -169,7 +192,10 @@ impl<'a> Reader<'a> {
         let height = be_u16(d, entry_payload + 26)? as u32;
         // VisualSampleEntry: 8 (reserved/dri) + 16 + 2+2 (w,h) + 4+4 + 4 + 2 + 32 + 2 + 2 = 78 bytes
         let children = child_boxes(d, entry_payload + 78, entry.2);
-        let (cfg_s, cfg_e) = children.iter().find(|(t, _, _, _)| t == b"avcC").map(|(_, s, e, _)| (*s, *e))?;
+        let (cfg_s, cfg_e) = children
+            .iter()
+            .find(|(t, _, _, _)| t == b"avcC")
+            .map(|(_, s, e, _)| (*s, *e))?;
         let (nal_len_size, sps, pps) = Self::parse_avcc(&d[cfg_s..cfg_e]);
 
         // stsz: sample_size, sample_count, [sizes]
@@ -192,7 +218,9 @@ impl<'a> Reader<'a> {
         // stco / co64: chunk offsets
         let offsets: Vec<u64> = if let Some((s, _)) = get(b"stco") {
             let n = be_u32(d, s + 4)? as usize;
-            (0..n).filter_map(|i| be_u32(d, s + 8 + i * 4).map(|v| v as u64)).collect()
+            (0..n)
+                .filter_map(|i| be_u32(d, s + 8 + i * 4).map(|v| v as u64))
+                .collect()
         } else if let Some((s, _)) = get(b"co64") {
             let n = be_u32(d, s + 4)? as usize;
             (0..n).filter_map(|i| be_u64(d, s + 8 + i * 8)).collect()
@@ -420,7 +448,10 @@ pub fn read_clip_info(path: &Path) -> Result<ClipInfo, String> {
 
 /// Decode the clip frame nearest to `t_s` (seconds from the clip start).
 /// Returns `None` when the clip decodes no frame at or before `t_s`.
-pub fn decode_clip_frame_at(path: &Path, t_s: f64) -> Result<(ClipInfo, Option<DecodedClipFrame>), String> {
+pub fn decode_clip_frame_at(
+    path: &Path,
+    t_s: f64,
+) -> Result<(ClipInfo, Option<DecodedClipFrame>), String> {
     let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let r = Reader { data: &data };
     let tr = r.video_track()?;
@@ -436,7 +467,13 @@ pub fn decode_clip_frame_at(path: &Path, t_s: f64) -> Result<(ClipInfo, Option<D
     let mut last_frame: Option<DecodedClipFrame> = None;
     for (i, s) in tr.samples.iter().enumerate().take(last_idx + 1) {
         let sample = &data[s.offset..s.offset + s.size];
-        let (annex_b, idr) = sample_to_annex_b(sample, tr.nal_len_size, &tr.sps, &tr.pps, s.keyframe || i == 0);
+        let (annex_b, idr) = sample_to_annex_b(
+            sample,
+            tr.nal_len_size,
+            &tr.sps,
+            &tr.pps,
+            s.keyframe || i == 0,
+        );
         // Only convert the RGB we might show: the target, keyframes and the
         // first frame (fallback when the target is a hidden frame).
         let want = i == last_idx || s.keyframe || last_frame.is_none();
@@ -486,7 +523,11 @@ pub fn decode_clip_frame_at(path: &Path, t_s: f64) -> Result<(ClipInfo, Option<D
 /// Decode a sample of frames: every `step`-th sample (>= 1) plus every target
 /// in `targets` (sample indices), up to `max_frames` returned. Used by tools
 /// and tests that need a whole storyboard rather than a single scrub frame.
-pub fn decode_clip_frames(path: &Path, step: usize, max_frames: usize) -> Result<(ClipInfo, Vec<DecodedClipFrame>), String> {
+pub fn decode_clip_frames(
+    path: &Path,
+    step: usize,
+    max_frames: usize,
+) -> Result<(ClipInfo, Vec<DecodedClipFrame>), String> {
     let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let r = Reader { data: &data };
     let tr = r.video_track()?;
@@ -496,7 +537,13 @@ pub fn decode_clip_frames(path: &Path, step: usize, max_frames: usize) -> Result
     for (i, s) in tr.samples.iter().enumerate() {
         let want = i % step == 0 && frames.len() < max_frames;
         let sample = &data[s.offset..s.offset + s.size];
-        let (annex_b, idr) = sample_to_annex_b(sample, tr.nal_len_size, &tr.sps, &tr.pps, s.keyframe || i == 0);
+        let (annex_b, idr) = sample_to_annex_b(
+            sample,
+            tr.nal_len_size,
+            &tr.sps,
+            &tr.pps,
+            s.keyframe || i == 0,
+        );
         match decode_sample(&mut dec, &annex_b, want) {
             Ok(Some((w, h, rgb))) => {
                 if want {
@@ -553,12 +600,19 @@ mod tests {
                 // Moving square so consecutive frames differ visibly.
                 let bx = 8 + (frame * 3) % (w - 24);
                 let inside = (bx..bx + 16).contains(&xx) && (8..24).contains(&yy);
-                let (r, g, b): (i32, i32, i32) = if inside { (220, 40, 40) } else { (30, 60 + (yy as u8 / 2) as i32, 140) };
-                y_plane[yy * w + xx] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+                let (r, g, b): (i32, i32, i32) = if inside {
+                    (220, 40, 40)
+                } else {
+                    (30, 60 + (yy as u8 / 2) as i32, 140)
+                };
+                y_plane[yy * w + xx] =
+                    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
                 if yy % 2 == 0 && xx % 2 == 0 {
                     let idx = (yy / 2) * (w / 2) + xx / 2;
-                    u_plane[idx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-                    v_plane[idx] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    u_plane[idx] =
+                        (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    v_plane[idx] =
+                        (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
                 }
             }
         }
@@ -590,9 +644,13 @@ mod tests {
                 annex_b: bs.to_vec(),
             });
         }
-        assert!(keyframes >= 1, "openh264 should emit an IDR within {n} frames");
+        assert!(
+            keyframes >= 1,
+            "openh264 should emit an IDR within {n} frames"
+        );
         let mp4 = mux_h264_mp4(&packets, w as u32, h as u32)?;
-        let dir = std::env::temp_dir().join(format!("ibvap_clip_reader_{tag}_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ibvap_clip_reader_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clip.mp4");
@@ -602,11 +660,16 @@ mod tests {
 
     #[test]
     fn muxed_clip_parses_info_and_decodes_frames() {
-        let Some(path) = make_clip("full", 16) else { return };
+        let Some(path) = make_clip("full", 16) else {
+            return;
+        };
         let info = read_clip_info(&path).expect("clip info");
         assert_eq!((info.width, info.height), (64, 48));
         assert_eq!(info.codec, "avc1");
-        assert_eq!(info.frame_count, 16, "stsz sample count must match muxed packets");
+        assert_eq!(
+            info.frame_count, 16,
+            "stsz sample count must match muxed packets"
+        );
         // 15 inter-frame deltas at 0.08 s plus the muxer's 1/24 s tail delta.
         assert!(
             (info.duration_s - (15.0 * 0.08 + 1.0 / 24.0)).abs() < 0.02,
@@ -640,13 +703,19 @@ mod tests {
         let (r0, _, b0) = px(&f0, 12, 16);
         assert!(r0 > 150 && b0 < 120, "red square at t=0: r={r0} b={b0}");
         let (r7, _, b7) = px(&f7, 7 * 3 + 20, 16);
-        assert!(r7 > 150 && b7 < 120, "red square moved at t=0.56: r={r7} b={b7}");
+        assert!(
+            r7 > 150 && b7 < 120,
+            "red square moved at t=0.56: r={r7} b={b7}"
+        );
 
         // Storyboard decode: every 4th sample.
         let (info2, frames) = decode_clip_frames(&path, 4, 10).unwrap();
         assert_eq!(info2.frame_count, 16);
         assert_eq!(frames.len(), 4);
-        assert_eq!(frames.iter().map(|f| f.index).collect::<Vec<_>>(), vec![0, 4, 8, 12]);
+        assert_eq!(
+            frames.iter().map(|f| f.index).collect::<Vec<_>>(),
+            vec![0, 4, 8, 12]
+        );
 
         // A non-keyframe late in the clip decodes through the reference chain.
         let (_, f_late) = decode_clip_frame_at(&path, 15.0 * 0.08).unwrap();
@@ -657,7 +726,8 @@ mod tests {
 
     #[test]
     fn garbage_and_missing_files_report_clear_errors() {
-        let dir = std::env::temp_dir().join(format!("ibvap_clip_reader_bad_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ibvap_clip_reader_bad_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let junk = dir.join("junk.mp4");
@@ -665,7 +735,10 @@ mod tests {
         let e = read_clip_info(&junk).unwrap_err();
         assert!(e.contains("moov"), "unexpected error: {e}");
         let e = decode_clip_frame_at(&junk, 1.0).unwrap_err();
-        assert!(e.contains("moov") || e.contains("track"), "unexpected error: {e}");
+        assert!(
+            e.contains("moov") || e.contains("track"),
+            "unexpected error: {e}"
+        );
         let missing = dir.join("does_not_exist.mp4");
         assert!(read_clip_info(&missing).unwrap_err().contains("read"));
         let _ = std::fs::remove_dir_all(&dir);

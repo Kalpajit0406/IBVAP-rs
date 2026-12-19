@@ -35,7 +35,10 @@ fn cef_sev(s: &str) -> u8 {
 }
 
 fn now_s() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 pub trait AlertSink: Send + Sync {
@@ -46,7 +49,10 @@ pub trait AlertSink: Send + Sync {
     fn target(&self) -> String;
     fn send(&self, row: &Value) -> Result<String, String>;
     fn wants(&self, row: &Value) -> bool {
-        let sev = row.get("severity").and_then(|v| v.as_str()).unwrap_or("Info");
+        let sev = row
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Info");
         self.enabled() && severity_at_least(sev, self.min_severity())
     }
 }
@@ -70,13 +76,26 @@ impl WebhookSink {
         let headers = v
             .get("headers")
             .and_then(|h| h.as_object())
-            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect())
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                    .collect()
+            })
             .unwrap_or_default();
-        let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) && !url.is_empty();
+        let enabled =
+            v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) && !url.is_empty();
         Self {
-            label: v.get("label").and_then(|x| x.as_str()).unwrap_or("webhook").to_string(),
+            label: v
+                .get("label")
+                .and_then(|x| x.as_str())
+                .unwrap_or("webhook")
+                .to_string(),
             enabled,
-            min_severity: v.get("min_severity").and_then(|x| x.as_str()).unwrap_or("Info").to_string(),
+            min_severity: v
+                .get("min_severity")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Info")
+                .to_string(),
             url,
             timeout_s: v.get("timeout_s").and_then(|x| x.as_f64()).unwrap_or(5.0),
             headers,
@@ -85,11 +104,21 @@ impl WebhookSink {
 }
 
 impl AlertSink for WebhookSink {
-    fn kind(&self) -> &'static str { "webhook" }
-    fn label(&self) -> &str { &self.label }
-    fn enabled(&self) -> bool { self.enabled }
-    fn min_severity(&self) -> &str { &self.min_severity }
-    fn target(&self) -> String { self.url.clone() }
+    fn kind(&self) -> &'static str {
+        "webhook"
+    }
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+    fn min_severity(&self) -> &str {
+        &self.min_severity
+    }
+    fn target(&self) -> String {
+        self.url.clone()
+    }
     fn send(&self, row: &Value) -> Result<String, String> {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs_f64(self.timeout_s.max(0.5))))
@@ -98,7 +127,10 @@ impl AlertSink for WebhookSink {
         let mut req = agent
             .post(&self.url)
             .header("Content-Type", "application/json")
-            .header("X-IBVAP-Event-Id", row.get("event_id").and_then(|v| v.as_str()).unwrap_or(""));
+            .header(
+                "X-IBVAP-Event-Id",
+                row.get("event_id").and_then(|v| v.as_str()).unwrap_or(""),
+            );
         for (k, v) in &self.headers {
             req = req.header(k, v);
         }
@@ -122,40 +154,79 @@ pub struct SyslogSink {
 
 impl SyslogSink {
     pub fn from_val(v: &Value) -> Self {
-        let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) && !host.is_empty();
+        let host = v
+            .get("host")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let enabled =
+            v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) && !host.is_empty();
         Self {
-            label: v.get("label").and_then(|x| x.as_str()).unwrap_or("syslog").to_string(),
+            label: v
+                .get("label")
+                .and_then(|x| x.as_str())
+                .unwrap_or("syslog")
+                .to_string(),
             enabled,
-            min_severity: v.get("min_severity").and_then(|x| x.as_str()).unwrap_or("Info").to_string(),
+            min_severity: v
+                .get("min_severity")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Info")
+                .to_string(),
             host,
             port: v.get("port").and_then(|x| x.as_u64()).unwrap_or(514) as u16,
-            tcp: v.get("protocol").and_then(|x| x.as_str()).unwrap_or("udp").eq_ignore_ascii_case("tcp"),
+            tcp: v
+                .get("protocol")
+                .and_then(|x| x.as_str())
+                .unwrap_or("udp")
+                .eq_ignore_ascii_case("tcp"),
             timeout_s: v.get("timeout_s").and_then(|x| x.as_f64()).unwrap_or(5.0),
         }
     }
 
     fn format_cef(row: &Value) -> String {
-        let sev = row.get("severity").and_then(|v| v.as_str()).unwrap_or("Info");
-        let cat = row.get("category").and_then(|v| v.as_str()).unwrap_or("event");
+        let sev = row
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Info");
+        let cat = row
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("event");
         let eid = row.get("event_id").and_then(|v| v.as_str()).unwrap_or("");
         let cam = row.get("cam_id").and_then(|v| v.as_i64()).unwrap_or(0);
         let score = row.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let evh = row.get("ev_hash").and_then(|v| v.as_str()).unwrap_or("");
         let pri = 13 * 8 + if sev == "Critical" { 2 } else { 4 };
         let ts = row.get("ts_utc").and_then(|v| v.as_str()).unwrap_or("-");
-        let site = row.get("site_id").and_then(|v| v.as_str()).unwrap_or("ibvap");
+        let site = row
+            .get("site_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ibvap");
         format!("<{pri}>1 {ts} {site} ibvap - - - CEF:0|IBVAP|BorderVideoAnalytics|2|{cat}|{cat}|{}|externalId={eid} cs2={cam} cs3={evh} cn3={score}", cef_sev(sev))
     }
 }
 
 impl AlertSink for SyslogSink {
-    fn kind(&self) -> &'static str { "syslog" }
-    fn label(&self) -> &str { &self.label }
-    fn enabled(&self) -> bool { self.enabled }
-    fn min_severity(&self) -> &str { &self.min_severity }
+    fn kind(&self) -> &'static str {
+        "syslog"
+    }
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+    fn min_severity(&self) -> &str {
+        &self.min_severity
+    }
     fn target(&self) -> String {
-        format!("{}://{}:{}", if self.tcp { "tcp" } else { "udp" }, self.host, self.port)
+        format!(
+            "{}://{}:{}",
+            if self.tcp { "tcp" } else { "udp" },
+            self.host,
+            self.port
+        )
     }
     fn send(&self, row: &Value) -> Result<String, String> {
         let msg = Self::format_cef(row);
@@ -169,7 +240,8 @@ impl AlertSink for SyslogSink {
         } else {
             let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
             let _ = sock.set_write_timeout(Some(dur));
-            sock.send_to(msg.as_bytes(), &addr).map_err(|e| e.to_string())?;
+            sock.send_to(msg.as_bytes(), &addr)
+                .map_err(|e| e.to_string())?;
         }
         Ok("sent".into())
     }
@@ -188,15 +260,32 @@ pub struct MqttSink {
 
 impl MqttSink {
     pub fn from_val(v: &Value) -> Self {
-        let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) && !host.is_empty();
+        let host = v
+            .get("host")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let enabled =
+            v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) && !host.is_empty();
         Self {
-            label: v.get("label").and_then(|x| x.as_str()).unwrap_or("mqtt").to_string(),
+            label: v
+                .get("label")
+                .and_then(|x| x.as_str())
+                .unwrap_or("mqtt")
+                .to_string(),
             enabled,
-            min_severity: v.get("min_severity").and_then(|x| x.as_str()).unwrap_or("High").to_string(),
+            min_severity: v
+                .get("min_severity")
+                .and_then(|x| x.as_str())
+                .unwrap_or("High")
+                .to_string(),
             host,
             port: v.get("port").and_then(|x| x.as_u64()).unwrap_or(1883) as u16,
-            topic: v.get("topic").and_then(|x| x.as_str()).unwrap_or("ibvap/events").to_string(),
+            topic: v
+                .get("topic")
+                .and_then(|x| x.as_str())
+                .unwrap_or("ibvap/events")
+                .to_string(),
             qos: v.get("qos").and_then(|x| x.as_u64()).unwrap_or(1).min(1) as u8,
             timeout_s: v.get("timeout_s").and_then(|x| x.as_f64()).unwrap_or(5.0),
         }
@@ -206,21 +295,36 @@ impl MqttSink {
         loop {
             let mut b = (len % 128) as u8;
             len /= 128;
-            if len > 0 { b |= 0x80; }
+            if len > 0 {
+                b |= 0x80;
+            }
             out.push(b);
-            if len == 0 { break; }
+            if len == 0 {
+                break;
+            }
         }
     }
 }
 
 impl AlertSink for MqttSink {
-    fn kind(&self) -> &'static str { "mqtt" }
-    fn label(&self) -> &str { &self.label }
-    fn enabled(&self) -> bool { self.enabled }
-    fn min_severity(&self) -> &str { &self.min_severity }
-    fn target(&self) -> String { format!("mqtt://{}:{}/{}", self.host, self.port, self.topic) }
+    fn kind(&self) -> &'static str {
+        "mqtt"
+    }
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+    fn min_severity(&self) -> &str {
+        &self.min_severity
+    }
+    fn target(&self) -> String {
+        format!("mqtt://{}:{}/{}", self.host, self.port, self.topic)
+    }
     fn send(&self, row: &Value) -> Result<String, String> {
-        let mut s = TcpStream::connect(format!("{}:{}", self.host, self.port)).map_err(|e| e.to_string())?;
+        let mut s = TcpStream::connect(format!("{}:{}", self.host, self.port))
+            .map_err(|e| e.to_string())?;
         let dur = Duration::from_secs_f64(self.timeout_s.max(0.5));
         let _ = s.set_read_timeout(Some(dur));
         let _ = s.set_write_timeout(Some(dur));
@@ -240,7 +344,11 @@ impl AlertSink for MqttSink {
             return Err("MQTT CONNACK rejected".into());
         }
         // PUBLISH
-        let sev = row.get("severity").and_then(|v| v.as_str()).unwrap_or("info").to_lowercase();
+        let sev = row
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("info")
+            .to_lowercase();
         let topic = format!("{}/{}", self.topic, sev);
         let payload = event_payload(row).to_string();
         let mut pub_rem = Vec::new();
@@ -273,15 +381,31 @@ pub struct TelegramSink {
 
 impl TelegramSink {
     pub fn from_val(v: &Value) -> Self {
-        let bot_token = v.get("bot_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let chat_id = v.get("chat_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let bot_token = v
+            .get("bot_token")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let chat_id = v
+            .get("chat_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
         let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false)
             && !bot_token.is_empty()
             && !chat_id.is_empty();
         Self {
-            label: v.get("label").and_then(|x| x.as_str()).unwrap_or("Telegram").to_string(),
+            label: v
+                .get("label")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Telegram")
+                .to_string(),
             enabled,
-            min_severity: v.get("min_severity").and_then(|x| x.as_str()).unwrap_or("Critical").to_string(),
+            min_severity: v
+                .get("min_severity")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Critical")
+                .to_string(),
             bot_token,
             chat_id,
         }
@@ -289,17 +413,36 @@ impl TelegramSink {
 }
 
 impl AlertSink for TelegramSink {
-    fn kind(&self) -> &'static str { "telegram" }
-    fn label(&self) -> &str { &self.label }
-    fn enabled(&self) -> bool { self.enabled }
-    fn min_severity(&self) -> &str { &self.min_severity }
-    fn target(&self) -> String { format!("telegram:{}", self.chat_id) }
+    fn kind(&self) -> &'static str {
+        "telegram"
+    }
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+    fn min_severity(&self) -> &str {
+        &self.min_severity
+    }
+    fn target(&self) -> String {
+        format!("telegram:{}", self.chat_id)
+    }
     fn send(&self, row: &Value) -> Result<String, String> {
-        let sev = row.get("severity").and_then(|v| v.as_str()).unwrap_or("Alert");
-        let cat = row.get("category").and_then(|v| v.as_str()).unwrap_or("event");
+        let sev = row
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Alert");
+        let cat = row
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("event");
         let cam = row.get("cam_id").and_then(|v| v.as_i64()).unwrap_or(0);
         let score = row.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let msg = format!("[IBVAP] {sev} · {cat} · CAM-{:02} (score {score:.0})", cam + 1);
+        let msg = format!(
+            "[IBVAP] {sev} · {cat} · CAM-{:02} (score {score:.0})",
+            cam + 1
+        );
         let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
         match ureq::post(&url).send_json(json!({"chat_id": self.chat_id, "text": msg})) {
             Ok(resp) => Ok(format!("HTTP {}", resp.status().as_u16())),
@@ -317,19 +460,37 @@ pub struct WindowsAudioSink {
 impl WindowsAudioSink {
     pub fn from_val(v: &Value) -> Self {
         Self {
-            label: v.get("label").and_then(|x| x.as_str()).unwrap_or("Windows Alarm").to_string(),
+            label: v
+                .get("label")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Windows Alarm")
+                .to_string(),
             enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false),
-            min_severity: v.get("min_severity").and_then(|x| x.as_str()).unwrap_or("Critical").to_string(),
+            min_severity: v
+                .get("min_severity")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Critical")
+                .to_string(),
         }
     }
 }
 
 impl AlertSink for WindowsAudioSink {
-    fn kind(&self) -> &'static str { "windows_audio" }
-    fn label(&self) -> &str { &self.label }
-    fn enabled(&self) -> bool { self.enabled }
-    fn min_severity(&self) -> &str { &self.min_severity }
-    fn target(&self) -> String { "local-audio".into() }
+    fn kind(&self) -> &'static str {
+        "windows_audio"
+    }
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+    fn min_severity(&self) -> &str {
+        &self.min_severity
+    }
+    fn target(&self) -> String {
+        "local-audio".into()
+    }
     fn send(&self, row: &Value) -> Result<String, String> {
         let _ = row;
         #[cfg(windows)]
@@ -346,13 +507,22 @@ impl AlertSink for WindowsAudioSink {
 
 pub fn build_sinks(cfg: Option<&Config>) -> Vec<Box<dyn AlertSink>> {
     let Some(c) = cfg else { return Vec::new() };
-    let Some(seq) = c.get_path(&["alerts", "sinks"]).and_then(|v| v.as_sequence()) else {
+    let Some(seq) = c
+        .get_path(&["alerts", "sinks"])
+        .and_then(|v| v.as_sequence())
+    else {
         return Vec::new();
     };
     let mut out: Vec<Box<dyn AlertSink>> = Vec::new();
     for item in seq {
-        let Ok(v) = serde_json::to_value(item) else { continue };
-        let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+        let Ok(v) = serde_json::to_value(item) else {
+            continue;
+        };
+        let kind = v
+            .get("type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_lowercase();
         match kind.as_str() {
             "webhook" => out.push(Box::new(WebhookSink::from_val(&v))),
             "syslog" => out.push(Box::new(SyslogSink::from_val(&v))),
@@ -396,14 +566,20 @@ pub fn drain_once(
     backoff_max_s: f64,
     batch: i64,
 ) -> usize {
-    let Ok(rows) = store.unsynced(batch) else { return 0 };
+    let Ok(rows) = store.unsynced(batch) else {
+        return 0;
+    };
     if rows.is_empty() {
         return 0;
     }
     let now = Instant::now();
     let mut blocked: HashSet<usize> = HashSet::new();
     for row in &rows {
-        let eid = row.get("event_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let eid = row
+            .get("event_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         for (idx, st) in sinks.iter_mut().enumerate() {
             if !st.sink.enabled() || blocked.contains(&idx) {
                 continue;
@@ -431,7 +607,8 @@ pub fn drain_once(
                 Err(e) => {
                     st.failures += 1;
                     st.last_error = e;
-                    let delay = (backoff_base_s * 2.0f64.powi((st.failures - 1).min(10) as i32)).min(backoff_max_s);
+                    let delay = (backoff_base_s * 2.0f64.powi((st.failures - 1).min(10) as i32))
+                        .min(backoff_max_s);
                     st.retry_after = Some(now + Duration::from_secs_f64(delay));
                     blocked.insert(idx);
                 }
