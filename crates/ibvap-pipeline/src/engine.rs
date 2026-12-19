@@ -32,7 +32,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn now_epoch_s() -> f64 {
     SystemTime::now()
@@ -715,6 +715,18 @@ impl FullPipeline {
         self.recent_anpr.iter().cloned().collect()
     }
 
+    /// Per-camera fence hot state for `/status`: `{cam_id: {fence_id: bool}}`
+    /// covering every enabled fence (polygon: someone inside now; tripwire:
+    /// crossed within the re-entry cooldown). Drives the overlay's red fill
+    /// and the header breach count, mirroring Python's `_geofence_active`.
+    pub fn geofence_active(&self) -> HashMap<i64, std::collections::BTreeMap<String, bool>> {
+        let mut out = HashMap::new();
+        for (&cam, fences) in &self.fences_by_cam {
+            out.insert(cam, self.geofence.active_zones(cam, fences));
+        }
+        out
+    }
+
     pub fn push_frame(&mut self, cam_id: i64, seq: u64, img: RgbImage) {
         // Thermal-profile preprocessing: percentile contrast stretch before the
         // detector, tracker and snapshot paths all share the enhanced frame.
@@ -791,7 +803,15 @@ impl FullPipeline {
         self.pass_no += 1;
         let now_s = now_epoch_s();
         let hour = utc_hour_approx(now_s);
+        let prof = std::env::var_os("IBVAP_PROFILE").is_some();
+        let t_tick = Instant::now();
         let tick_results = self.mux.process_tick();
+        let t_mux = t_tick.elapsed();
+        let mut t_pose = std::time::Duration::ZERO;
+        let mut t_weapon = std::time::Duration::ZERO;
+        let mut t_anpr = std::time::Duration::ZERO;
+        let mut t_vtype = std::time::Duration::ZERO;
+        let _ = (&mut t_pose, &mut t_weapon, &mut t_anpr, &mut t_vtype);
         // GPU->CPU watchdog fired inside the muxer: reload the secondary
         // models onto CPU as well so the whole pipeline degrades together.
         if self.mux.failover_events > self.secondary_failover_events {
@@ -860,7 +880,10 @@ impl FullPipeline {
                     }
                 }
             }
-            if let Ok(kp_map) = pose_est.infer_crops(&pose_jobs) {
+            let t_job = Instant::now();
+            let pose_out = pose_est.infer_crops(&pose_jobs);
+            t_pose += t_job.elapsed();
+            if let Ok(kp_map) = pose_out {
                 for ((cam_id, tid), kp) in kp_map {
                     let flags = self.pose_cls.classify(cam_id, tid, &kp);
                     let mut wrists = Vec::new();
@@ -920,7 +943,10 @@ impl FullPipeline {
                 }
             }
             if !w_jobs.is_empty() {
-                if let Ok(hits) = weapon_det.detect_batch(&w_jobs, self.pass_no, now_s) {
+                let t_job = Instant::now();
+                let hits = weapon_det.detect_batch(&w_jobs, self.pass_no, now_s);
+                t_weapon += t_job.elapsed();
+                if let Ok(hits) = hits {
                     weapons_by_cam = hits;
                 }
             }
@@ -945,7 +971,10 @@ impl FullPipeline {
                 }
             }
             if !v_jobs.is_empty() {
-                if let Ok(updated) = anpr.process_vehicles(&v_jobs, now_s) {
+                let t_job = Instant::now();
+                let updated = anpr.process_vehicles(&v_jobs, now_s);
+                t_anpr += t_job.elapsed();
+                if let Ok(updated) = updated {
                     for p in updated {
                         plates_by_cam.entry(p.cam_id).or_default().push(p);
                     }
@@ -975,7 +1004,10 @@ impl FullPipeline {
                     .iter()
                     .map(|(c, t, img, cid)| (*c, *t, img, *cid))
                     .collect();
-                if let Ok(classified) = vcls.classify_batch(&refs, now_s) {
+                let t_job = Instant::now();
+                let classified = vcls.classify_batch(&refs, now_s);
+                t_vtype += t_job.elapsed();
+                if let Ok(classified) = classified {
                     for (k, vt) in classified {
                         self.anpr_writer.attach_vehicle_type(k.0, k.1, &vt);
                         self.vehicle_type_cache.insert(k, vt);
@@ -984,25 +1016,78 @@ impl FullPipeline {
             }
         }
 
+        // Encode the per-camera preview JPEGs for this tick *in parallel*.
+        // The pipeline loop is single-threaded and JPEG encoding is ~50-80 ms
+        // per 1280x720 / 1920x1080 frame, so doing it serially inside the loop
+        // below made tick time grow linearly with camera count (6 cams ≈ 500
+        // ms/tick of pure JPEG, collapsing live FPS to ~2). One scoped thread
+        // per camera keeps the tick bounded by the slowest camera instead.
+        let mut t_jpeg = std::time::Duration::ZERO;
+        let mut jpegs: HashMap<i64, Vec<u8>> = HashMap::new();
+        if self.encode_jpegs && frames.len() > 1 {
+            let t_par = Instant::now();
+            let q = self.jpeg_quality;
+            let items: Vec<(i64, &RgbImage)> = frames.iter().map(|(&id, img)| (id, img)).collect();
+            let encoded: Vec<(i64, Vec<u8>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = items
+                    .into_iter()
+                    .map(|(id, img)| {
+                        scope.spawn(move || {
+                            let t0 = Instant::now();
+                            let j = fast_encode_jpeg(img, q);
+                            (id, j, t0.elapsed())
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .map(|(id, j, dt)| {
+                        if prof {
+                            eprintln!(
+                                "[prof] jpeg cam={} {:.1}ms bytes={} dims={}",
+                                id,
+                                dt.as_secs_f64() * 1000.0,
+                                j.len(),
+                                frames.get(&id).map(|f| f.dimensions()).unwrap_or_default().0
+                            );
+                        }
+                        (id, j)
+                    })
+                    .collect()
+            });
+            jpegs.extend(encoded);
+            t_jpeg += t_par.elapsed();
+        }
+
         // Per-camera face recognition, geofence, behaviour, risk, watchlists, snapshots & harvester.
+        let mut t_face = std::time::Duration::ZERO;
+        let mut t_loop = std::time::Duration::ZERO;
         let mut outputs = Vec::with_capacity(filtered_results.len());
         for res in filtered_results {
             let cam_id = res.cam_id;
+            let t_cam = Instant::now();
+            let t_face_before = t_face;
             let Some(img) = frames.remove(&cam_id) else {
                 continue;
             };
             let (w, h) = img.dimensions();
             let (fw, fh) = (w as f32, h as f32);
-            let jpeg = if self.encode_jpegs {
-                fast_encode_jpeg(&img, self.jpeg_quality)
-            } else {
-                Vec::new()
+            let t_j = Instant::now();
+            let jpeg = match jpegs.remove(&cam_id) {
+                Some(j) => j,
+                None if self.encode_jpegs => fast_encode_jpeg(&img, self.jpeg_quality),
+                None => Vec::new(),
             };
+            t_jpeg += t_j.elapsed();
+            let t_jpeg_pick = t_j.elapsed();
 
             let postures = postures_by_cam.remove(&cam_id).unwrap_or_default();
             let weapons = weapons_by_cam.remove(&cam_id).unwrap_or_default();
             let plates = plates_by_cam.remove(&cam_id).unwrap_or_default();
+            let t_tr = Instant::now();
             let trails = self.mux.trails(cam_id, fw, fh);
+            let t_trails = t_tr.elapsed();
 
             let mut faces = Vec::new();
             if res.inferred {
@@ -1013,7 +1098,10 @@ impl FullPipeline {
                         .filter(|d| d.class_id == 0)
                         .filter_map(|d| d.track_id.map(|t| (t, d.bbox)))
                         .collect();
-                    if let Ok(captures) = face_eng.identify_persons(&img, &persons) {
+                    let t_f = Instant::now();
+                    let f_out = face_eng.identify_persons(&img, &persons);
+                    t_face += t_f.elapsed();
+                    if let Ok(captures) = f_out {
                         for cap in captures {
                             if let Some(v) = self.person_arrivals.record(
                                 cam_id,
@@ -1336,6 +1424,35 @@ impl FullPipeline {
                 clips_saved: Vec::new(),
                 jpeg,
             });
+            if prof {
+                eprintln!(
+                    "[prof]   cam={} inferred={} dets={} total={:.1}ms face={:.1}ms jpegpick={:.1}ms trails={:.1}ms",
+                    cam_id,
+                    res.inferred,
+                    outputs.last().map(|o| o.detections.len()).unwrap_or(0),
+                    t_cam.elapsed().as_secs_f64() * 1000.0,
+                    (t_face - t_face_before).as_secs_f64() * 1000.0,
+                    t_jpeg_pick.as_secs_f64() * 1000.0,
+                    t_trails.as_secs_f64() * 1000.0,
+                );
+            }
+            t_loop += t_cam.elapsed();
+        }
+        if prof {
+            eprintln!(
+                "[prof] tick pass={} cams={} total={:.1}ms mux={:.1}ms pose={:.1} weapon={:.1} anpr={:.1} vtype={:.1} loop={:.1} (face={:.1} jpeg={:.1})",
+                self.pass_no,
+                outputs.len(),
+                t_tick.elapsed().as_secs_f64() * 1000.0,
+                t_mux.as_secs_f64() * 1000.0,
+                t_pose.as_secs_f64() * 1000.0,
+                t_weapon.as_secs_f64() * 1000.0,
+                t_anpr.as_secs_f64() * 1000.0,
+                t_vtype.as_secs_f64() * 1000.0,
+                t_loop.as_secs_f64() * 1000.0,
+                t_face.as_secs_f64() * 1000.0,
+                t_jpeg.as_secs_f64() * 1000.0,
+            );
         }
 
         // Sweep ANPR timeouts cleanly
