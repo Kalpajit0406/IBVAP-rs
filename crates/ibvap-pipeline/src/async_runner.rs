@@ -87,6 +87,12 @@ pub struct PipelineMetrics {
     pub gpu_saving_pct: f64,
     pub geofence_crossings: u64,
     pub geofence_dwelling: usize,
+    /// `{cam_id: {fence_id: is_hot}}` for every enabled fence.
+    pub geofence_active: std::collections::HashMap<i64, std::collections::BTreeMap<String, bool>>,
+    /// Today's per-direction crossing tallies (`{date, by_camera}`).
+    pub geofence_counts: serde_json::Value,
+    /// Tracks currently dwelling inside a polygon zone.
+    pub geofence_dwelling_list: Vec<serde_json::Value>,
     pub anpr_active: Vec<serde_json::Value>,
     pub anpr_confirmed: u64,
     pub anpr_enabled: bool,
@@ -146,6 +152,10 @@ impl AsyncPipelineHandle {
         let join = std::thread::Builder::new()
             .name("ibvap-pipeline".into())
             .spawn(move || {
+                // Keep ticks (and the preview JPEG encodes they spawn) from
+                // being starved by background load — see the doc comment on
+                // `raise_current_thread_priority`.
+                crate::raise_current_thread_priority();
                 let mut tick_interval = Duration::from_millis(
                     (1000.0 / pipeline.mux.skip.stream_fps.clamp(5.0, 60.0)).round() as u64,
                 );
@@ -242,6 +252,9 @@ impl AsyncPipelineHandle {
                         let anpr_total = pipeline.anpr_confirmed_total;
                         let crossings = pipeline.geofence.total_crossings;
                         let dwelling = pipeline.geofence.active_dwelling;
+                        let geo_active = pipeline.geofence_active();
+                        let geo_counts = pipeline.geofence.crossing_counts();
+                        let geo_dwelling_list = pipeline.geofence.dwelling(now_epoch_s());
                         let harvested = pipeline.harvester.harvested_total;
                         let mut m = metrics_w.lock().unwrap();
                         m.total_frames_in = stats.frames_in;
@@ -275,6 +288,9 @@ impl AsyncPipelineHandle {
                             .collect();
                         m.geofence_crossings = crossings;
                         m.geofence_dwelling = dwelling;
+                        m.geofence_active = geo_active;
+                        m.geofence_counts = geo_counts;
+                        m.geofence_dwelling_list = geo_dwelling_list;
                         m.anpr_active = anpr_recent;
                         m.anpr_confirmed = anpr_total;
                         m.anpr_enabled = sub.anpr_enabled;
