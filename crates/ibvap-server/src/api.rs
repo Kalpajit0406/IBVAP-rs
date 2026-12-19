@@ -212,6 +212,24 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
         }
     }
     let geo_count: usize = geo_fences.values().map(|v| v.len()).sum();
+    // Live per-fence hot state: `{cam_id: {fence_id: bool}}`, computed from the
+    // pipeline's geofence engine. Absent metrics (API-only mode) -> empty map.
+    let geo_active = sub
+        .pointer("/geofence/active")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let geo_active_breaches = sub
+        .pointer("/geofence/active_breaches")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let geo_counts = sub
+        .pointer("/geofence/counts")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let geo_dwelling_tracks = sub
+        .pointer("/geofence/dwelling_tracks")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let mode = g.layout["mode"].as_str().unwrap_or("grid").to_string();
     let mains: Vec<i64> = g.layout["mains"]
         .as_array()
@@ -329,8 +347,11 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
         "face_results": sub["face_results"].clone(),
         "input_mode": "all",
         "geofence": {
-            "enabled": geofence_enabled, "fences": geo_fences, "active": geo_count,
-            "crossings": geo_crossings, "dwelling": geo_dwelling
+            "enabled": geofence_enabled, "fences": geo_fences,
+            "active": geo_active, "active_fences": geo_count,
+            "active_breaches": geo_active_breaches,
+            "crossings": geo_crossings, "dwelling": geo_dwelling,
+            "counts": geo_counts, "dwelling_tracks": geo_dwelling_tracks
         },
         "learning": {
             "enabled": learning_enabled,
@@ -782,16 +803,21 @@ pub async fn post_fences(
     }
     let mut g = s.inner.lock().unwrap();
     let n = parsed.len();
+    // Build the candidate state on a copy and persist it BEFORE touching the
+    // live in-memory list: a failed write (disk full, permissions, locked
+    // file) must leave memory byte-identical to what is on disk, otherwise
+    // `/api/fences` reports fences that disappear on the next restart.
+    let mut next = g.fences.clone();
     // Preserve file-level unknown keys (e.g. "_comment") and update any top-level keys sent in body.
     if let Some(obj) = body.as_object() {
         for (k, v) in obj {
             if k != "fences" {
-                g.fences.extra.insert(k.clone(), v.clone());
+                next.extra.insert(k.clone(), v.clone());
             }
         }
     }
-    g.fences.fences = parsed.clone();
-    let text = match serde_json::to_string_pretty(&g.fences) {
+    next.fences = parsed.clone();
+    let text = match serde_json::to_string_pretty(&next) {
         Ok(t) => t,
         Err(e) => {
             return (
@@ -806,6 +832,8 @@ pub async fn post_fences(
             Json(json!({"error": format!("could not save fences: {e}")})),
         );
     }
+    g.fences = next;
+    drop(g);
     s.runtime.reload_fences(parsed);
     (StatusCode::ACCEPTED, Json(json!({"saved": n})))
 }
@@ -815,15 +843,21 @@ pub async fn delete_fence(
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     let mut g = s.inner.lock().unwrap();
-    g.fences.fences.retain(|f| f.id != id);
-    let updated_fences = g.fences.fences.clone();
-    let text = serde_json::to_string_pretty(&g.fences).unwrap_or_default();
+    // Persist first, commit to memory only after the write succeeds (see
+    // post_fences): a failed delete must not make the fence vanish from the
+    // API while it is still on disk.
+    let mut next = g.fences.clone();
+    next.fences.retain(|f| f.id != id);
+    let updated_fences = next.fences.clone();
+    let text = serde_json::to_string_pretty(&next).unwrap_or_default();
     if let Err(e) = atomic_write(&g.fences_path, &text) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": format!("could not save fences: {e}")})),
         );
     }
+    g.fences = next;
+    drop(g);
     s.runtime.reload_fences(updated_fences);
     (StatusCode::ACCEPTED, Json(json!({"deleted": id})))
 }
