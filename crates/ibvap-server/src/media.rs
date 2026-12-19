@@ -18,7 +18,8 @@ fn is_safe_jpg_name(name: &str) -> bool {
     if b.is_empty() || !b[0].is_ascii_alphanumeric() || !name.ends_with(".jpg") {
         return false;
     }
-    b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    b.iter()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 fn serve_jpeg(path: std::path::PathBuf, cache: bool) -> Response {
@@ -77,10 +78,7 @@ pub async fn face_snap_file(
     }
 }
 
-pub async fn face_gallery_thumb(
-    State(s): State<AppState>,
-    Path(name): Path<String>,
-) -> Response {
+pub async fn face_gallery_thumb(State(s): State<AppState>, Path(name): Path<String>) -> Response {
     let root = s.inner.lock().unwrap().face_thumbs.clone();
     if !is_safe_jpg_name(&name) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
@@ -90,23 +88,35 @@ pub async fn face_gallery_thumb(
 
 pub async fn learn_thumb(State(s): State<AppState>, Path(item_id): Path<String>) -> Response {
     let g = s.inner.lock().unwrap();
+    // Clients address thumbnails as `/learn/thumb/{id}.jpg` (the Flutter
+    // dashboard) or `/learn/thumb/{id}`; the stored file is always `{id}.jpg`.
+    let item_id = item_id.strip_suffix(".jpg").unwrap_or(&item_id).to_string();
     let ok = !item_id.is_empty()
         && item_id.len() <= 40
-        && item_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        && item_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if !ok {
         // Python route regex is ^[A-Za-z0-9_-]{1,40}$ — non-matches fall through to 404.
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    serve_jpeg(g.learn_pool.join("thumbs").join(format!("{item_id}.jpg")), true)
+    serve_jpeg(
+        g.learn_pool.join("thumbs").join(format!("{item_id}.jpg")),
+        true,
+    )
 }
 
 /// Latest `limit` valid JSON rows across per-camera `index.jsonl` files.
 fn results_from_dir(dir: &std::path::Path, limit: usize) -> Vec<Value> {
     let mut rows: Vec<Value> = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else { return rows };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return rows;
+    };
     for e in rd.flatten() {
         let p = e.path().join("index.jsonl");
-        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         let start = lines.len().saturating_sub(limit);
         for l in &lines[start..] {
@@ -134,9 +144,7 @@ pub async fn snapshots_list(
         .unwrap_or(30)
         .clamp(1, 200) as usize;
     let dir = s.inner.lock().unwrap().snapshots_dir.clone();
-    let only_cam = q
-        .get("cam_id")
-        .and_then(|v| v.trim().parse::<i64>().ok());
+    let only_cam = q.get("cam_id").and_then(|v| v.trim().parse::<i64>().ok());
     let mut rows = if let Some(cam) = only_cam {
         results_from_dir(&dir.join(cam.to_string()), limit)
     } else {
@@ -187,7 +195,11 @@ pub async fn face_gallery(State(s): State<AppState>) -> Json<Value> {
                     let n = it
                         .get("photos")
                         .and_then(|p| p.as_array().map(|a| a.len()))
-                        .or_else(|| it.get("n_photos").and_then(|p| p.as_u64()).map(|x| x as usize))
+                        .or_else(|| {
+                            it.get("n_photos")
+                                .and_then(|p| p.as_u64())
+                                .map(|x| x as usize)
+                        })
                         .unwrap_or(0);
                     Some(json!({
                         "id": id,
@@ -334,7 +346,8 @@ pub async fn stream_mosaic(State(s): State<AppState>) -> Response {
             .into_response();
     }
     // Decode/resize/encode off the pipeline and runtime threads.
-    let result = tokio::task::spawn_blocking(move || compose_mosaic_jpeg(&mode, &mains, &frames)).await;
+    let result =
+        tokio::task::spawn_blocking(move || compose_mosaic_jpeg(&mode, &mains, &frames)).await;
     match result {
         Ok((jpg, _dims)) => Response::builder()
             .header(header::CONTENT_TYPE, "image/jpeg")
@@ -342,7 +355,11 @@ pub async fn stream_mosaic(State(s): State<AppState>) -> Response {
             .header(header::CONTENT_LENGTH, jpg.len())
             .body(Body::from(jpg))
             .unwrap(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("mosaic encode failed: {e}")).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("mosaic encode failed: {e}"),
+        )
+            .into_response(),
     }
 }
 
@@ -426,6 +443,9 @@ mod mosaic_tests {
         let main_px = fimg.get_pixel(100, 100);
         let strip_px = fimg.get_pixel(600, 100);
         assert!(main_px[0] > 180 && main_px[2] < 90, "main red: {main_px:?}");
-        assert!(strip_px[2] > 170 && strip_px[0] < 100, "strip blue: {strip_px:?}");
+        assert!(
+            strip_px[2] > 170 && strip_px[0] < 100,
+            "strip blue: {strip_px:?}"
+        );
     }
 }

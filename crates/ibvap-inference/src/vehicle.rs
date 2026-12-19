@@ -43,9 +43,15 @@ impl VehicleTypeClassifier {
         cfg: Option<&Config>,
         preferred: Provider,
     ) -> Result<Self, InferError> {
-        let imgsz = cfg.map(|c| c.usize_path(&["vehicle_type", "imgsz"], 224) as u32).unwrap_or(224);
-        let min_conf = cfg.map(|c| c.f64_path(&["vehicle_type", "min_conf"], 0.35) as f32).unwrap_or(0.35);
-        let fallback_coco = cfg.map(|c| c.bool_path(&["vehicle_type", "fallback_coco"], true)).unwrap_or(true);
+        let imgsz = cfg
+            .map(|c| c.usize_path(&["vehicle_type", "imgsz"], 224) as u32)
+            .unwrap_or(224);
+        let min_conf = cfg
+            .map(|c| c.f64_path(&["vehicle_type", "min_conf"], 0.35) as f32)
+            .unwrap_or(0.35);
+        let fallback_coco = cfg
+            .map(|c| c.bool_path(&["vehicle_type", "fallback_coco"], true))
+            .unwrap_or(true);
 
         // Load exact checkpoint class index mapping (alphabetical ImageFolder order).
         let mut names = vec![
@@ -100,12 +106,15 @@ impl VehicleTypeClassifier {
         let sz = s as usize;
         let plane = 3 * sz * sz;
         for chunk in items.chunks(16) {
-            let n = chunk.len();
             for (idx, (_, _, crop, _)) in chunk.iter().enumerate() {
                 let (cw, ch) = crop.dimensions();
-                ResizePlan::new(cw, ch, s, s).stretch_into_nchw(crop, &mut self.tensor_buf[idx * plane..(idx + 1) * plane]);
+                ResizePlan::new(cw, ch, s, s)
+                    .stretch_into_nchw(crop, &mut self.tensor_buf[idx * plane..(idx + 1) * plane]);
             }
-            let view = ArrayView4::from_shape((n, 3, sz, sz), &self.tensor_buf[..n * plane])
+            // Constant full batch (see `fixed_batch_size`) keeps CUDA from
+            // re-planning kernels for every distinct vehicle count.
+            let nb = crate::fixed_batch_size(chunk.len(), 16);
+            let view = ArrayView4::from_shape((nb, 3, sz, sz), &self.tensor_buf[..nb * plane])
                 .map_err(|e| InferError::Ort(e.to_string()))?;
             let input = ort::value::TensorRef::from_array_view(view)
                 .map_err(|e| InferError::Ort(e.to_string()))?;
@@ -119,7 +128,9 @@ impl VehicleTypeClassifier {
             let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
             if let [b, nc] = dims.as_slice() {
                 for (idx, &(cam_id, tid, _, coco_cid)) in chunk.iter().enumerate() {
-                    if idx >= *b { break; }
+                    if idx >= *b {
+                        break;
+                    }
                     let probs = &data[idx * nc..(idx + 1) * nc];
                     let (best_i, &best_p) = probs
                         .iter()

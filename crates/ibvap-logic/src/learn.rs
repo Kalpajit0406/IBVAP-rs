@@ -70,15 +70,24 @@ impl Harvester {
 
     pub fn from_config(cfg: Option<&Config>, default_pool: &Path) -> Self {
         let root = cfg
-            .map(|c| PathBuf::from(c.str_path(&["learning", "paths", "pool"], &default_pool.to_string_lossy())))
+            .map(|c| {
+                PathBuf::from(c.str_path(
+                    &["learning", "paths", "pool"],
+                    &default_pool.to_string_lossy(),
+                ))
+            })
             .unwrap_or_else(|| default_pool.to_path_buf());
-        let enabled = cfg.map(|c| c.bool_path(&["learning", "enabled"], true)).unwrap_or(true);
+        let enabled = cfg
+            .map(|c| c.bool_path(&["learning", "enabled"], true))
+            .unwrap_or(true);
         if enabled {
             for sub in ["frames", "labels", "thumbs", "plates", "weapons"] {
                 let _ = std::fs::create_dir_all(root.join(sub));
             }
         }
-        let cls_list = cfg.map(|c| c.i64_list_path(&["learning", "harvest", "classes"])).unwrap_or_default();
+        let cls_list = cfg
+            .map(|c| c.i64_list_path(&["learning", "harvest", "classes"]))
+            .unwrap_or_default();
         let classes: HashSet<i64> = if cls_list.is_empty() {
             [0, 2, 3, 5, 7].into_iter().collect()
         } else {
@@ -87,11 +96,22 @@ impl Harvester {
         Self {
             enabled,
             root,
-            min_conf: cfg.map(|c| c.f64_path(&["learning", "harvest", "min_conf"], 0.55) as f32).unwrap_or(0.55),
-            min_track_frames: (cfg.map(|c| c.usize_path(&["learning", "harvest", "min_track_frames"], 5)).unwrap_or(5) as u32).max(1),
-            ambiguous_conf: cfg.map(|c| c.f64_path(&["learning", "harvest", "ambiguous_conf"], 0.25) as f32).unwrap_or(0.25),
-            rate_limit_s: cfg.map(|c| c.f64_path(&["learning", "harvest", "per_cam_rate_limit_s"], 3.0)).unwrap_or(3.0),
-            max_pool: cfg.map(|c| c.usize_path(&["learning", "harvest", "max_pool"], 5000)).unwrap_or(5000),
+            min_conf: cfg
+                .map(|c| c.f64_path(&["learning", "harvest", "min_conf"], 0.55) as f32)
+                .unwrap_or(0.55),
+            min_track_frames: (cfg
+                .map(|c| c.usize_path(&["learning", "harvest", "min_track_frames"], 5))
+                .unwrap_or(5) as u32)
+                .max(1),
+            ambiguous_conf: cfg
+                .map(|c| c.f64_path(&["learning", "harvest", "ambiguous_conf"], 0.25) as f32)
+                .unwrap_or(0.25),
+            rate_limit_s: cfg
+                .map(|c| c.f64_path(&["learning", "harvest", "per_cam_rate_limit_s"], 3.0))
+                .unwrap_or(3.0),
+            max_pool: cfg
+                .map(|c| c.usize_path(&["learning", "harvest", "max_pool"], 5000))
+                .unwrap_or(5000),
             classes,
             seen: HashMap::new(),
             last_grab: HashMap::new(),
@@ -124,7 +144,8 @@ impl Harvester {
                 *self.seen.entry((cam_id, tid)).or_insert(0) += 1;
             }
         }
-        self.seen.retain(|&(c, t), _| c != cam_id || live.contains(&t));
+        self.seen
+            .retain(|&(c, t), _| c != cam_id || live.contains(&t));
 
         let mut rows = String::new();
         let mut mrows = Vec::new();
@@ -170,11 +191,22 @@ impl Harvester {
         }
         self.last_grab.insert(cam_id, now_s);
         self.seq += 1;
-        let id = format!("h_{:04x}{:04x}", std::process::id() & 0xFFFF, self.seq & 0xFFFF);
-        std::fs::write(self.root.join("frames").join(format!("{id}.jpg")), jpg_bytes).ok()?;
+        let id = format!(
+            "h_{:04x}{:04x}",
+            std::process::id() & 0xFFFF,
+            self.seq & 0xFFFF
+        );
+        std::fs::write(
+            self.root.join("frames").join(format!("{id}.jpg")),
+            jpg_bytes,
+        )
+        .ok()?;
         std::fs::write(self.root.join("labels").join(format!("{id}.txt")), rows).ok()?;
         if !thumb_bytes.is_empty() {
-            let _ = std::fs::write(self.root.join("thumbs").join(format!("{id}.jpg")), thumb_bytes);
+            let _ = std::fs::write(
+                self.root.join("thumbs").join(format!("{id}.jpg")),
+                thumb_bytes,
+            );
         }
         let meta = serde_json::json!({
             "id": id,

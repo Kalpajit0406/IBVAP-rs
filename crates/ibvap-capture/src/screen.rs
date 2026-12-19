@@ -18,12 +18,7 @@ pub fn list_monitors() -> Vec<MonitorRect> {
     use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 
-    unsafe extern "system" fn cb(
-        _hmon: HMONITOR,
-        _hdc: HDC,
-        rc: *mut RECT,
-        data: LPARAM,
-    ) -> BOOL {
+    unsafe extern "system" fn cb(_hmon: HMONITOR, _hdc: HDC, rc: *mut RECT, data: LPARAM) -> BOOL {
         let out = unsafe { &mut *(data.0 as *mut Vec<MonitorRect>) };
         let r = unsafe { *rc };
         let idx = out.len();
@@ -69,7 +64,12 @@ pub fn list_monitors() -> Vec<MonitorRect> {
 }
 
 #[cfg(windows)]
-pub fn capture_region_rgb(left: i32, top: i32, width: i32, height: i32) -> Result<RgbImage, String> {
+pub fn capture_region_rgb(
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> Result<RgbImage, String> {
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -96,7 +96,17 @@ pub fn capture_region_rgb(left: i32, top: i32, width: i32, height: i32) -> Resul
             return Err("CreateCompatibleBitmap failed".into());
         }
         let old = SelectObject(hdc_mem, hbm.into());
-        let blt_ok = BitBlt(hdc_mem, 0, 0, width, height, Some(hdc_screen), left, top, SRCCOPY);
+        let blt_ok = BitBlt(
+            hdc_mem,
+            0,
+            0,
+            width,
+            height,
+            Some(hdc_screen),
+            left,
+            top,
+            SRCCOPY,
+        );
         let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -139,7 +149,12 @@ pub fn capture_region_rgb(left: i32, top: i32, width: i32, height: i32) -> Resul
 }
 
 #[cfg(not(windows))]
-pub fn capture_region_rgb(_left: i32, _top: i32, _width: i32, _height: i32) -> Result<RgbImage, String> {
+pub fn capture_region_rgb(
+    _left: i32,
+    _top: i32,
+    _width: i32,
+    _height: i32,
+) -> Result<RgbImage, String> {
     Err("screen capture requires Windows GDI on this platform".into())
 }
 
@@ -181,9 +196,9 @@ pub fn parse_screen_spec(spec: &str) -> Result<ScreenSpec, String> {
         .or_else(|| raw.strip_prefix("screen:"))
         .unwrap_or(raw)
         .parse::<usize>()
-        .map_err(|_| format!(
-            "invalid screen spec '{raw}': expected monitor:N or region:x,y,w,h"
-        ))?;
+        .map_err(|_| {
+            format!("invalid screen spec '{raw}': expected monitor:N or region:x,y,w,h")
+        })?;
     Ok(ScreenSpec {
         monitor_index: idx,
         region: None,
@@ -267,11 +282,21 @@ mod tests {
         let parsed = parse_screen_spec("region:10,20,640,360").unwrap();
         assert_eq!(parsed.region, Some((10, 20, 640, 360)));
         assert_eq!(parse_screen_spec("monitor:2").unwrap().monitor_index, 2);
-        assert!(parse_screen_spec("region:1,2,640").unwrap_err().contains("region:x,y,w,h"));
-        assert!(parse_screen_spec("region:1,2,0,360").unwrap_err().contains("positive"));
-        assert!(parse_screen_spec("region:a,b,c,d").unwrap_err().contains("not an integer"));
+        assert!(parse_screen_spec("region:1,2,640")
+            .unwrap_err()
+            .contains("region:x,y,w,h"));
+        assert!(parse_screen_spec("region:1,2,0,360")
+            .unwrap_err()
+            .contains("positive"));
+        assert!(parse_screen_spec("region:a,b,c,d")
+            .unwrap_err()
+            .contains("not an integer"));
         let src = ScreenSource::new(0, "region:bad");
-        assert!(src.parse_error.as_deref().unwrap_or("").contains("invalid screen region"));
+        assert!(src
+            .parse_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("invalid screen region"));
     }
 
     #[test]

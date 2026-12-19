@@ -87,6 +87,12 @@ pub struct PipelineMetrics {
     pub gpu_saving_pct: f64,
     pub geofence_crossings: u64,
     pub geofence_dwelling: usize,
+    /// `{cam_id: {fence_id: is_hot}}` for every enabled fence.
+    pub geofence_active: std::collections::HashMap<i64, std::collections::BTreeMap<String, bool>>,
+    /// Today's per-direction crossing tallies (`{date, by_camera}`).
+    pub geofence_counts: serde_json::Value,
+    /// Tracks currently dwelling inside a polygon zone.
+    pub geofence_dwelling_list: Vec<serde_json::Value>,
     pub anpr_active: Vec<serde_json::Value>,
     pub anpr_confirmed: u64,
     pub anpr_enabled: bool,
@@ -146,6 +152,10 @@ impl AsyncPipelineHandle {
         let join = std::thread::Builder::new()
             .name("ibvap-pipeline".into())
             .spawn(move || {
+                // Keep ticks (and the preview JPEG encodes they spawn) from
+                // being starved by background load — see the doc comment on
+                // `raise_current_thread_priority`.
+                crate::raise_current_thread_priority();
                 let mut tick_interval = Duration::from_millis(
                     (1000.0 / pipeline.mux.skip.stream_fps.clamp(5.0, 60.0)).round() as u64,
                 );
@@ -205,11 +215,13 @@ impl AsyncPipelineHandle {
                             m.active_provider = pipeline.mux.provider_name().to_string();
                             for item in &batch {
                                 m.total_events += item.events_emitted.len() as u64;
-                                let h = m.camera_health.entry(item.cam_id).or_insert_with(|| CameraHealth {
-                                    cam_id: item.cam_id,
-                                    name: format!("cam{}", item.cam_id),
-                                    kind: "stream".into(),
-                                    ..Default::default()
+                                let h = m.camera_health.entry(item.cam_id).or_insert_with(|| {
+                                    CameraHealth {
+                                        cam_id: item.cam_id,
+                                        name: format!("cam{}", item.cam_id),
+                                        kind: "stream".into(),
+                                        ..Default::default()
+                                    }
                                 });
                                 h.live = true;
                                 h.frames_in += 1;
@@ -240,6 +252,9 @@ impl AsyncPipelineHandle {
                         let anpr_total = pipeline.anpr_confirmed_total;
                         let crossings = pipeline.geofence.total_crossings;
                         let dwelling = pipeline.geofence.active_dwelling;
+                        let geo_active = pipeline.geofence_active();
+                        let geo_counts = pipeline.geofence.crossing_counts();
+                        let geo_dwelling_list = pipeline.geofence.dwelling(now_epoch_s());
                         let harvested = pipeline.harvester.harvested_total;
                         let mut m = metrics_w.lock().unwrap();
                         m.total_frames_in = stats.frames_in;
@@ -273,6 +288,9 @@ impl AsyncPipelineHandle {
                             .collect();
                         m.geofence_crossings = crossings;
                         m.geofence_dwelling = dwelling;
+                        m.geofence_active = geo_active;
+                        m.geofence_counts = geo_counts;
+                        m.geofence_dwelling_list = geo_dwelling_list;
                         m.anpr_active = anpr_recent;
                         m.anpr_confirmed = anpr_total;
                         m.anpr_enabled = sub.anpr_enabled;
@@ -344,7 +362,9 @@ impl AsyncPipelineHandle {
     }
 
     pub fn push_frame(&self, cam_id: i64, seq: u64, image: RgbImage) {
-        let _ = self.tx.try_send(PipelineCmd::PushFrame { cam_id, seq, image });
+        let _ = self
+            .tx
+            .try_send(PipelineCmd::PushFrame { cam_id, seq, image });
     }
 
     pub fn push_h264(&self, cam_id: i64, packet: H264Packet) {
@@ -392,7 +412,13 @@ fn apply_cmd(pipeline: &mut FullPipeline, cmd: PipelineCmd) -> bool {
             cfg,
             provider,
         } => {
-            if let Ok(eng) = FaceEngine::load(&det_weights, &rec_weights, &gallery_path, cfg.as_ref(), provider) {
+            if let Ok(eng) = FaceEngine::load(
+                &det_weights,
+                &rec_weights,
+                &gallery_path,
+                cfg.as_ref(),
+                provider,
+            ) {
                 pipeline.models.face = Some(eng);
             }
         }
@@ -410,9 +436,7 @@ fn apply_cmd(pipeline: &mut FullPipeline, cmd: PipelineCmd) -> bool {
                         .and_then(|s| s.to_str())
                         .unwrap_or("detector")
                         .to_string();
-                    let name = label
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(fallback);
+                    let name = label.filter(|s| !s.trim().is_empty()).unwrap_or(fallback);
                     let thermal = ibvap_inference::is_thermal_name(&name)
                         || ibvap_inference::is_thermal_name(&weights.to_string_lossy());
                     pipeline.mux.swap_detector(det);
@@ -476,9 +500,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let det = Detector::load_batch_with_fallback(&model_path, 1, Provider::Cpu).ok()?;
-        let store = Arc::new(
-            EventStore::open(&tmp.join("events.db").to_string_lossy(), None).unwrap(),
-        );
+        let store =
+            Arc::new(EventStore::open(&tmp.join("events.db").to_string_lossy(), None).unwrap());
         let ev = Arc::new(Mutex::new(EvidenceChain::new(tmp.join("evidence.jsonl"))));
         let wl = WatchlistStore::open(tmp.join("watchlists.json"));
         let pipe = FullPipeline::new(

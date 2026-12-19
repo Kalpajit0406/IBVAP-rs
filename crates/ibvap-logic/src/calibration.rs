@@ -84,10 +84,21 @@ impl Default for Calibrator {
 
 impl Calibrator {
     pub fn from_config(cfg: Option<&Config>, now_s: f64) -> Self {
-        let f = |k: &str, d: f64| cfg.map(|c| c.f64_path(&["learning", "calibration", k], d)).unwrap_or(d);
-        let u = |k: &str, d: usize| cfg.map(|c| c.usize_path(&["learning", "calibration", k], d)).unwrap_or(d);
-        let b = |k: &str, d: bool| cfg.map(|c| c.bool_path(&["learning", "calibration", k], d)).unwrap_or(d);
-        let grid = cfg.map(|c| c.i64_list_path(&["learning", "calibration", "grid"])).unwrap_or_default();
+        let f = |k: &str, d: f64| {
+            cfg.map(|c| c.f64_path(&["learning", "calibration", k], d))
+                .unwrap_or(d)
+        };
+        let u = |k: &str, d: usize| {
+            cfg.map(|c| c.usize_path(&["learning", "calibration", k], d))
+                .unwrap_or(d)
+        };
+        let b = |k: &str, d: bool| {
+            cfg.map(|c| c.bool_path(&["learning", "calibration", k], d))
+                .unwrap_or(d)
+        };
+        let grid = cfg
+            .map(|c| c.i64_list_path(&["learning", "calibration", "grid"]))
+            .unwrap_or_default();
         let gw = grid.first().copied().unwrap_or(32).max(4) as usize;
         let gh = grid.get(1).copied().unwrap_or(18).max(4) as usize;
         Self {
@@ -120,7 +131,10 @@ impl Calibrator {
         let promote = self.promote_after;
         let mut live = HashSet::new();
         {
-            let st = self.cams.entry(cam_id).or_insert_with(|| CamState::new(gw, gh));
+            let st = self
+                .cams
+                .entry(cam_id)
+                .or_insert_with(|| CamState::new(gw, gh));
             for d in dets {
                 let Some(tid) = d.track_id else { continue };
                 live.insert(tid);
@@ -133,7 +147,8 @@ impl Calibrator {
                 let mc = st.maxconf.entry(tid).or_insert(0.0);
                 *mc = (*mc).max(d.conf);
                 st.cls.insert(tid, d.class_id);
-                let area = ((d.bbox[2] - d.bbox[0]).max(0.0) * (d.bbox[3] - d.bbox[1]).max(0.0)) as f64
+                let area = ((d.bbox[2] - d.bbox[0]).max(0.0) * (d.bbox[3] - d.bbox[1]).max(0.0))
+                    as f64
                     / ((w.max(1.0) * h.max(1.0)) as f64);
                 let q = st.areas.entry(d.class_id).or_default();
                 if q.len() >= 200 {
@@ -142,7 +157,12 @@ impl Calibrator {
                 q.push_back(area);
             }
 
-            let vanished: Vec<i64> = st.passes.keys().copied().filter(|t| !live.contains(t)).collect();
+            let vanished: Vec<i64> = st
+                .passes
+                .keys()
+                .copied()
+                .filter(|t| !live.contains(t))
+                .collect();
             for tid in vanished {
                 let n = st.passes.remove(&tid).unwrap_or(0);
                 let gp = st.gpoint.remove(&tid);
@@ -189,7 +209,8 @@ impl Calibrator {
                     }
                     let p_rej = rej_above / rej_tot.max(1.0);
                     let p_acc = acc_low / acc_tot.max(1.0);
-                    let desired = (max_tighten * p_rej - headroom * p_acc).clamp(-headroom, max_tighten);
+                    let desired =
+                        (max_tighten * p_rej - headroom * p_acc).clamp(-headroom, max_tighten);
                     st.person_delta = (1.0 - alpha) * st.person_delta + alpha * desired;
                     st.vehicle_delta = (1.0 - alpha) * st.vehicle_delta + alpha * desired;
                 }
@@ -198,7 +219,9 @@ impl Calibrator {
     }
 
     pub fn person_floor(&self, cam_id: i64, base: f32) -> f32 {
-        let Some(st) = self.cams.get(&cam_id) else { return base };
+        let Some(st) = self.cams.get(&cam_id) else {
+            return base;
+        };
         if !self.enabled || (!st.manual && st.n_obs < self.min_obs) {
             return base;
         }
@@ -206,7 +229,9 @@ impl Calibrator {
     }
 
     pub fn vehicle_floor(&self, cam_id: i64, base: f32) -> f32 {
-        let Some(st) = self.cams.get(&cam_id) else { return base };
+        let Some(st) = self.cams.get(&cam_id) else {
+            return base;
+        };
         if !self.enabled || (!st.manual && st.n_obs < self.min_obs) {
             return base;
         }
@@ -214,7 +239,9 @@ impl Calibrator {
     }
 
     pub fn is_suppressed(&self, cam_id: i64, gp: [f64; 2]) -> bool {
-        let Some(st) = self.cams.get(&cam_id) else { return false };
+        let Some(st) = self.cams.get(&cam_id) else {
+            return false;
+        };
         if !self.enabled || st.suppress.is_empty() || (!st.manual && st.n_obs < self.min_obs) {
             return false;
         }
@@ -229,25 +256,41 @@ impl Calibrator {
         self.last_decay = now_s;
         let f = self.decay_per_day.powf(days);
         for st in self.cams.values_mut() {
-            for v in &mut st.grid_die { *v *= f; }
-            for v in &mut st.acc { *v *= f; }
-            for v in &mut st.rej { *v *= f; }
+            for v in &mut st.grid_die {
+                *v *= f;
+            }
+            for v in &mut st.acc {
+                *v *= f;
+            }
+            for v in &mut st.rej {
+                *v *= f;
+            }
             let gw = self.gw;
             let thr = self.promote_after * 0.6;
             st.suppress.retain(|&(c, r)| st.grid_die[r * gw + c] >= thr);
         }
     }
 
-    pub fn apply_action(&mut self, action: &str, cam_id: Option<i64>, person_delta: Option<f64>, vehicle_delta: Option<f64>) {
+    pub fn apply_action(
+        &mut self,
+        action: &str,
+        cam_id: Option<i64>,
+        person_delta: Option<f64>,
+        vehicle_delta: Option<f64>,
+    ) {
         let targets: Vec<i64> = match cam_id {
             Some(c) => {
-                self.cams.entry(c).or_insert_with(|| CamState::new(self.gw, self.gh));
+                self.cams
+                    .entry(c)
+                    .or_insert_with(|| CamState::new(self.gw, self.gh));
                 vec![c]
             }
             None => self.cams.keys().copied().collect(),
         };
         for cid in targets {
-            let Some(st) = self.cams.get_mut(&cid) else { continue };
+            let Some(st) = self.cams.get_mut(&cid) else {
+                continue;
+            };
             match action {
                 "reset" => *st = CamState::new(self.gw, self.gh),
                 "freeze" => st.frozen = true,
@@ -335,10 +378,21 @@ impl Calibrator {
         let gw = self.gw;
         let gh = self.gh;
         for (cid_s, d) in cams {
-            let Ok(cid) = cid_s.trim().parse::<i64>() else { continue };
-            let st = self.cams.entry(cid).or_insert_with(|| CamState::new(gw, gh));
-            st.person_delta = d.get("person_delta").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            st.vehicle_delta = d.get("vehicle_delta").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let Ok(cid) = cid_s.trim().parse::<i64>() else {
+                continue;
+            };
+            let st = self
+                .cams
+                .entry(cid)
+                .or_insert_with(|| CamState::new(gw, gh));
+            st.person_delta = d
+                .get("person_delta")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            st.vehicle_delta = d
+                .get("vehicle_delta")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
             st.frozen = d.get("frozen").and_then(|v| v.as_bool()).unwrap_or(false);
             st.manual = d.get("manual").and_then(|v| v.as_bool()).unwrap_or(false);
             st.n_obs = d.get("n_obs").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -368,7 +422,10 @@ impl Calibrator {
         let mut tmp = path.as_os_str().to_os_string();
         tmp.push(".tmp");
         let tmp = std::path::PathBuf::from(tmp);
-        std::fs::write(&tmp, serde_json::to_string_pretty(&self.snapshot(now_s)).unwrap_or_default())?;
+        std::fs::write(
+            &tmp,
+            serde_json::to_string_pretty(&self.snapshot(now_s)).unwrap_or_default(),
+        )?;
         std::fs::rename(&tmp, path)
     }
 }

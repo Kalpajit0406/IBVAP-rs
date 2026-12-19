@@ -127,7 +127,9 @@ impl AnprEngine {
         cfg: Option<&Config>,
         preferred: Provider,
     ) -> Result<Self, InferError> {
-        let plate_imgsz = cfg.map(|c| c.usize_path(&["anpr", "plate_imgsz"], 320) as u32).unwrap_or(320);
+        let plate_imgsz = cfg
+            .map(|c| c.usize_path(&["anpr", "plate_imgsz"], 320) as u32)
+            .unwrap_or(320);
         let ocr_cfg: PlateOcrConfig = std::fs::read_to_string(ocr_cfg_path)
             .ok()
             .and_then(|t| serde_yaml::from_str(&t).ok())
@@ -144,9 +146,22 @@ impl AnprEngine {
             build_ort_session_with_fallback(ocr_weights, ocr_pref, 8, ocr_cfg.img_width)?;
 
         let alphabet: Vec<char> = ocr_cfg.alphabet.chars().collect();
-        let pad_idx = alphabet.iter().position(|&c| c == ocr_cfg.pad_char).unwrap_or(alphabet.len().saturating_sub(1));
-        let letter_indices: Vec<usize> = alphabet.iter().enumerate().filter(|(_, c)| c.is_ascii_alphabetic()).map(|(i, _)| i).collect();
-        let digit_indices: Vec<usize> = alphabet.iter().enumerate().filter(|(_, c)| c.is_ascii_digit()).map(|(i, _)| i).collect();
+        let pad_idx = alphabet
+            .iter()
+            .position(|&c| c == ocr_cfg.pad_char)
+            .unwrap_or(alphabet.len().saturating_sub(1));
+        let letter_indices: Vec<usize> = alphabet
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.is_ascii_alphabetic())
+            .map(|(i, _)| i)
+            .collect();
+        let digit_indices: Vec<usize> = alphabet
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.is_ascii_digit())
+            .map(|(i, _)| i)
+            .collect();
         let state_pairs: Vec<(usize, usize)> = IN_STATES
             .iter()
             .filter_map(|st| {
@@ -159,12 +174,17 @@ impl AnprEngine {
             })
             .collect();
 
-        let confirm_reads = cfg.map(|c| c.usize_path(&["anpr", "confirm_min_reads"], 2)).unwrap_or(2).max(1);
+        let confirm_reads = cfg
+            .map(|c| c.usize_path(&["anpr", "confirm_min_reads"], 2))
+            .unwrap_or(2)
+            .max(1);
         let stop_after_reads = cfg
             .map(|c| c.usize_path(&["anpr", "stop_after_confirmed_reads"], 3))
             .unwrap_or(3)
             .max(confirm_reads);
-        let ocr_color = cfg.map(|c| c.str_path(&["anpr", "ocr_color"], "bgr")).unwrap_or_else(|| "bgr".into());
+        let ocr_color = cfg
+            .map(|c| c.str_path(&["anpr", "ocr_color"], "bgr"))
+            .unwrap_or_else(|| "bgr".into());
         let plane = 3 * plate_imgsz as usize * plate_imgsz as usize;
 
         Ok(Self {
@@ -178,28 +198,68 @@ impl AnprEngine {
             letter_indices,
             digit_indices,
             state_pairs,
-            region: cfg.map(|c| c.str_path(&["anpr", "region"], "IN")).unwrap_or_else(|| "IN".into()).to_uppercase(),
-            yolo_conf: cfg.map(|c| c.f64_path(&["anpr", "yolo_conf"], 0.15) as f32).unwrap_or(0.15),
-            ocr_min_conf: cfg.map(|c| c.f64_path(&["anpr", "ocr_min_conf"], 0.20) as f32).unwrap_or(0.20),
-            min_plate_area: cfg.map(|c| c.f64_path(&["anpr", "min_plate_area"], 300.0) as f32).unwrap_or(300.0),
-            min_plate_width: cfg.map(|c| c.f64_path(&["anpr", "min_plate_width"], 28.0) as f32).unwrap_or(28.0),
-            detect_every: cfg.map(|c| c.usize_path(&["anpr", "plate_detect_every"], 1) as u64).unwrap_or(1).max(1),
-            cooldown_s: cfg.map(|c| c.f64_path(&["anpr", "cooldown_s"], 8.0)).unwrap_or(8.0),
+            region: cfg
+                .map(|c| c.str_path(&["anpr", "region"], "IN"))
+                .unwrap_or_else(|| "IN".into())
+                .to_uppercase(),
+            yolo_conf: cfg
+                .map(|c| c.f64_path(&["anpr", "yolo_conf"], 0.15) as f32)
+                .unwrap_or(0.15),
+            ocr_min_conf: cfg
+                .map(|c| c.f64_path(&["anpr", "ocr_min_conf"], 0.20) as f32)
+                .unwrap_or(0.20),
+            min_plate_area: cfg
+                .map(|c| c.f64_path(&["anpr", "min_plate_area"], 300.0) as f32)
+                .unwrap_or(300.0),
+            min_plate_width: cfg
+                .map(|c| c.f64_path(&["anpr", "min_plate_width"], 28.0) as f32)
+                .unwrap_or(28.0),
+            detect_every: cfg
+                .map(|c| c.usize_path(&["anpr", "plate_detect_every"], 1) as u64)
+                .unwrap_or(1)
+                .max(1),
+            cooldown_s: cfg
+                .map(|c| c.f64_path(&["anpr", "cooldown_s"], 8.0))
+                .unwrap_or(8.0),
             plate_imgsz,
-            max_boxes: cfg.map(|c| c.usize_path(&["anpr", "max_plates_per_vehicle"], 2)).unwrap_or(2).max(1),
-            plate_pad_x: cfg.map(|c| c.f64_path(&["anpr", "plate_pad_x"], 0.10) as f32).unwrap_or(0.10),
-            plate_pad_y: cfg.map(|c| c.f64_path(&["anpr", "plate_pad_y"], 0.08) as f32).unwrap_or(0.08),
-            read_min_conf: cfg.map(|c| c.f64_path(&["anpr", "read_min_conf"], 0.45) as f32).unwrap_or(0.45),
-            confirm_conf: cfg.map(|c| c.f64_path(&["anpr", "confirm_min_conf"], 0.50) as f32).unwrap_or(0.50),
-            confirm_share: cfg.map(|c| c.f64_path(&["anpr", "confirm_min_share"], 0.50) as f32).unwrap_or(0.50),
-            drop_max: cfg.map(|c| c.f64_path(&["anpr", "edge_drop_max_conf"], 0.60) as f32).unwrap_or(0.60),
-            dup_window: cfg.map(|c| c.f64_path(&["anpr", "near_duplicate_window_s"], 30.0)).unwrap_or(30.0),
-            two_line_ratio: cfg.map(|c| c.f64_path(&["anpr", "two_line_ratio"], 0.42) as f32).unwrap_or(0.42),
+            max_boxes: cfg
+                .map(|c| c.usize_path(&["anpr", "max_plates_per_vehicle"], 2))
+                .unwrap_or(2)
+                .max(1),
+            plate_pad_x: cfg
+                .map(|c| c.f64_path(&["anpr", "plate_pad_x"], 0.10) as f32)
+                .unwrap_or(0.10),
+            plate_pad_y: cfg
+                .map(|c| c.f64_path(&["anpr", "plate_pad_y"], 0.08) as f32)
+                .unwrap_or(0.08),
+            read_min_conf: cfg
+                .map(|c| c.f64_path(&["anpr", "read_min_conf"], 0.45) as f32)
+                .unwrap_or(0.45),
+            confirm_conf: cfg
+                .map(|c| c.f64_path(&["anpr", "confirm_min_conf"], 0.50) as f32)
+                .unwrap_or(0.50),
+            confirm_share: cfg
+                .map(|c| c.f64_path(&["anpr", "confirm_min_share"], 0.50) as f32)
+                .unwrap_or(0.50),
+            drop_max: cfg
+                .map(|c| c.f64_path(&["anpr", "edge_drop_max_conf"], 0.60) as f32)
+                .unwrap_or(0.60),
+            dup_window: cfg
+                .map(|c| c.f64_path(&["anpr", "near_duplicate_window_s"], 30.0))
+                .unwrap_or(30.0),
+            two_line_ratio: cfg
+                .map(|c| c.f64_path(&["anpr", "two_line_ratio"], 0.42) as f32)
+                .unwrap_or(0.42),
             ocr_bgr: ocr_color.eq_ignore_ascii_case("bgr"),
             confirm_reads,
-            single_read_conf: cfg.map(|c| c.f64_path(&["anpr", "single_read_min_char_conf"], 0.97) as f32).unwrap_or(0.97),
+            single_read_conf: cfg
+                .map(|c| c.f64_path(&["anpr", "single_read_min_char_conf"], 0.97) as f32)
+                .unwrap_or(0.97),
             stop_after_reads,
-            vote_max: cfg.map(|c| c.usize_path(&["anpr", "vote_max_reads"], 12)).unwrap_or(12).max(3),
+            vote_max: cfg
+                .map(|c| c.usize_path(&["anpr", "vote_max_reads"], 12))
+                .unwrap_or(12)
+                .max(3),
             provider: actual,
             det_buf: vec![114.0 / 255.0; 16 * plane],
             det_plans: HashMap::new(),
@@ -214,7 +274,9 @@ impl AnprEngine {
 
     pub fn is_settled(&self, cam_id: i64, track_id: i64, now_s: f64) -> bool {
         if let Some(r) = self.plates.get(&(cam_id, track_id)) {
-            return r.confirmed && r.reads >= self.stop_after_reads && (now_s - r.ts) < self.cooldown_s;
+            return r.confirmed
+                && r.reads >= self.stop_after_reads
+                && (now_s - r.ts) < self.cooldown_s;
         }
         false
     }
@@ -223,7 +285,12 @@ impl AnprEngine {
         self.plates.get(&(cam_id, track_id))
     }
 
-    pub fn readings_for_cam(&self, cam_id: i64, max_age_s: f64, now_s: f64) -> HashMap<i64, PlateReading> {
+    pub fn readings_for_cam(
+        &self,
+        cam_id: i64,
+        max_age_s: f64,
+        now_s: f64,
+    ) -> HashMap<i64, PlateReading> {
         self.plates
             .iter()
             .filter(|(&(c, _), r)| c == cam_id && (now_s - r.ts) <= max_age_s)
@@ -295,10 +362,19 @@ impl AnprEngine {
                     })
                     .clone();
                 let (ox, oy) = (lb.pad_x.round() as u32, lb.pad_y.round() as u32);
-                plan.letterbox_into(crop, imgsz, ox, oy, &mut self.det_buf[idx * plane..(idx + 1) * plane]);
+                plan.letterbox_into(
+                    crop,
+                    imgsz,
+                    ox,
+                    oy,
+                    &mut self.det_buf[idx * plane..(idx + 1) * plane],
+                );
                 lbs.push((lb, w, h));
             }
-            let view = ArrayView4::from_shape((n, 3, sz, sz), &self.det_buf[..n * plane])
+            // Constant full batch (see `fixed_batch_size`) keeps CUDA from
+            // re-planning kernels for every distinct vehicle count.
+            let nb = crate::fixed_batch_size(n, 16);
+            let view = ArrayView4::from_shape((nb, 3, sz, sz), &self.det_buf[..nb * plane])
                 .map_err(|e| InferError::Ort(e.to_string()))?;
             let input = ort::value::TensorRef::from_array_view(view)
                 .map_err(|e| InferError::Ort(e.to_string()))?;
@@ -313,17 +389,21 @@ impl AnprEngine {
 
             if let [b, k, 6] = dims.as_slice() {
                 for (idx, &(cam_id, tid, frame, ox, oy, _)) in chunk.iter().enumerate() {
-                    if idx >= *b { break; }
+                    if idx >= *b {
+                        break;
+                    }
                     let (lb, cw, ch) = lbs[idx];
                     let slice = &data[idx * k * 6..(idx + 1) * k * 6];
                     let mut boxes: Vec<(f32, [f32; 4])> = Vec::new();
                     for r in 0..*k {
                         let row = &slice[r * 6..(r + 1) * 6];
                         if row[4] >= self.yolo_conf {
-                            boxes.push((row[4], lb.unmap([row[0], row[1], row[2], row[3]], cw, ch)));
+                            boxes
+                                .push((row[4], lb.unmap([row[0], row[1], row[2], row[3]], cw, ch)));
                         }
                     }
-                    boxes.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                    boxes
+                        .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
                     let (fw, fh) = frame.dimensions();
                     let mut taken = 0usize;
                     for (_, bb) in boxes {
@@ -376,13 +456,21 @@ impl AnprEngine {
         let n = imgs.len();
         let h = self.ocr_cfg.img_height;
         let w = self.ocr_cfg.img_width;
-        let mut buf = vec![0u8; n * h as usize * w as usize * 3];
+        // 1 or 3 line crops per plate (full + top/bottom halves for split
+        // plates); pad to the fixed batch so the OCR session sees one shape.
+        let nb = crate::fixed_batch_size(n, 3);
+        let mut buf = vec![0u8; nb * h as usize * w as usize * 3];
         for (idx, img) in imgs.iter().enumerate() {
             let (iw, ih) = img.dimensions();
             let resized = ResizePlan::new(iw, ih, w, h).resize_rgb(img);
             let dst = &mut buf[idx * (h * w * 3) as usize..(idx + 1) * (h * w * 3) as usize];
             if self.ocr_bgr {
-                for (d, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(resized.as_raw().as_chunks::<3>().0.iter()) {
+                for (d, s) in dst
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(resized.as_raw().as_chunks::<3>().0.iter())
+                {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
@@ -391,7 +479,7 @@ impl AnprEngine {
                 dst.copy_from_slice(resized.as_raw());
             }
         }
-        let view = ArrayView4::from_shape((n, h as usize, w as usize, 3), &buf)
+        let view = ArrayView4::from_shape((nb, h as usize, w as usize, 3), &buf)
             .map_err(|e| InferError::Ort(e.to_string()))?;
         let input = ort::value::TensorRef::from_array_view(view)
             .map_err(|e| InferError::Ort(e.to_string()))?;
@@ -405,7 +493,10 @@ impl AnprEngine {
         let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
         let (slots, alpha_len) = match dims.as_slice() {
             [_, s, a] => (*s, *a),
-            [_, flat] => (self.ocr_cfg.max_plate_slots, flat / self.ocr_cfg.max_plate_slots.max(1)),
+            [_, flat] => (
+                self.ocr_cfg.max_plate_slots,
+                flat / self.ocr_cfg.max_plate_slots.max(1),
+            ),
             other => return Err(InferError::Shape(other.to_vec())),
         };
         let mut out = Vec::with_capacity(n);
@@ -415,14 +506,15 @@ impl AnprEngine {
                 let row = &data[(i * slots + s) * alpha_len..(i * slots + s + 1) * alpha_len];
                 // Normalize with softmax if logits rather than probabilities.
                 let sum: f32 = row.iter().sum();
-                let mut probs: Vec<f32> = if row.iter().any(|&v| v < 0.0) || (sum - 1.0).abs() > 0.05 {
-                    let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let exps: Vec<f32> = row.iter().map(|&v| (v - mx).exp()).collect();
-                    let ssum: f32 = exps.iter().sum();
-                    exps.into_iter().map(|v| v / ssum.max(1e-9)).collect()
-                } else {
-                    row.to_vec()
-                };
+                let mut probs: Vec<f32> =
+                    if row.iter().any(|&v| v < 0.0) || (sum - 1.0).abs() > 0.05 {
+                        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let exps: Vec<f32> = row.iter().map(|&v| (v - mx).exp()).collect();
+                        let ssum: f32 = exps.iter().sum();
+                        exps.into_iter().map(|v| v / ssum.max(1e-9)).collect()
+                    } else {
+                        row.to_vec()
+                    };
                 let argmax = probs
                     .iter()
                     .enumerate()
@@ -458,7 +550,12 @@ impl AnprEngine {
         for rto in [1usize, 2] {
             for series in 0..=3usize {
                 if 2 + rto + series + 4 == n {
-                    pats.push(format!("SS{}{}{}", "D".repeat(rto), "A".repeat(series), "DDDD"));
+                    pats.push(format!(
+                        "SS{}{}{}",
+                        "D".repeat(rto),
+                        "A".repeat(series),
+                        "DDDD"
+                    ));
                 }
             }
         }
@@ -490,7 +587,8 @@ impl AnprEngine {
             if !(4..=10).contains(&text.len()) || !has_alpha || !has_digit || text.contains('_') {
                 return None;
             }
-            let geo = (probs.iter().map(|&p| (p as f64).ln()).sum::<f64>() / probs.len() as f64).exp() as f32;
+            let geo = (probs.iter().map(|&p| (p as f64).ln()).sum::<f64>() / probs.len() as f64)
+                .exp() as f32;
             let mn = probs.iter().copied().fold(f32::MAX, f32::min);
             return Some(DecodedPlate {
                 text,
@@ -540,19 +638,34 @@ impl AnprEngine {
                         b'A' => *self
                             .letter_indices
                             .iter()
-                            .max_by(|&&x, &&y| col[x].partial_cmp(&col[y]).unwrap_or(std::cmp::Ordering::Equal))
+                            .max_by(|&&x, &&y| {
+                                col[x]
+                                    .partial_cmp(&col[y])
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
                             .unwrap_or(&0),
                         b'D' => *self
                             .digit_indices
                             .iter()
-                            .max_by(|&&x, &&y| col[x].partial_cmp(&col[y]).unwrap_or(std::cmp::Ordering::Equal))
+                            .max_by(|&&x, &&y| {
+                                col[x]
+                                    .partial_cmp(&col[y])
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
                             .unwrap_or(&0),
-                        lit => self.alphabet.iter().position(|&c| c == lit as char).unwrap_or(0),
+                        lit => self
+                            .alphabet
+                            .iter()
+                            .position(|&c| c == lit as char)
+                            .unwrap_or(0),
                     };
                     chars.push(self.alphabet[k]);
                     probs.push(col[k]);
                 }
-                let geo = (probs.iter().map(|&p| (p.max(1e-6) as f64).ln()).sum::<f64>()
+                let geo = (probs
+                    .iter()
+                    .map(|&p| (p.max(1e-6) as f64).ln())
+                    .sum::<f64>()
                     / probs.len() as f64)
                     .exp() as f32
                     * penalty;
@@ -582,7 +695,11 @@ impl AnprEngine {
         }
         let target_len = by_len
             .into_iter()
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)))
+            .max_by(|a, b| {
+                a.1.partial_cmp(&b.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.cmp(&b.0))
+            })
             .map(|(l, _)| l)?;
         if target_len == 0 {
             return None;
@@ -653,9 +770,11 @@ impl AnprEngine {
                 candidates.push(d);
             }
         }
-        let best = candidates
-            .into_iter()
-            .max_by(|a, b| a.geo_conf.partial_cmp(&b.geo_conf).unwrap_or(std::cmp::Ordering::Equal));
+        let best = candidates.into_iter().max_by(|a, b| {
+            a.geo_conf
+                .partial_cmp(&b.geo_conf)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let Some(best) = best else {
             return Ok(None);
         };
@@ -702,7 +821,9 @@ impl AnprEngine {
         };
         let update = match self.plates.get(&key) {
             None => true,
-            Some(prev) => !prev.confirmed || (confirmed && support >= prev.reads) || (now_s - prev.ts > 4.0),
+            Some(prev) => {
+                !prev.confirmed || (confirmed && support >= prev.reads) || (now_s - prev.ts > 4.0)
+            }
         };
         if update {
             self.plates.insert(key, pr.clone());

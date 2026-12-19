@@ -100,7 +100,14 @@ impl ResizePlan {
 
     /// Letterbox-resize `img` directly into a pre-filled NCHW f32 plane set
     /// (3*sz*sz, pad already filled with `114.0/255.0`).
-    pub fn letterbox_into(&self, img: &image::RgbImage, size: u32, ox: u32, oy: u32, out: &mut [f32]) {
+    pub fn letterbox_into(
+        &self,
+        img: &image::RgbImage,
+        size: u32,
+        ox: u32,
+        oy: u32,
+        out: &mut [f32],
+    ) {
         let raw = img.as_raw();
         let sz = size as usize;
         let plane_sz = sz * sz;
@@ -257,11 +264,19 @@ pub fn decode(
                     class_id: best_cls,
                     label: label_for(best_cls),
                     conf: best_conf,
-                    bbox: lb.unmap([cx - bw / 2., cy - bh / 2., cx + bw / 2., cy + bh / 2.], src_w, src_h),
+                    bbox: lb.unmap(
+                        [cx - bw / 2., cy - bh / 2., cx + bw / 2., cy + bh / 2.],
+                        src_w,
+                        src_h,
+                    ),
                     track_id: None,
                 });
             }
-            out.sort_by(|a, b| b.conf.partial_cmp(&a.conf).unwrap_or(std::cmp::Ordering::Equal));
+            out.sort_by(|a, b| {
+                b.conf
+                    .partial_cmp(&a.conf)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
             let mut kept: Vec<Detection> = vec![];
             for d in out {
                 if kept.iter().all(|k| ibvap_core::iou(k.bbox, d.bbox) < 0.5) {
@@ -272,7 +287,11 @@ pub fn decode(
         }
         other => return Err(InferError::Shape(other.to_vec())),
     }
-    out.sort_by(|a, b| b.conf.partial_cmp(&a.conf).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| {
+        b.conf
+            .partial_cmp(&a.conf)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     out.truncate(300);
     Ok(out)
 }
@@ -333,6 +352,26 @@ fn shared_ort_env() -> Result<ort::environment::Environment, InferError> {
     }
 }
 
+/// Batch size the secondary models run their sessions at, whatever the number
+/// of crops on screen.
+///
+/// The secondary models (pose, weapon, ANPR detector, vehicle classifier, OCR)
+/// take a variable number of crops per pass — one per person or vehicle on
+/// screen. ONNX Runtime's CUDA execution provider benchmarks cuDNN kernels
+/// with an EXHAUSTIVE search whenever it sees an input shape other than the
+/// one it ran last (measured on the pose model: ~140 ms for every call whose
+/// batch size differed from the previous call, ~8 ms when the batch size was
+/// unchanged, even for shapes seen earlier in the same session). Under six
+/// cameras the person/vehicle count changes every pass, so each secondary
+/// call became a ~1 second stall inside the shared pipeline tick. Every call
+/// therefore pads its input to the model's full fixed batch (`cap`) and
+/// ignores the padded rows on output: the shape never changes after the first
+/// call. `n` is accepted for call-site readability and clamping.
+pub fn fixed_batch_size(n: usize, cap: usize) -> usize {
+    let _ = n;
+    cap.max(1)
+}
+
 /// Build an ORT session for any model (`path`) with the requested execution provider.
 #[allow(unused_variables)]
 pub fn build_ort_session(
@@ -343,7 +382,8 @@ pub fn build_ort_session(
 ) -> Result<(ort::environment::Environment, ort::session::Session), InferError> {
     let env = shared_ort_env()?;
     #[allow(unused_mut)]
-    let mut builder = ort::session::Session::builder(&env).map_err(|e| InferError::Ort(e.to_string()))?;
+    let mut builder =
+        ort::session::Session::builder(&env).map_err(|e| InferError::Ort(e.to_string()))?;
     match provider {
         Provider::Cpu => {}
         Provider::Cuda => {
@@ -361,7 +401,8 @@ pub fn build_ort_session(
         Provider::TensorRt => {
             #[cfg(feature = "tensorrt")]
             {
-                let cache = std::env::var("IBVAP_TRT_CACHE").unwrap_or_else(|_| "trt-cache".to_string());
+                let cache =
+                    std::env::var("IBVAP_TRT_CACHE").unwrap_or_else(|_| "trt-cache".to_string());
                 let _ = std::fs::create_dir_all(&cache);
                 builder = builder
                     .with_execution_providers([
@@ -379,9 +420,15 @@ pub fn build_ort_session(
                             )
                             .with_detailed_build_log(std::env::var("IBVAP_TRT_BUILD_LOG").is_ok())
                             .with_profile_min_shapes(format!("images:1x3x{trt_imgsz}x{trt_imgsz}"))
-                            .with_profile_opt_shapes(format!("images:{trt_batch}x3x{trt_imgsz}x{trt_imgsz}"))
-                            .with_profile_max_shapes(format!("images:{trt_imgsz}x{trt_imgsz}")
-                                .replace(&format!("{trt_imgsz}x{trt_imgsz}"), &format!("{trt_batch}x3x{trt_imgsz}x{trt_imgsz}")))
+                            .with_profile_opt_shapes(format!(
+                                "images:{trt_batch}x3x{trt_imgsz}x{trt_imgsz}"
+                            ))
+                            .with_profile_max_shapes(
+                                format!("images:{trt_imgsz}x{trt_imgsz}").replace(
+                                    &format!("{trt_imgsz}x{trt_imgsz}"),
+                                    &format!("{trt_batch}x3x{trt_imgsz}x{trt_imgsz}"),
+                                ),
+                            )
                             .build()
                             .error_on_failure(),
                         #[cfg(feature = "cuda")]
@@ -408,7 +455,14 @@ pub fn build_ort_session_with_fallback(
     preferred: Provider,
     trt_batch: usize,
     trt_imgsz: u32,
-) -> Result<(ort::environment::Environment, ort::session::Session, Provider), InferError> {
+) -> Result<
+    (
+        ort::environment::Environment,
+        ort::session::Session,
+        Provider,
+    ),
+    InferError,
+> {
     let order = match preferred {
         Provider::TensorRt => vec![Provider::TensorRt, Provider::Cuda, Provider::Cpu],
         Provider::Cuda => vec![Provider::Cuda, Provider::Cpu],
@@ -458,7 +512,13 @@ impl Detector {
         provider: Provider,
     ) -> Result<Self, InferError> {
         let (env, session) = build_ort_session(path, provider, batch, 640)?;
-        Ok(Self::from_session(env, session, batch, provider, Some(path.to_path_buf())))
+        Ok(Self::from_session(
+            env,
+            session,
+            batch,
+            provider,
+            Some(path.to_path_buf()),
+        ))
     }
 
     pub fn load_batch_with_fallback(
@@ -467,7 +527,13 @@ impl Detector {
         preferred: Provider,
     ) -> Result<Self, InferError> {
         let (env, session, actual) = build_ort_session_with_fallback(path, preferred, batch, 640)?;
-        Ok(Self::from_session(env, session, batch, actual, Some(path.to_path_buf())))
+        Ok(Self::from_session(
+            env,
+            session,
+            batch,
+            actual,
+            Some(path.to_path_buf()),
+        ))
     }
 
     fn from_session(
@@ -508,8 +574,16 @@ impl Detector {
         }
     }
 
-    pub fn detect(&mut self, img: &image::RgbImage, cfg: Option<&Config>) -> Result<Vec<Detection>, InferError> {
-        Ok(self.detect_batch(&[img], cfg)?.into_iter().next().unwrap_or_default())
+    pub fn detect(
+        &mut self,
+        img: &image::RgbImage,
+        cfg: Option<&Config>,
+    ) -> Result<Vec<Detection>, InferError> {
+        Ok(self
+            .detect_batch(&[img], cfg)?
+            .into_iter()
+            .next()
+            .unwrap_or_default())
     }
 
     pub fn detect_batch(
@@ -562,7 +636,10 @@ impl Detector {
 
         let t_inf = std::time::Instant::now();
         let outputs = if self.input_fp16 {
-            for (dst, &src) in self.f16_buf[..n * plane].iter_mut().zip(self.tensor_buf[..n * plane].iter()) {
+            for (dst, &src) in self.f16_buf[..n * plane]
+                .iter_mut()
+                .zip(self.tensor_buf[..n * plane].iter())
+            {
                 *dst = half::f16::from_f32(src);
             }
             let view = ArrayView4::from_shape((self.batch, 3, size, size), &self.f16_buf)
@@ -670,7 +747,9 @@ pub fn thermal_stretch(img: &image::RgbImage) -> image::RgbImage {
     let span = (hi - lo) as f32;
     let mut lut = [0u8; 256];
     for (v, slot) in lut.iter_mut().enumerate() {
-        *slot = (((v as f32 - lo as f32) / span) * 255.0).round().clamp(0.0, 255.0) as u8;
+        *slot = (((v as f32 - lo as f32) / span) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
     }
     let mut out = vec![0u8; raw.len()];
     for (dst, src) in out.iter_mut().zip(raw.iter()) {
@@ -702,10 +781,12 @@ mod tests {
         if !yolo.is_file() {
             return;
         }
-        let det = Detector::load_batch_with_fallback(&yolo, 1, Provider::Cpu).expect("primary detector");
+        let det =
+            Detector::load_batch_with_fallback(&yolo, 1, Provider::Cpu).expect("primary detector");
         assert_eq!(det.provider, Provider::Cpu);
         // Same weights a second time: two sessions, same env.
-        let det2 = Detector::load_batch_with_fallback(&yolo, 1, Provider::Cpu).expect("second detector");
+        let det2 =
+            Detector::load_batch_with_fallback(&yolo, 1, Provider::Cpu).expect("second detector");
         assert_eq!(det2.provider, Provider::Cpu);
         // Different model files, separate sessions.
         let mut loaded = 0usize;
@@ -718,13 +799,31 @@ mod tests {
             assert_eq!(d.provider, Provider::Cpu);
             loaded += 1;
         }
-        assert!(loaded >= 1, "expected at least one secondary model to exercise the shared env");
+        assert!(
+            loaded >= 1,
+            "expected at least one secondary model to exercise the shared env"
+        );
         // The shared environment handle is stable across calls.
         let e1 = shared_ort_env().unwrap();
         let e2 = shared_ort_env().unwrap();
         drop(e1);
         drop(e2);
         assert!(SHARED_ORT_ENV.get().is_some());
+    }
+
+    #[test]
+    fn fixed_batch_size_is_constant_so_cuda_plans_once() {
+        // Regression: secondary models run with a variable crop count (number
+        // of people/vehicles per pass). Every call whose batch size differed
+        // from the previous call made the CUDA EP re-benchmark cuDNN kernels
+        // (~140 ms per call), stalling the tick at six cameras. Padding every
+        // call to the same cap keeps the input shape constant.
+        for n in 1..=24 {
+            assert_eq!(fixed_batch_size(n, 24), 24);
+            assert_eq!(fixed_batch_size(n, 16), 16);
+        }
+        assert_eq!(fixed_batch_size(0, 0), 1);
+        assert_eq!(fixed_batch_size(3, 3), 3);
     }
 
     #[test]
@@ -752,9 +851,7 @@ mod tests {
     fn decode_nms_free_head() {
         let lb = Letterbox::new(1280, 720, 640);
         let data = vec![
-            320., 320., 400., 500., 0.9, 0.,
-            0., 0., 50., 50., 0.2, 2.,
-            0., 0., 50., 50., 0.99, 16.,
+            320., 320., 400., 500., 0.9, 0., 0., 0., 50., 50., 0.2, 2., 0., 0., 50., 50., 0.99, 16.,
         ];
         let dets = decode(&data, &[1, 3, 6], &lb, 1280, 720, None).unwrap();
         assert_eq!(dets.len(), 1);

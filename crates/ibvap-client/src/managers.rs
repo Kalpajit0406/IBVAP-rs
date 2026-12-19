@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum number of log lines retained per manager.
 const LOG_CAP: usize = 300;
@@ -221,6 +221,8 @@ fn validate_hostname(hostname: &str) -> Result<(), String> {
 
 pub struct ServerManager {
     child: Option<Child>,
+    /// When the currently managed child was spawned (for the `UP` readout).
+    started_at: Option<Instant>,
     pub logs: Arc<Mutex<VecDeque<String>>>,
     pub status: String,
     pub managed: bool,
@@ -230,6 +232,7 @@ impl Default for ServerManager {
     fn default() -> Self {
         Self {
             child: None,
+            started_at: None,
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(LOG_CAP))),
             status: "idle".into(),
             managed: false,
@@ -245,13 +248,32 @@ impl ServerManager {
                 Ok(Some(st)) => {
                     self.status = format!("exited: {st}");
                     self.child = None;
+                    self.started_at = None;
                 }
                 Err(_) => {
                     self.child = None;
+                    self.started_at = None;
                 }
             }
         }
         false
+    }
+
+    /// OS process id of the child server this client spawned (for the
+    /// header's `Backend (PID n)` pill and the footer's `BACKEND` item).
+    pub fn pid(&mut self) -> Option<u32> {
+        if !self.is_running() {
+            return None;
+        }
+        self.child.as_ref().map(|c| c.id())
+    }
+
+    /// Whole seconds since the managed child was spawned, if it is alive.
+    pub fn uptime_secs(&mut self) -> Option<u64> {
+        if !self.is_running() {
+            return None;
+        }
+        self.started_at.map(|t| t.elapsed().as_secs())
     }
 
     pub fn start(&mut self, port: u16, https_port: u16, cfg_path: &str) {
@@ -318,6 +340,7 @@ impl ServerManager {
                     });
                 }
                 self.child = Some(child);
+                self.started_at = Some(Instant::now());
                 self.managed = true;
                 self.status = format!("running ({})", exe.display());
             }
@@ -353,6 +376,7 @@ impl ServerManager {
             let _ = c.kill();
             let _ = c.wait();
         }
+        self.started_at = None;
         self.managed = false;
         self.status = "stopped".into();
     }

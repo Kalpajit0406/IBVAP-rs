@@ -43,7 +43,10 @@ impl WatchlistStore {
     }
 
     pub fn upsert(&mut self, mut entry: WatchlistEntry) -> std::io::Result<WatchlistEntry> {
-        if matches!(entry.kind, WatchlistKind::PlateBolo | WatchlistKind::PlateWhitelist) {
+        if matches!(
+            entry.kind,
+            WatchlistKind::PlateBolo | WatchlistKind::PlateWhitelist
+        ) {
             entry.value = normalize_plate(&entry.value);
         }
         self.data.entries.retain(|e| e.id != entry.id);
@@ -72,7 +75,10 @@ impl WatchlistStore {
             .iter()
             .find(|e| {
                 e.enabled
-                    && matches!(e.kind, WatchlistKind::PlateBolo | WatchlistKind::PlateWhitelist)
+                    && matches!(
+                        e.kind,
+                        WatchlistKind::PlateBolo | WatchlistKind::PlateWhitelist
+                    )
                     && normalize_plate(&e.value) == norm
             })
             .cloned()

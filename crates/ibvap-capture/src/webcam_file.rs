@@ -70,16 +70,18 @@ pub fn probe_ytdlp_timeout(url: &str, timeout_s: f64) -> Result<YtDlpProbe, Stri
     let text = String::from_utf8_lossy(&out.stdout);
     let v: serde_json::Value = serde_json::from_str(text.trim())
         .map_err(|e| format!("yt-dlp returned invalid JSON: {e}"))?;
-    let mut direct = v
-        .get("url")
-        .and_then(|x| x.as_str())
-        .map(str::to_string);
+    let mut direct = v.get("url").and_then(|x| x.as_str()).map(str::to_string);
     if direct.is_none() {
         if let Some(formats) = v.get("requested_formats").and_then(|x| x.as_array()) {
             direct = formats
                 .iter()
                 .find_map(|f| f.get("url").and_then(|u| u.as_str()).map(str::to_string))
-                .or_else(|| formats.last().and_then(|f| f.get("url")?.as_str()).map(str::to_string));
+                .or_else(|| {
+                    formats
+                        .last()
+                        .and_then(|f| f.get("url")?.as_str())
+                        .map(str::to_string)
+                });
         }
     }
     let direct_url = direct
@@ -118,11 +120,13 @@ mod mf_reader {
     use windows::core::HSTRING;
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample,
-        IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
-        MFCreateSourceReaderFromURL, MFEnumDeviceSources, MFShutdown, MFStartup,
-        MFVideoFormat_RGB24, MFMediaType_Video, MFSTARTUP_NOSOCKET, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-        MF_MT_SUBTYPE, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
+        IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
+        MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromURL, MFEnumDeviceSources,
+        MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_RGB32, MFSTARTUP_NOSOCKET,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        MF_SOURCE_READER_DISABLE_DXVA,
+        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
     };
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
@@ -130,6 +134,8 @@ mod mf_reader {
         reader: IMFSourceReader,
         width: u32,
         height: u32,
+        /// Row pitch in bytes for the RGB32 output (negative = bottom-up).
+        stride: i32,
         loop_file: bool,
         url: Option<String>,
     }
@@ -143,51 +149,85 @@ mod mf_reader {
         }
     }
 
-    fn set_rgb24_output(reader: &IMFSourceReader) -> Result<(u32, u32), String> {
+    /// Open a Source Reader for a file/URL with the video processor enabled,
+    /// so compressed frames (H.264, MPEG-4 Part 2, ...) are converted to the
+    /// RGB24 output `set_rgb24_output` asks for. Without
+    /// `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` the reader only accepts the
+    /// decoder's native NV12 output and `SetCurrentMediaType(RGB24)` fails
+    /// with `MF_E_INVALIDMEDIATYPE` for every file.
+    fn open_url_reader(url: &str) -> Result<IMFSourceReader, String> {
         unsafe {
-            let mt: IMFMediaType = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 2).map_err(|e| format!("MFCreateAttributes: {e}"))?;
+            let attrs = attrs.ok_or_else(|| "missing IMFAttributes".to_string())?;
+            attrs
+                .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+                .map_err(|e| format!("SetUINT32 video processing: {e}"))?;
+            attrs
+                .SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 1)
+                .map_err(|e| format!("SetUINT32 disable dxva: {e}"))?;
+            let h = HSTRING::from(url);
+            MFCreateSourceReaderFromURL(&h, &attrs)
+                .map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))
+        }
+    }
+
+    /// Ask the reader for top-down RGB32 (BGRA in memory) and return
+    /// (width, height, stride). The Source Reader's video processor only
+    /// offers RGB32 here: RGB24 is rejected with MF_E_INVALIDMEDIATYPE for
+    /// H.264 and MPEG-4 files alike. The returned buffer can be taller than
+    /// the picture (e.g. 1080 -> 1088 rows), and stride is negative for
+    /// bottom-up buffers, so callers must walk rows by the pitch.
+    fn set_rgb32_output(reader: &IMFSourceReader) -> Result<(u32, u32, i32), String> {
+        unsafe {
+            let mt: IMFMediaType =
+                MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
             mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(|e| format!("SetGUID major: {e}"))?;
-            mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB24)
-                .map_err(|e| format!("SetGUID rgb24: {e}"))?;
+            mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+                .map_err(|e| format!("SetGUID rgb32: {e}"))?;
             reader
                 .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &mt)
-                .map_err(|e| format!("SetCurrentMediaType RGB24: {e}"))?;
+                .map_err(|e| format!("SetCurrentMediaType RGB32: {e}"))?;
             let cur = reader
                 .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
                 .map_err(|e| format!("GetCurrentMediaType: {e}"))?;
             let packed = cur
                 .GetUINT64(&MF_MT_FRAME_SIZE)
                 .map_err(|e| format!("GetUINT64 frame_size: {e}"))?;
-            let w = (packed >> 32) as u32;
-            let h = (packed & 0xFFFF_FFFF) as u32;
-            Ok((w.max(1), h.max(1)))
+            let w = ((packed >> 32) as u32).max(1);
+            let h = ((packed & 0xFFFF_FFFF) as u32).max(1);
+            let stride = cur
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|v| v as i32)
+                .ok()
+                .filter(|s| s.unsigned_abs() >= w.saturating_mul(4))
+                .unwrap_or((w * 4) as i32);
+            Ok((w, h, stride))
         }
     }
 
     impl MfVideoReader {
         pub fn from_url(url: &str, loop_file: bool) -> Result<Self, String> {
             init_mf();
-            unsafe {
-                let h = HSTRING::from(url);
-                let reader = MFCreateSourceReaderFromURL(&h, None)
-                    .map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?;
-                let (width, height) = set_rgb24_output(&reader)?;
-                Ok(Self {
-                    reader,
-                    width,
-                    height,
-                    loop_file,
-                    url: Some(url.to_string()),
-                })
-            }
+            let reader = open_url_reader(url)?;
+            let (width, height, stride) = set_rgb32_output(&reader)?;
+            Ok(Self {
+                reader,
+                width,
+                height,
+                stride,
+                loop_file,
+                url: Some(url.to_string()),
+            })
         }
 
         pub fn from_webcam_index(index: usize) -> Result<Self, String> {
             init_mf();
             unsafe {
                 let mut attrs: Option<IMFAttributes> = None;
-                MFCreateAttributes(&mut attrs, 1).map_err(|e| format!("MFCreateAttributes: {e}"))?;
+                MFCreateAttributes(&mut attrs, 1)
+                    .map_err(|e| format!("MFCreateAttributes: {e}"))?;
                 let attrs = attrs.ok_or_else(|| "missing IMFAttributes".to_string())?;
                 attrs
                     .SetGUID(
@@ -213,11 +253,12 @@ mod mf_reader {
                     .map_err(|e| format!("webcam ActivateObject: {e}"))?;
                 let reader = MFCreateSourceReaderFromMediaSource(&source, None)
                     .map_err(|e| format!("MFCreateSourceReaderFromMediaSource: {e}"))?;
-                let (width, height) = set_rgb24_output(&reader)?;
+                let (width, height, stride) = set_rgb32_output(&reader)?;
                 Ok(Self {
                     reader,
                     width,
                     height,
+                    stride,
                     loop_file: false,
                     url: None,
                 })
@@ -246,12 +287,12 @@ mod mf_reader {
                     if (flags & 0x2) != 0 {
                         if self.loop_file {
                             if let Some(u) = &self.url {
-                                let h = HSTRING::from(u.as_str());
-                                if let Ok(r2) = MFCreateSourceReaderFromURL(&h, None) {
-                                    if let Ok((w, h2)) = set_rgb24_output(&r2) {
+                                if let Ok(r2) = open_url_reader(u) {
+                                    if let Ok((w, h2, st)) = set_rgb32_output(&r2) {
                                         self.reader = r2;
                                         self.width = w;
                                         self.height = h2;
+                                        self.stride = st;
                                         continue;
                                     }
                                 }
@@ -270,15 +311,24 @@ mod mf_reader {
                     let mut cur_len = 0u32;
                     buf.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
                         .map_err(|e| format!("IMFMediaBuffer::Lock: {e}"))?;
-                    let expected = (self.width as usize) * (self.height as usize) * 3;
+                    let w = self.width as usize;
+                    let h = self.height as usize;
+                    let stride = self.stride;
+                    let pitch = stride.unsigned_abs() as usize;
                     let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
-                    let res = if slice.len() >= expected {
-                        // MF RGB24 is BGR byte order in memory.
-                        let mut rgb = Vec::with_capacity(expected);
-                        for px in slice[..expected].as_chunks::<3>().0 {
-                            rgb.push(px[2]);
-                            rgb.push(px[1]);
-                            rgb.push(px[0]);
+                    // RGB32 is BGRA in memory; a negative stride means the
+                    // first row in memory is the bottom row of the picture.
+                    let res = if pitch >= w * 4 && cur_len as usize >= pitch * (h - 1) + w * 4 {
+                        let mut rgb = Vec::with_capacity(w * h * 3);
+                        for row in 0..h {
+                            let src_row = if stride < 0 { h - 1 - row } else { row };
+                            let start = src_row * pitch;
+                            let line = &slice[start..start + w * 4];
+                            for px in line.as_chunks::<4>().0 {
+                                rgb.push(px[2]);
+                                rgb.push(px[1]);
+                                rgb.push(px[0]);
+                            }
                         }
                         RgbImage::from_raw(self.width, self.height, rgb)
                     } else {
@@ -451,7 +501,9 @@ impl MediaFoundationSource {
 
     #[cfg(windows)]
     fn refresh_if_needed(&mut self) {
-        let Some(page) = self.page_url.clone() else { return };
+        let Some(page) = self.page_url.clone() else {
+            return;
+        };
         let now_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -471,23 +523,21 @@ impl MediaFoundationSource {
             }
         }
         match probe_ytdlp(&page) {
-            Ok(probe) => {
-                match mf_reader::MfVideoReader::from_url(&probe.direct_url, true) {
-                    Ok(r) => {
-                        self.reader = Some(r);
-                        self.direct_url = Some(probe.direct_url);
-                        self.expires_at = probe.expires_at;
-                        self.fps = probe.fps;
-                        self.next_due = None;
-                        self.next_retry = None;
-                        self.last_error.clear();
-                    }
-                    Err(e) => {
-                        self.last_error = e;
-                        self.next_retry = Some(Instant::now() + Duration::from_secs(30));
-                    }
+            Ok(probe) => match mf_reader::MfVideoReader::from_url(&probe.direct_url, true) {
+                Ok(r) => {
+                    self.reader = Some(r);
+                    self.direct_url = Some(probe.direct_url);
+                    self.expires_at = probe.expires_at;
+                    self.fps = probe.fps;
+                    self.next_due = None;
+                    self.next_retry = None;
+                    self.last_error.clear();
                 }
-            }
+                Err(e) => {
+                    self.last_error = e;
+                    self.next_retry = Some(Instant::now() + Duration::from_secs(30));
+                }
+            },
             Err(e) => {
                 self.last_error = e;
                 self.next_retry = Some(Instant::now() + Duration::from_secs(30));
@@ -569,10 +619,15 @@ mod tests {
             Some(1_893_456_000)
         );
         assert_eq!(
-            parse_expiry_epoch("https://example.invalid/videoplayback/expire/1893456000/ip/1.2.3.4"),
+            parse_expiry_epoch(
+                "https://example.invalid/videoplayback/expire/1893456000/ip/1.2.3.4"
+            ),
             Some(1_893_456_000)
         );
-        assert_eq!(parse_expiry_epoch("https://example.invalid/no-expiry-here"), None);
+        assert_eq!(
+            parse_expiry_epoch("https://example.invalid/no-expiry-here"),
+            None
+        );
         assert!(YT_DLP_FORMAT.contains("vcodec^=avc"));
     }
 }

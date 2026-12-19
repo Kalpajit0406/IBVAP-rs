@@ -54,7 +54,10 @@ async fn handle_phone_socket(socket: WebSocket, state: AppState, cam_id: i64) {
             }
             Message::Binary(bytes) => {
                 // `camera.html` packs `[8-byte LE capture ms | JPEG bytes]`. Accept raw JPEG too.
-                let jpeg_slice = if bytes.len() > 10 && bytes[0..2] != [0xFF, 0xD8] && bytes[8..10] == [0xFF, 0xD8] {
+                let jpeg_slice = if bytes.len() > 10
+                    && bytes[0..2] != [0xFF, 0xD8]
+                    && bytes[8..10] == [0xFF, 0xD8]
+                {
                     &bytes[8..]
                 } else {
                     &bytes[..]
@@ -64,7 +67,9 @@ async fn handle_phone_socket(socket: WebSocket, state: AppState, cam_id: i64) {
                         if let Some(frame) = hub.take_latest(cam_id) {
                             state.runtime.push_frame(cam_id, frame.seq, frame.image);
                         }
-                        let _ = sender.send(Message::Text(json!({"type": "ack"}).to_string().into())).await;
+                        let _ = sender
+                            .send(Message::Text(json!({"type": "ack"}).to_string().into()))
+                            .await;
                         if (now_s() as u64).is_multiple_of(5) {
                             let tune = json!({
                                 "type": "tune",
@@ -144,11 +149,16 @@ pub async fn spawn_https_phone_server(
         }
     }
 
-    let Ok(cert_pem) = std::fs::read(&cert_path) else { return };
-    let Ok(key_pem) = std::fs::read(&key_path) else { return };
-    let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
-        load_certs_from_pem(&cert_pem);
-    let Some(key) = load_private_key_from_pem(&key_pem) else { return };
+    let Ok(cert_pem) = std::fs::read(&cert_path) else {
+        return;
+    };
+    let Ok(key_pem) = std::fs::read(&key_path) else {
+        return;
+    };
+    let certs: Vec<rustls_pki_types::CertificateDer<'static>> = load_certs_from_pem(&cert_pem);
+    let Some(key) = load_private_key_from_pem(&key_pem) else {
+        return;
+    };
     if certs.is_empty() {
         return;
     }
@@ -169,20 +179,25 @@ pub async fn spawn_https_phone_server(
     println!("ibvap-server: HTTPS/WSS phone intake listening on https://{addr}/cam/{{id}}");
 
     loop {
-        let Ok((stream, _peer)) = listener.accept().await else { continue };
+        let Ok((stream, _peer)) = listener.accept().await else {
+            continue;
+        };
         let acceptor = acceptor.clone();
         let svc_app = app.clone();
         tokio::spawn(async move {
-            let Ok(tls_stream) = acceptor.accept(stream).await else { return };
+            let Ok(tls_stream) = acceptor.accept(stream).await else {
+                return;
+            };
             let io = hyper_util::rt::TokioIo::new(tls_stream);
-            let hyper_svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                let app_clone = svc_app.clone();
-                async move {
-                    use tower::ServiceExt;
-                    let mapped = req.map(axum::body::Body::new);
-                    app_clone.oneshot(mapped).await
-                }
-            });
+            let hyper_svc =
+                hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let app_clone = svc_app.clone();
+                    async move {
+                        use tower::ServiceExt;
+                        let mapped = req.map(axum::body::Body::new);
+                        app_clone.oneshot(mapped).await
+                    }
+                });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, hyper_svc)
                 .with_upgrades()
@@ -198,7 +213,9 @@ fn decode_pem_block(pem: &[u8], begin_marker: &str, end_marker: &str) -> Vec<Vec
     let mut rest = text.as_ref();
     while let Some(s) = rest.find(begin_marker) {
         let after = &rest[s + begin_marker.len()..];
-        let Some(e) = after.find(end_marker) else { break };
+        let Some(e) = after.find(end_marker) else {
+            break;
+        };
         let body: String = after[..e].lines().map(str::trim).collect();
         if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(body) {
             blocks.push(der);
@@ -209,17 +226,35 @@ fn decode_pem_block(pem: &[u8], begin_marker: &str, end_marker: &str) -> Vec<Vec
 }
 
 fn load_certs_from_pem(pem: &[u8]) -> Vec<rustls_pki_types::CertificateDer<'static>> {
-    decode_pem_block(pem, "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----")
-        .into_iter()
-        .map(rustls_pki_types::CertificateDer::from)
-        .collect()
+    decode_pem_block(
+        pem,
+        "-----BEGIN CERTIFICATE-----",
+        "-----END CERTIFICATE-----",
+    )
+    .into_iter()
+    .map(rustls_pki_types::CertificateDer::from)
+    .collect()
 }
 
 fn load_private_key_from_pem(pem: &[u8]) -> Option<rustls_pki_types::PrivateKeyDer<'static>> {
-    if let Some(der) = decode_pem_block(pem, "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----").into_iter().next() {
+    if let Some(der) = decode_pem_block(
+        pem,
+        "-----BEGIN PRIVATE KEY-----",
+        "-----END PRIVATE KEY-----",
+    )
+    .into_iter()
+    .next()
+    {
         return Some(rustls_pki_types::PrivateKeyDer::Pkcs8(der.into()));
     }
-    if let Some(der) = decode_pem_block(pem, "-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----").into_iter().next() {
+    if let Some(der) = decode_pem_block(
+        pem,
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----END RSA PRIVATE KEY-----",
+    )
+    .into_iter()
+    .next()
+    {
         return Some(rustls_pki_types::PrivateKeyDer::Pkcs1(der.into()));
     }
     None

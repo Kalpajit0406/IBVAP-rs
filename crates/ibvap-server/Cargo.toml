@@ -30,7 +30,7 @@ rustls-pki-types = "1"
 rcgen = "0.13"
 getrandom = "0.2"
 image.workspace = true
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Services"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Services", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

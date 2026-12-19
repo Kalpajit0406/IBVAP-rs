@@ -48,10 +48,34 @@ impl Default for UplinkTuner {
     fn default() -> Self {
         Self {
             ladder: [
-                UplinkProfile { level: 0, width: 480, height: 270, fps: 10, jpeg_quality: 55 },
-                UplinkProfile { level: 1, width: 640, height: 360, fps: 15, jpeg_quality: 65 },
-                UplinkProfile { level: 2, width: 960, height: 540, fps: 20, jpeg_quality: 75 },
-                UplinkProfile { level: 3, width: 1280, height: 720, fps: 24, jpeg_quality: 82 },
+                UplinkProfile {
+                    level: 0,
+                    width: 480,
+                    height: 270,
+                    fps: 10,
+                    jpeg_quality: 55,
+                },
+                UplinkProfile {
+                    level: 1,
+                    width: 640,
+                    height: 360,
+                    fps: 15,
+                    jpeg_quality: 65,
+                },
+                UplinkProfile {
+                    level: 2,
+                    width: 960,
+                    height: 540,
+                    fps: 20,
+                    jpeg_quality: 75,
+                },
+                UplinkProfile {
+                    level: 3,
+                    width: 1280,
+                    height: 720,
+                    fps: 24,
+                    jpeg_quality: 82,
+                },
             ],
             enabled: true,
             current_level: 2,

@@ -72,7 +72,10 @@ impl ClipRecorder {
         // Keep >= pre_s + 4s, pruning only up to an IDR keyframe so playback always starts clean.
         let keep_since = pkt.ts_s - (self.pre_s + 4.0);
         while ring.len() > 2 && ring.front().is_some_and(|f| f.ts_s < keep_since) {
-            if ring.get(1).is_some_and(|next| next.is_keyframe || next.ts_s < keep_since) {
+            if ring
+                .get(1)
+                .is_some_and(|next| next.is_keyframe || next.ts_s < keep_since)
+            {
                 ring.pop_front();
             } else {
                 break;
@@ -97,7 +100,14 @@ impl ClipRecorder {
         finished
     }
 
-    pub fn trigger(&mut self, cam_id: i64, event_id: &str, reason: &str, severity: &str, now_s: f64) -> bool {
+    pub fn trigger(
+        &mut self,
+        cam_id: i64,
+        event_id: &str,
+        reason: &str,
+        severity: &str,
+        now_s: f64,
+    ) -> bool {
         if !self.enabled {
             return false;
         }
@@ -141,7 +151,9 @@ impl ClipRecorder {
 
     pub fn flush_all(&mut self) -> Vec<IncidentClip> {
         let jobs = std::mem::take(&mut self.active);
-        jobs.into_iter().filter_map(|j| self.finalize_job(j)).collect()
+        jobs.into_iter()
+            .filter_map(|j| self.finalize_job(j))
+            .collect()
     }
 
     fn finalize_job(&mut self, job: ActiveClip) -> Option<IncidentClip> {
@@ -151,7 +163,13 @@ impl ClipRecorder {
         let safe_reason: String = job
             .reason
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let safe_eid: String = job
             .event_id
@@ -159,7 +177,12 @@ impl ClipRecorder {
             .filter(|c| c.is_ascii_alphanumeric())
             .take(12)
             .collect();
-        let fname = format!("{}_{}_{}.mp4", stamp_utc(job.trigger_ts), safe_reason, safe_eid);
+        let fname = format!(
+            "{}_{}_{}.mp4",
+            stamp_utc(job.trigger_ts),
+            safe_reason,
+            safe_eid
+        );
         let path = cam_dir.join(&fname);
         std::fs::write(&path, &mp4).ok()?;
         let sha = sha256_hex(&mp4);
@@ -184,7 +207,11 @@ impl ClipRecorder {
             ev_hash: None,
         };
         let idx = cam_dir.join("index.jsonl");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(idx) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(idx)
+        {
             let _ = writeln!(f, "{}", serde_json::to_string(&clip).unwrap_or_default());
         }
         self.clips_written += 1;
@@ -205,7 +232,9 @@ pub fn list_clips(dir: &Path, cam_id: Option<i64>, limit: usize) -> Vec<Incident
             .collect(),
     };
     for d in dirs {
-        let Ok(text) = std::fs::read_to_string(d.join("index.jsonl")) else { continue };
+        let Ok(text) = std::fs::read_to_string(d.join("index.jsonl")) else {
+            continue;
+        };
         for ln in text.lines().filter(|l| !l.trim().is_empty()) {
             if let Ok(c) = serde_json::from_str::<IncidentClip>(ln) {
                 rows.push(c);
@@ -243,7 +272,12 @@ pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
     while i + 2 < data.len() {
         let sc_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
             Some(3)
-        } else if i + 3 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+        } else if i + 3 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
             Some(4)
         } else {
             None
@@ -304,11 +338,21 @@ pub fn mux_h264_mp4(packets: &[H264Packet], width: u32, height: u32) -> Option<V
         let mut avcc_sample = Vec::new();
         let mut has_idr = false;
         for nal in split_annex_b(&pkt.annex_b) {
-            if nal.is_empty() { continue; }
+            if nal.is_empty() {
+                continue;
+            }
             let nal_type = nal[0] & 0x1F;
             match nal_type {
-                7 => { if sps.is_none() { sps = Some(nal.to_vec()); } }
-                8 => { if pps.is_none() { pps = Some(nal.to_vec()); } }
+                7 => {
+                    if sps.is_none() {
+                        sps = Some(nal.to_vec());
+                    }
+                }
+                8 => {
+                    if pps.is_none() {
+                        pps = Some(nal.to_vec());
+                    }
+                }
                 5 => {
                     has_idr = true;
                     avcc_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -548,8 +592,20 @@ mod tests {
         let frame1 = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11];
 
         let pkts = vec![
-            H264Packet { ts_s: 10.0, is_keyframe: true, width: 1280, height: 720, annex_b: frame0 },
-            H264Packet { ts_s: 10.04, is_keyframe: false, width: 1280, height: 720, annex_b: frame1 },
+            H264Packet {
+                ts_s: 10.0,
+                is_keyframe: true,
+                width: 1280,
+                height: 720,
+                annex_b: frame0,
+            },
+            H264Packet {
+                ts_s: 10.04,
+                is_keyframe: false,
+                width: 1280,
+                height: 720,
+                annex_b: frame1,
+            },
         ];
         let mp4 = mux_h264_mp4(&pkts, 1280, 720).expect("muxed mp4");
         assert_eq!(&mp4[4..8], b"ftyp");

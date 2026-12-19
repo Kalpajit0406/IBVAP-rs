@@ -1,4 +1,3 @@
-
 //! ByteTrack-style two-stage IoU association (own implementation).
 //! High-conf detections match first; low-conf detections then match
 //! remaining tracks (the ByteTrack idea), instead of being discarded.
@@ -45,19 +44,29 @@ impl Default for Tracker {
     }
 }
 impl Tracker {
-    pub fn new() -> Self { Self::default() }
-    pub fn active(&self) -> usize { self.tracks.len() }
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn active(&self) -> usize {
+        self.tracks.len()
+    }
 
     pub fn update(&mut self, mut dets: Vec<Detection>) -> Vec<Detection> {
         let mut matched_track = vec![false; self.tracks.len()];
         // two stages: high conf, then low conf
         for stage_high in [true, false] {
             for det in dets.iter_mut() {
-                if det.track_id.is_some() { continue; }
-                if (det.conf >= self.high_conf) != stage_high { continue; }
+                if det.track_id.is_some() {
+                    continue;
+                }
+                if (det.conf >= self.high_conf) != stage_high {
+                    continue;
+                }
                 let mut best: Option<(usize, f32)> = None;
                 for (i, t) in self.tracks.iter().enumerate() {
-                    if matched_track[i] || t.class_id != det.class_id { continue; }
+                    if matched_track[i] || t.class_id != det.class_id {
+                        continue;
+                    }
                     let v = iou(t.bbox, det.bbox);
                     if v >= self.match_iou && best.map(|(_, bv)| v > bv).unwrap_or(true) {
                         best = Some((i, v));
@@ -84,7 +93,9 @@ impl Tracker {
             }
         }
         for (i, t) in self.tracks.iter_mut().enumerate() {
-            if !matched_track[i] { t.missed += 1; }
+            if !matched_track[i] {
+                t.missed += 1;
+            }
         }
         self.tracks.retain(|t| t.missed <= self.max_missed);
         for det in dets.iter_mut() {
@@ -119,7 +130,12 @@ impl Tracker {
             .map(|t| {
                 let dx = t.vel[0] * a;
                 let dy = t.vel[1] * a;
-                t.bbox = [t.bbox[0] + dx, t.bbox[1] + dy, t.bbox[2] + dx, t.bbox[3] + dy];
+                t.bbox = [
+                    t.bbox[0] + dx,
+                    t.bbox[1] + dy,
+                    t.bbox[2] + dx,
+                    t.bbox[3] + dy,
+                ];
                 Detection {
                     class_id: t.class_id,
                     label: t.label.clone(),
@@ -157,7 +173,13 @@ impl Tracker {
 mod tests {
     use super::*;
     fn det(conf: f32, x: f32) -> Detection {
-        Detection { class_id: 0, label: "person".into(), conf, bbox: [x, 0., x + 50., 100.], track_id: None }
+        Detection {
+            class_id: 0,
+            label: "person".into(),
+            conf,
+            bbox: [x, 0., x + 50., 100.],
+            track_id: None,
+        }
     }
     #[test]
     fn stable_id_across_frames() {
@@ -179,9 +201,12 @@ mod tests {
     }
     #[test]
     fn track_expires() {
-        let mut t = Tracker::new(); t.max_missed = 2;
+        let mut t = Tracker::new();
+        t.max_missed = 2;
         t.update(vec![det(0.9, 0.)]);
-        for _ in 0..3 { t.update(vec![]); }
+        for _ in 0..3 {
+            t.update(vec![]);
+        }
         assert_eq!(t.active(), 0);
     }
     #[test]
