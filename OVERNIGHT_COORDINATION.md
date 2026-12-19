@@ -260,3 +260,95 @@ cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\cargo-msvc.p
 & "C:\Users\DELL\AppData\Local\Programs\Inno Setup 6\ISCC.exe" packaging\ibvap.iss
 ```
 If `target\msvc` is not writable, use the temp-target staging and env vars from the section above. Then launch `target\msvc\release\ibvap-client.exe` (or the repackaged `dist\ibvap-win64\ibvap-client.exe`) against a running server for the visual walkthrough.
+
+---
+
+## 19 Dec 2026 - Final pass: UI parity fixes, test/lint green, repackage, push
+
+Branch `feat/ibvap-rs-scaffold`, base HEAD `b0f97c1` -> new commit `19bdd1b`.
+
+### Build / test / lint (all on the final tree)
+
+Run with `scripts\cargo-msvc.ps1` (release, offline, features `ibvap-bench/cuda,ibvap-bench/tensorrt`; temp target `%TEMP%\ibvap-pkg-target` because `target\msvc` is admin-owned):
+
+- `cargo fmt --all` - clean, exit 0.
+- `cargo check --release --workspace --offline --features "ibvap-bench/cuda,ibvap-bench/tensorrt"` - Finished, no errors, no warnings.
+- `cargo test --release --workspace --offline --features "ibvap-bench/cuda,ibvap-bench/tensorrt"` - exit 0, **116 passed / 0 failed** (bench 1, capture 16, client 32, core 4, inference 9, logic 15, overlay 7, pipeline 8, server 20, tracking 4).
+- `cargo clippy --release --workspace --all-targets --offline --features "ibvap-bench/cuda,ibvap-bench/tensorrt" -- -D warnings` - exit 0, clean. (Two doc-comment indentation errors and four `iter().cloned().collect()` lints in the new `panels.rs` code were fixed to get here.)
+
+### Fixes made in this pass
+
+Compile fixes on top of the earlier UI rewrite:
+- `show_monitor` let-else; `threat_reasons` `let push`; removed unused `info_text`; `theme::RADIUS`; removed dead `UiState` fields (`filter_severity`, `confirm_shutdown`, `snap_cam_filter`, `snap_reason`, `results_reload_nonce`, `ack_event_id`, `evidence_expanded`). (The `UiState` field `show_token` stays - it backs the Settings API-token Show button.)
+- Clippy: doc comments in `show_clips_snaps` reworded; `.iter().cloned().collect()` -> `.to_vec()` in the ANPR / Faces / Snapshots / Clips row extraction (4 sites).
+
+Client panels (compared against `F:\IBVAP app\lib`):
+- **Thumbnail paths** (`media_path`): server result rows carry `file` as `{cam_id}/{name}.jpg`; the function now builds `{prefix}/{file}` for those and `{prefix}/{cam}/{file}` only for bare names. This fixed all blank thumbnails in ANPR, Snapshots, Faces and the clip preview; absolute paths pass through.
+- **ANPR**: 3-column grid with real thumbnails, camera/type chips, caption (CAM-xx, unread/read, time), plate-type line, click opens preview list.
+- **Faces**: results grid (image, MATCH + name / sim % when matched, CAM + hms) with camera and All/Matched/Unknown chips; empty state "NO FACE MATCHED"; gallery/enrollment/watchlists moved into a collapsed `GALLERY, ENROLLMENT & WATCHLISTS` section.
+- **Snapshots + Clips**: `Snapshots (n/m)` grid with reason/camera chips, then `Incident Clips (n/m)` with SHA-256 chain badge, camera/reason chips, Preview / Quick Open / Folder cards.
+- **Evidence**: integrity card (shield, `EVIDENCE CHAIN - SHA-256`, CHAIN INTACT / red tint + UNVERIFIED on error, TIP hash + Copy, VERIFY NOW, checked time + elapsed ms), custom `ev_panel` row layout: Incident log (level + camera chips, TIME (LOCAL)/CAM/LEVEL/SCORE/P/V/DETAIL/EV HASH columns, colour bars, detail summary) and Chain records (latest) with `#hash16 <- prev8` links; initial `/api/evidence/recent` load.
+- **Settings**: order Backend Process Management -> Remote Access -> Server Connection -> Polling -> Console -> About -> collapsed ADVANCED (calibration, retraining, box review, pipeline). Row alignment fixed for "Turn On Backend + Logs" and "Reset to defaults + Save Backend Paths" (was wrapped right-to-left inside `horizontal_wrapped`). Poll interval slider (`/status every N ms`) is wired live into the poller through `poll_ms: Arc<AtomicU32>`; saving persists to the settings file. Backend menu -> View Console Logs / the settings Console button opens the Backend Console modal.
+- **Models**: sub-model cards stacked; new "Continually Learned & Thermal Models (N)" panel from `/api/models.registry` with delta badge, dataset, base -> fine-tuned mAP and Hot-Swap (`POST /api/switch-model {weights_ref}`); file scanner uses `fname`; "Model Training & Fine-Tuning Studio" moved to the bottom after the file scanner.
+- **Monitor**: calibration/training-status block removed from the learning strip; candidate thumbnails use `/learn/thumb/{id}.jpg`; Monitor tile stage still uses explicit cells.
+
+Server:
+- `learn_thumb` strips the `.jpg` suffix from the requested item id (`/learn/thumb/{item_id}` route, `.jpg` in URLs).
+
+### Visual walkthrough (built client running against the live server, 1270x1010 window crop)
+
+Live test rig: server `ibvap-server.exe` on :8090/:8443 with 3 live "cameras" fed from OpenCV preview windows ("Gate", "Corridor", "Parking"), CUDA provider, detections flowing (person/truck/motorcycle/vehicle), High-risk events emitted.
+
+- Monitor: layout bar (Grid/Focus, cam chips, Streams picker), Fences/Trails/Skeletons toggles, Draw Fence, model chips (nano/medium/thermal with +16.0 mAP), 3 live tiles with boxes/trails, alert log column, Virtual Fences form (target/label/severity/loiter/armed times), footer stats. **OK.**
+- Overview: MODEL chips, PIPELINE table (CUDA, 20 fps in, batch 1.1, 69 ms/frame, 74% GPU saved, 0 dropped), CAMERAS (3/3 LIVE) with fps/gate %, SUBSYSTEMS. **OK.**
+- Cameras: add-stream form (preset/name/url/cam id/transport/zone sensitivity/decode fps/enabled, Probe / Add Stream / ONVIF Discover / Connect Phone) and 3 camera cards with CONNECTED badge, stats and Edit/Reconnect/Delete + enabled checkbox. **OK.**
+- Models: Active Surveillance Model (Activate buttons), Continually Learned & Thermal Models (1) with Hot-Swap, Specialized Sub-Models, file scanner + training studio lower down. **OK.**
+- Snapshots: snapshots grid + incident clips list; Preview opens the modal with Prev/Next, Annotated/Raw tabs, zoom, ACK, Copy URL, -10s / timeline / +10s, Play external, Close. Dragging the timeline on a real incident clip (22.0 s long) to 10.0 s fetched and displayed the new frame. **OK.**
+- ANPR: grid with real thumbnails, chips, captions. **OK.**
+- Faces: empty state before detection, then live grid with camera chips and unknown tags. **OK.**
+- Evidence: chain-intact card, verify, incident log + chain records panels. **OK.**
+- Settings: all sections scrolled and checked (Backend top, Remote Access, Server Connection, API token Show/Save, Polling, Console, About, collapsed Advanced). **OK.**
+- Header Backend menu (View Console Logs / Restart Backend / Stop Backend) opens; Backend Console modal opens with Local Server IDLE and START/RESTART/STOP; Alert log drawer opens with ACK buttons. **OK.**
+
+Not separately re-shot on the final binaries: fence editor draw/save/delete flow, right-click camera tile menu, toast styling - these were present and unchanged in the code since the previous pass; no code in those paths changed in this pass.
+
+### Smoke tests
+
+- Cold start: after repackaging, `ibvap-server.exe` (new build, pid 22120) + `ibvap-client.exe` (new build, pid 21844) launched cleanly from `target\run\bin`; `/api/health` OK, 3/3 cameras live, CUDA detector loaded (`yolo26n-batch8.onnx`, provider=cuda, batch=8), events emitting. **Pass.**
+- Face enrollment: `POST /api/face/enroll` with `{"id":"alice","name":"Alice Smoke","image_base64":...}` (from `models\face\gallery_photos\alice\alice-1.jpeg`) -> `{"identities":1,"ok":true,"reloaded":true,"saved":{...,"embedding_dim":512,"n_photos":1,"thumb":"/face_gallery_thumb/alice.jpg"}}`; thumb route returns 200 (5536 bytes); Faces tab then showed live results (`FACES (6/6)`, CAM-03 unknown, chips All cams/CAM-03, All/Matched/Unknown). **Pass.**
+- Clip scrubber on a real incident clip: `/api/clips/0/{file}/info` + `/frame?t=` render and update in the Preview modal. **Pass** (verified visually; the frame at 0 s and at 10.0 s are different frames).
+- CUDA: active provider is CUDA in the pipeline table and Overview. **Pass.**
+- **Not exercised (and why):**
+  - HEVC clip decode: no HEVC sample clip was available in this rig; the incident clips recorded here are H.264 produced by the server's own writer.
+  - CUDA/TensorRT failover on a real runtime error: would require forcing the CUDA provider to fail mid-run (e.g. disabling the GPU driver); the TensorRT engine files for this model are not present on this machine, so a real TensorRT switch could not be validated either.
+  - Installer clean install / uninstall and `--service` lifecycle: needs admin elevation (installer `PrivilegesRequired=admin`, `sc.exe create IBVAPServer`); not run in this session. The installer itself compiled cleanly.
+  - Live RTSP / phone-camera ingestion: no RTSP camera was reachable from this PC; live feeds used the screen-region source instead.
+  - Media Foundation H.264 file/RTSP decode: this PC's Media Foundation has no usable H.264 decoder MFT (the bundled `test_videos` are MPEG-4 Part 2), so video-file streams could not be used; region streams were used instead.
+
+### Packaging
+
+- Release binaries rebuilt (temp target `%TEMP%\ibvap-pkg-target\release`), all exit 0:
+  - `ibvap-server.exe` 39,769,088 bytes, 19 Dec 16:12
+  - `ibvap-client.exe` 10,851,840 bytes, 19 Dec 16:35
+  - `ibvap-overlay.exe` 29,057,024 bytes, 19 Dec 16:35
+  - `ibvap-bench.exe` 31,126,016 bytes, 19 Dec 16:35
+- `scripts\package-win64.ps1 -SkipBuild -BinDir "%TEMP%\ibvap-pkg-target\release"` -> exit 0; `dist\ibvap-win64\` now carries the new exes (checked lengths/timestamps above).
+- `ISCC.exe packaging\ibvap.iss` -> exit 0 (one pre-existing benign warning about `[UninstallRun]` without `RunOnceId`).
+- Artifacts:
+  - `dist\ibvap-rs-win64.zip` 3,070,158,293 bytes, 19 Dec 16:47 (zip entries for the 4 exes match the new sizes/timestamps).
+  - `dist\ibvap-setup-win64.exe` 2,911,990,106 bytes, 19 Dec 16:50.
+- Note: `dist\ibvap-win64` is partially admin-owned; the script copies over it in place (it cannot delete it). `cublas64_13.dll` in `dist\ibvap-win64` is locked while a server launched with `dist` on its PATH is running, so stop any running IBVAP server before repackaging.
+
+### Commits
+
+- `19bdd1b` - feat(client): complete panel parity with Flutter reference; fix server media path (47 files; includes workspace `cargo fmt --all`).
+- Pushed to `origin/feat/ibvap-rs-scaffold`; `git ls-remote` confirms `19bdd1b9de9a405987591b845a40ebc21f2f5399`. Not merged to main.
+- Commit was created with the alt-index workaround because `.git/index` and refs are owned by BUILTIN\Administrators; untracked `CCTV_MULTICAM_INSTRUCTION.md` was intentionally left untracked.
+
+### Remaining blockers / caveats
+
+- HEVC decode, TensorRT real-engine switch and failover, admin installer/service lifecycle, live RTSP/phone ingestion and Media Foundation H.264 file decode were not exercisable on this PC (reasons above).
+- `git status` is clean after the commit except the untracked `CCTV_MULTICAM_INSTRUCTION.md`; the committed tree is the tested working tree.
+- The installer warns about missing `RunOnceId` on `[UninstallRun]` (cosmetic, pre-existing).
+
+**Status: DONE** (all build/test/lint/UI/package/push tasks green; the unexercised smoke items above are hardware/environment limitations, not code failures).
