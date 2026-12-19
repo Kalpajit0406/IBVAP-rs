@@ -371,7 +371,10 @@ impl AnprEngine {
                 );
                 lbs.push((lb, w, h));
             }
-            let view = ArrayView4::from_shape((n, 3, sz, sz), &self.det_buf[..n * plane])
+            // Constant full batch (see `fixed_batch_size`) keeps CUDA from
+            // re-planning kernels for every distinct vehicle count.
+            let nb = crate::fixed_batch_size(n, 16);
+            let view = ArrayView4::from_shape((nb, 3, sz, sz), &self.det_buf[..nb * plane])
                 .map_err(|e| InferError::Ort(e.to_string()))?;
             let input = ort::value::TensorRef::from_array_view(view)
                 .map_err(|e| InferError::Ort(e.to_string()))?;
@@ -453,7 +456,10 @@ impl AnprEngine {
         let n = imgs.len();
         let h = self.ocr_cfg.img_height;
         let w = self.ocr_cfg.img_width;
-        let mut buf = vec![0u8; n * h as usize * w as usize * 3];
+        // 1 or 3 line crops per plate (full + top/bottom halves for split
+        // plates); pad to the fixed batch so the OCR session sees one shape.
+        let nb = crate::fixed_batch_size(n, 3);
+        let mut buf = vec![0u8; nb * h as usize * w as usize * 3];
         for (idx, img) in imgs.iter().enumerate() {
             let (iw, ih) = img.dimensions();
             let resized = ResizePlan::new(iw, ih, w, h).resize_rgb(img);
@@ -473,7 +479,7 @@ impl AnprEngine {
                 dst.copy_from_slice(resized.as_raw());
             }
         }
-        let view = ArrayView4::from_shape((n, h as usize, w as usize, 3), &buf)
+        let view = ArrayView4::from_shape((nb, h as usize, w as usize, 3), &buf)
             .map_err(|e| InferError::Ort(e.to_string()))?;
         let input = ort::value::TensorRef::from_array_view(view)
             .map_err(|e| InferError::Ort(e.to_string()))?;
