@@ -106,13 +106,15 @@ impl VehicleTypeClassifier {
         let sz = s as usize;
         let plane = 3 * sz * sz;
         for chunk in items.chunks(16) {
-            let n = chunk.len();
             for (idx, (_, _, crop, _)) in chunk.iter().enumerate() {
                 let (cw, ch) = crop.dimensions();
                 ResizePlan::new(cw, ch, s, s)
                     .stretch_into_nchw(crop, &mut self.tensor_buf[idx * plane..(idx + 1) * plane]);
             }
-            let view = ArrayView4::from_shape((n, 3, sz, sz), &self.tensor_buf[..n * plane])
+            // Constant full batch (see `fixed_batch_size`) keeps CUDA from
+            // re-planning kernels for every distinct vehicle count.
+            let nb = crate::fixed_batch_size(chunk.len(), 16);
+            let view = ArrayView4::from_shape((nb, 3, sz, sz), &self.tensor_buf[..nb * plane])
                 .map_err(|e| InferError::Ort(e.to_string()))?;
             let input = ort::value::TensorRef::from_array_view(view)
                 .map_err(|e| InferError::Ort(e.to_string()))?;
