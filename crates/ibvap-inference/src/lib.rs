@@ -352,6 +352,26 @@ fn shared_ort_env() -> Result<ort::environment::Environment, InferError> {
     }
 }
 
+/// Batch size the secondary models run their sessions at, whatever the number
+/// of crops on screen.
+///
+/// The secondary models (pose, weapon, ANPR detector, vehicle classifier, OCR)
+/// take a variable number of crops per pass — one per person or vehicle on
+/// screen. ONNX Runtime's CUDA execution provider benchmarks cuDNN kernels
+/// with an EXHAUSTIVE search whenever it sees an input shape other than the
+/// one it ran last (measured on the pose model: ~140 ms for every call whose
+/// batch size differed from the previous call, ~8 ms when the batch size was
+/// unchanged, even for shapes seen earlier in the same session). Under six
+/// cameras the person/vehicle count changes every pass, so each secondary
+/// call became a ~1 second stall inside the shared pipeline tick. Every call
+/// therefore pads its input to the model's full fixed batch (`cap`) and
+/// ignores the padded rows on output: the shape never changes after the first
+/// call. `n` is accepted for call-site readability and clamping.
+pub fn fixed_batch_size(n: usize, cap: usize) -> usize {
+    let _ = n;
+    cap.max(1)
+}
+
 /// Build an ORT session for any model (`path`) with the requested execution provider.
 #[allow(unused_variables)]
 pub fn build_ort_session(
@@ -789,6 +809,21 @@ mod tests {
         drop(e1);
         drop(e2);
         assert!(SHARED_ORT_ENV.get().is_some());
+    }
+
+    #[test]
+    fn fixed_batch_size_is_constant_so_cuda_plans_once() {
+        // Regression: secondary models run with a variable crop count (number
+        // of people/vehicles per pass). Every call whose batch size differed
+        // from the previous call made the CUDA EP re-benchmark cuDNN kernels
+        // (~140 ms per call), stalling the tick at six cameras. Padding every
+        // call to the same cap keeps the input shape constant.
+        for n in 1..=24 {
+            assert_eq!(fixed_batch_size(n, 24), 24);
+            assert_eq!(fixed_batch_size(n, 16), 16);
+        }
+        assert_eq!(fixed_batch_size(0, 0), 1);
+        assert_eq!(fixed_batch_size(3, 3), 3);
     }
 
     #[test]
