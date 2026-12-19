@@ -128,7 +128,10 @@ impl PoseEstimator {
                 )));
             }
 
-            let view = ArrayView4::from_shape((n, 3, sz, sz), &self.tensor_buf[..n * plane])
+            // Always run the full fixed batch so CUDA never re-plans cuDNN
+            // kernels for a different person count (see `fixed_batch_size`).
+            let nb = crate::fixed_batch_size(n, self.max_batch);
+            let view = ArrayView4::from_shape((nb, 3, sz, sz), &self.tensor_buf[..nb * plane])
                 .map_err(|e| InferError::Ort(e.to_string()))?;
             let input = ort::value::TensorRef::from_array_view(view)
                 .map_err(|e| InferError::Ort(e.to_string()))?;
