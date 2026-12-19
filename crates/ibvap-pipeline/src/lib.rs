@@ -17,6 +17,26 @@ fn now_epoch_s() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Raise the calling thread to the highest non-realtime scheduling priority
+/// (Windows `THREAD_PRIORITY_HIGHEST`).
+///
+/// The pipeline thread has to finish a tick (mux, secondary models, parallel
+/// preview JPEG encode, per-camera loop) within one preview frame interval.
+/// At Normal priority Windows routinely left this bursty thread waiting behind
+/// background work: measured on the 6-camera rig, preview JPEG encodes inside
+/// the tick took 90-230 ms wall versus 7-15 ms for the same image in a
+/// foreground process, and ticks ran at ~3/s. Raising the process to High and
+/// this thread to Highest brought the same encodes down to 5-24 ms and ticks
+/// to ~15/s. Best-effort: failures are ignored.
+pub fn raise_current_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    // SAFETY: GetCurrentThread returns a pseudo-handle for the calling thread
+    // and SetThreadPriority only adjusts that thread's scheduling priority.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
 /// Per-camera counters published to `/status` and `/api/health`.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct CamStreamStats {
